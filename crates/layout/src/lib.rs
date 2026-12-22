@@ -169,58 +169,126 @@ pub fn layout_tree(
     intrinsics: &Intrinsics<'_>,
     scroll: &mut ScrollState,
 ) -> LayoutBox {
-    let _ = viewport;
-    let mut tree: TaffyTree<Option<NodeId>> = TaffyTree::new();
-    let mut ifcs: HashMap<taffy::NodeId, Ifc> = HashMap::new();
-    let mut markers: HashMap<NodeId, String> = HashMap::new();
-    let mut floats = Vec::new();
-    let taffy_root = build_node(
-        &mut tree,
-        doc,
-        styles,
-        doc.root(),
-        viewport.0,
-        viewport,
-        intrinsics,
-        scroll,
-        &mut ifcs,
-        &mut markers,
-        &mut floats,
-    );
+    PositionedLayout::new(doc, styles, viewport, intrinsics, scroll).root
+}
 
-    compute_with_measure(
-        &mut tree,
-        doc,
-        styles,
-        &mut ifcs,
-        taffy_root,
-        Size {
-            width: AvailableSpace::Definite(viewport.0),
-            height: AvailableSpace::Definite(viewport.1),
-        },
-    );
+/// One tree plus its unscrolled, pre-positioning origins in paint order.
+/// The tree is read-only outside layout so the preorder stays aligned.
+pub struct PositionedLayout {
+    root: LayoutBox,
+    origins: Vec<(f32, f32)>,
+    viewport: (f32, f32),
+}
 
-    let mut root = extract(
-        &mut tree,
-        doc,
-        styles,
-        &mut ifcs,
-        &markers,
-        scroll,
-        taffy_root,
-        ContainingBlock::viewport(viewport, scroll.viewport_offset),
-        -scroll.viewport_offset.0,
-        -scroll.viewport_offset.1,
-    );
-    float_pass(&mut root, doc, styles, &mut ifcs, &floats);
-    let page = Sides {
-        left: 0.,
-        top: 0.,
-        right: viewport.0,
-        bottom: viewport.1,
-    };
-    apply_positioning(&mut root, styles, scroll, viewport, page, page);
-    root
+impl std::ops::Deref for PositionedLayout {
+    type Target = LayoutBox;
+    fn deref(&self) -> &LayoutBox {
+        &self.root
+    }
+}
+
+impl PositionedLayout {
+    pub fn new(
+        doc: &Document,
+        styles: &StyleMap,
+        viewport: (f32, f32),
+        intrinsics: &Intrinsics<'_>,
+        scroll: &mut ScrollState,
+    ) -> Self {
+        scroll.extents.clear();
+        let mut tree: TaffyTree<Option<NodeId>> = TaffyTree::new();
+        let mut ifcs: HashMap<taffy::NodeId, Ifc> = HashMap::new();
+        let mut markers: HashMap<NodeId, String> = HashMap::new();
+        let mut floats = Vec::new();
+        let taffy_root = build_node(
+            &mut tree,
+            doc,
+            styles,
+            doc.root(),
+            viewport.0,
+            viewport,
+            intrinsics,
+            scroll,
+            &mut ifcs,
+            &mut markers,
+            &mut floats,
+        );
+
+        compute_with_measure(
+            &mut tree,
+            doc,
+            styles,
+            &mut ifcs,
+            taffy_root,
+            Size {
+                width: AvailableSpace::Definite(viewport.0),
+                height: AvailableSpace::Definite(viewport.1),
+            },
+        );
+
+        let mut root = extract(
+            &mut tree,
+            doc,
+            styles,
+            &mut ifcs,
+            &markers,
+            scroll,
+            taffy_root,
+            ContainingBlock::viewport(viewport, (0., 0.)),
+            0.,
+            0.,
+        );
+        float_pass(&mut root, doc, styles, &mut ifcs, &floats);
+        fn capture(lb: &mut LayoutBox, styles: &StyleMap, origins: &mut Vec<(f32, f32)>) {
+            origins.push((lb.x, lb.y));
+            if lb.node.and_then(|n| styles.get(n)).is_some() {
+                lb.children.sort_by_key(|c| {
+                    c.node
+                        .and_then(|n| styles.get(n))
+                        .and_then(|st| st.z_index)
+                        .unwrap_or(0)
+                });
+            }
+            for child in &mut lb.children {
+                capture(child, styles, origins);
+            }
+        }
+        let mut origins = Vec::new();
+        capture(&mut root, styles, &mut origins);
+        let mut layout = Self {
+            root,
+            origins,
+            viewport,
+        };
+        layout.reposition(styles, scroll);
+        layout
+    }
+
+    /// Recompute viewport coordinates without measuring, shaping or sorting.
+    pub fn reposition(&mut self, styles: &StyleMap, scroll: &ScrollState) {
+        let page = Sides {
+            left: 0.,
+            top: 0.,
+            right: self.viewport.0,
+            bottom: self.viewport.1,
+        };
+        let (x, y) = scroll.viewport_offset;
+        let context = PositionContext {
+            port: page,
+            bounds: page,
+            fixed: page,
+            shift: (-x, -y),
+            fixed_shift: (0., 0.),
+        };
+        apply_positioning(
+            &mut self.root,
+            styles,
+            scroll,
+            self.viewport,
+            context,
+            &mut self.origins.iter(),
+        );
+    }
 }
 
 /// The float pass, after taffy positions everything: restack floats
@@ -437,23 +505,39 @@ fn sticky_delta(
     }
 }
 
-/// Position ancestors first so descendants see the final scrollport
-/// and containing block in viewport coordinates. Extraction has already
-/// subtracted the page and element scroll offsets.
+#[derive(Clone, Copy)]
+struct PositionContext {
+    port: Sides<f32>,
+    bounds: Sides<f32>,
+    fixed: Sides<f32>,
+    shift: (f32, f32),
+    // Static position on auto-inset axes, relative to the fixed containing block.
+    fixed_shift: (f32, f32),
+}
+
+/// Resolve parents first, passing their displacement down exactly once.
 fn apply_positioning(
     lb: &mut LayoutBox,
     styles: &StyleMap,
     scroll: &ScrollState,
     viewport: (f32, f32),
-    mut port: Sides<f32>,
-    mut bounds: Sides<f32>,
+    mut ctx: PositionContext,
+    origins: &mut std::slice::Iter<'_, (f32, f32)>,
 ) {
+    let &(x, y) = origins.next().expect("origin for each layout box");
+    lb.x = x + ctx.shift.0;
+    lb.y = y + ctx.shift.1;
     let Some(style) = lb.node.and_then(|n| styles.get(n)) else {
         for child in &mut lb.children {
-            apply_positioning(child, styles, scroll, viewport, port, bounds);
+            apply_positioning(child, styles, scroll, viewport, ctx, origins);
         }
         return;
     };
+    let PositionContext {
+        mut port,
+        mut bounds,
+        ..
+    } = ctx;
     match style.position {
         Position::Sticky => {
             let font = style.font_size;
@@ -482,9 +566,8 @@ fn apply_positioning(
                 (inset(&i.top, h), inset(&i.bottom, h)),
                 (margin(&m.top), margin(&m.bottom)),
             );
-            if dx != 0. || dy != 0. {
-                shift_box(lb, dx, dy);
-            }
+            lb.x += dx;
+            lb.y += dy;
         }
         Position::Relative => {
             let font = style.font_size;
@@ -498,34 +581,38 @@ fn apply_positioning(
                 (true, false) => -style.inset.bottom.resolve(lb.height, font, 0.0),
                 (true, true) => 0.0,
             };
-            shift_box(lb, dx, dy);
+            lb.x += dx;
+            lb.y += dy;
         }
         Position::Fixed => {
-            let font = style.font_size;
-            // Moving a fixed box must carry its in-flow children with
-            // it. Children were laid out inside the box's pre-adjust
-            // position; shift the whole subtree, don't just reset
-            // this node's x/y (or contents land at stale absolute
-            // coordinates while the box itself moves).
-            let mut dx = 0.0;
-            let mut dy = 0.0;
-            if !style.inset.left.is_auto() || !style.inset.right.is_auto() {
-                let new_x = if !style.inset.left.is_auto() {
-                    style.inset.left.resolve(viewport.0, font, 0.0)
+            bounds = ctx.fixed;
+            port = bounds;
+            let axis = |start: &Length, end: &Length, low, high, size, fallback| {
+                if !start.is_auto() {
+                    low + start.resolve(high - low, style.font_size, 0.)
+                } else if !end.is_auto() {
+                    high - end.resolve(high - low, style.font_size, 0.) - size
                 } else {
-                    viewport.0 - style.inset.right.resolve(viewport.0, font, 0.0) - lb.width
-                };
-                dx = new_x - lb.x;
-            }
-            if !style.inset.top.is_auto() || !style.inset.bottom.is_auto() {
-                let new_y = if !style.inset.top.is_auto() {
-                    style.inset.top.resolve(viewport.1, font, 0.0)
-                } else {
-                    viewport.1 - style.inset.bottom.resolve(viewport.1, font, 0.0) - lb.height
-                };
-                dy = new_y - lb.y;
-            }
-            shift_box(lb, dx, dy);
+                    fallback
+                }
+            };
+            let i = &style.inset;
+            lb.x = axis(
+                &i.left,
+                &i.right,
+                bounds.left,
+                bounds.right,
+                lb.width,
+                x + ctx.fixed_shift.0,
+            );
+            lb.y = axis(
+                &i.top,
+                &i.bottom,
+                bounds.top,
+                bounds.bottom,
+                lb.height,
+                y + ctx.fixed_shift.1,
+            );
         }
         _ => {}
     }
@@ -547,6 +634,11 @@ fn apply_positioning(
             right: padding_box.right - pad(&p.right),
             bottom: padding_box.bottom - pad(&p.bottom),
         };
+        ctx.shift = (lb.x - x, lb.y - y);
+        if style.has_transform() {
+            ctx.fixed = padding_box;
+            ctx.fixed_shift = ctx.shift;
+        }
         if style.overflow.x.clips() || style.overflow.y.clips() {
             // The visible padding box stays put. The content containing
             // direct sticky children travels with the scrollable overflow.
@@ -554,23 +646,27 @@ fn apply_positioning(
             if let Some(id) = lb.node {
                 let (x, y) = scroll.offsets.get(&id).copied().unwrap_or_default();
                 let (w, h) = scroll.extents.get(&id).copied().unwrap_or_default();
+                ctx.shift.0 -= x;
+                ctx.shift.1 -= y;
+                if style.has_transform() {
+                    ctx.fixed.left -= x;
+                    ctx.fixed.right -= x;
+                    ctx.fixed.top -= y;
+                    ctx.fixed.bottom -= y;
+                    ctx.fixed_shift = ctx.shift;
+                }
                 bounds.left -= x;
                 bounds.top -= y;
                 bounds.right = bounds.right.max(lb.x + w) - x;
                 bounds.bottom = bounds.bottom.max(lb.y + h) - y;
             }
         }
+        ctx.port = port;
+        ctx.bounds = bounds;
         for child in &mut lb.children {
-            apply_positioning(child, styles, scroll, viewport, port, bounds);
+            apply_positioning(child, styles, scroll, viewport, ctx, origins);
         }
     }
-    // Stacking: stable sort children by z-index (auto = 0).
-    lb.children.sort_by_key(|c| {
-        c.node
-            .and_then(|n| styles.get(n))
-            .and_then(|st| st.z_index)
-            .unwrap_or(0)
-    });
 }
 
 /// The line/run children of an IFC box, positioned from the shaped
@@ -2714,10 +2810,7 @@ fn extract(
         }
     }
 
-    // Scroll containers: record the content extent, then shift
-    // children by the scroll offset — recursively: box coordinates
-    // are absolute, so a shallow shift would move a child box but
-    // leave its content (text runs, nested boxes) behind.
+    // Measure overflow in unscrolled coordinates.
     if let Some(id) = dom_node.filter(|&id| doc.is_element(id)) {
         let clips = styles
             .get(id)
@@ -2732,12 +2825,6 @@ fn extract(
                 .map(|c| (c.y - y) + c.height)
                 .fold(0.0, f32::max);
             scroll.extents.insert(id, (extent_w, extent_h));
-            let (sx, sy) = scroll.offsets.get(&id).copied().unwrap_or((0.0, 0.0));
-            if sx != 0.0 || sy != 0.0 {
-                for child in &mut children {
-                    shift_box(child, -sx, -sy);
-                }
-            }
         }
     }
 

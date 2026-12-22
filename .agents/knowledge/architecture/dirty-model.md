@@ -2,14 +2,15 @@
 
 ## Overview
 
-The Weber framework uses a **four-tier dirty model** to minimize unnecessary work when styles, layout, or scene change. This is a key performance optimization that keeps interactive frame rates achievable, especially in debug builds.
+The Weber framework uses a **five-tier dirty model** to minimize unnecessary work when styles, layout, or scene change. This is a key performance optimization that keeps interactive frame rates achievable, especially in debug builds.
 
-The four tiers, from most to least expensive:
+The five tiers, from most to least expensive:
 
 ```
 mark_dirty    → full relayout + restyle
 mark_restyle  → recompute styles; relayout only if geometry changed
 mark_layout   → reuse styles and reflow the layout tree
+mark_scroll   → update box positions from cached geometry
 mark_repaint  → scene rebuild only (no layout, no restyle)
 ```
 
@@ -74,13 +75,22 @@ cached layout remains present so the engine knows it has valid styles.
 For an isolated change, `relayout_if_needed` calls
 `relayout_with_current_styles` without matching selectors.
 
-### 4. `mark_repaint` — Scene Rebuild Only
+### 4. `mark_scroll` — Update positions
+
+Page and container deltas clamp in order and queue a Scroll event for
+each change. A pending content or size change refreshes the ranges first.
+The next geometry read or scene build updates positions from the original
+box origins, including sticky constraints and fixed containing blocks.
+A full layout consumes pending scroll work. Track scroll-only passes with
+`Document::position_update_count()`. See `crates/ui/tests/scroll.rs` and
+`crates/paint-wgpu/tests/scroll.rs` for work counts and pixel comparisons.
+
+### 5. `mark_repaint` — Scene Rebuild Only
 
 **When it's triggered**:
 - Text selection changes (caret movement, drag selection)
 - Caret blink (500ms timer-driven)
 - Component repaints (custom paint via `Component::paint` + `Canvas2d`)
-- Scroll position changes (when only the scroll offset changes, not the layout)
 - Focus ring / highlight repaint
 - `Window::request_repaint()` explicit requests
 - Selection highlight updates
@@ -118,7 +128,7 @@ updates. A repaint alone can reuse both styles and layout.
 | Text selection change | `mark_repaint` | Only highlight/scene rebuild needed |
 | Caret blink | `mark_repaint` | Only timing + highlight update |
 | `Component::request_repaint()` | `mark_repaint` | Explicit repaint request |
-| Scroll offset change | `mark_repaint` | Layout unchanged; only scroll position changes |
+| Scroll offset change | `mark_scroll` | Update positions without reflow |
 | SVG attribute animation | `mark_restyle` → may escalate | Depends on property animated |
 
 ## Why This Matters for Performance
@@ -129,7 +139,7 @@ The dirty model is **the primary mechanism** that lets Weber stay interactive in
 - Every hover state would cause a full relayout
 - Every animation frame would trigger a complete scene rebuild from scratch
 
-With the four-tier model:
+With the five-tier model:
 
 - **Color/opacity/transform animations** sample cached base styles and rebuild the scene without selector matching or layout.
 - **Hover and focus** reuse layout for paint-only changes.
@@ -140,7 +150,7 @@ With the four-tier model:
 
 ## How to Add a New Tier or Modify Behavior
 
-If you're extending the dirty model (e.g., adding a fourth tier for some new case):
+If you're extending the dirty model:
 
 1. **Mark values**: Add the new mark kind to the existing `mark_*` enum/set in `ui::Window` or wherever dirty flags are tracked.
 2. **Drain order**: Ensure the new tier is drained in the correct position — typically between existing tiers if it's a medium-cost operation, or at the end if it's cheaper than `mark_repaint`.
@@ -153,7 +163,7 @@ If you're extending the dirty model (e.g., adding a fourth tier for some new cas
 - `.agents/knowledge/architecture/crate-dependencies.md` — why the dirty model fits in the `ui` crate's performance budget
 - `.agents/knowledge/architecture/paint-backend-abstraction.md` — how `mark_repaint` ties into scene rebuild without touching layout
 - `.agents/knowledge/architecture/component-authoring.md` — `Component::request_repaint()` uses `mark_repaint`
-- `docs/spec-coverage.md` — performance notes mention the four-tier dirty model explicitly (line 883-891)
+- `docs/spec-coverage.md` — performance notes mention the five-tier dirty model
 - TODO.md — "Damage tracking / partial scene rebuild (L)" is listed as a must-have item (though the model already exists, it may be refined)
 
 ---
@@ -166,7 +176,8 @@ If you're extending the dirty model (e.g., adding a fourth tier for some new cas
 2. **Is it a visual-only property** (color, background, border-color, border-radius, transform)? → `mark_restyle`, almost certainly won't touch taffy.
 3. **Is it state-related** (:focus, :checked, component state)? → `mark_restyle`.
 4. **Is it a temporary size change?** → `mark_layout`.
-5. **Is it selection/caret/scroll/repaint request**? → `mark_repaint`.
+5. **Is it a scroll offset change?** → `mark_scroll`.
+6. **Is it selection/caret/repaint request**? → `mark_repaint`.
 
 ### When Debugging Performance
 
@@ -176,7 +187,7 @@ If you're extending the dirty model (e.g., adding a fourth tier for some new cas
 
 ### When Extending the Model
 
-1. Don't add new mark tiers lightly — the existing three cover the common cases well.
+1. Don't add new mark tiers lightly — the existing five cover the common cases well.
 2. If you do add a tier, ensure the drain order is correct and that `layout_eq` integration is consistent.
 3. Update this doc and the spec-coverage performance notes.
 4. Run the existing test suite to confirm no regressions (especially the headless GPU tests and the Inkwell notes tests).

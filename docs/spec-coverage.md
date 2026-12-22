@@ -961,9 +961,11 @@ in `demo/tests/boot.rs`).
 - Performance: text shaping is cached in both the layout shaper and
   the backend (hover/scroll repaints reshape nothing); SVG bitmaps are
   keyed by a hash of their serialized input; and the document has
-  three dirty tiers — `mark_dirty` (full relayout), `mark_restyle`
+  five dirty tiers — `mark_dirty` (full relayout), `mark_restyle`
   (recompute styles; relayout only when `ComputedStyle::layout_eq`
-  says geometry moved), and `mark_repaint` (scene rebuild only, for
+  says geometry moved), `mark_layout` (reflow with current styles),
+  `mark_scroll` (update positions from cached box origins without reflow),
+  and `mark_repaint` (scene rebuild only, for
   selection/caret/component repaints). Active and focus changes use
   the restyle tier. Hover-only changes rematch dependent elements
   and propagate changed inherited values. Animation ticks interpolate from cached base styles

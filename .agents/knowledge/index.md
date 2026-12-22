@@ -53,7 +53,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 
 - Component authoring patterns (`.component.html` syntax)
 - Reactive vs. static value distinctions
-- Dirty-model tiers (`mark_dirty` / `mark_restyle` / `mark_repaint`)
+- Dirty-model tiers (`mark_dirty` / `mark_restyle` / `mark_layout` / `mark_scroll` / `mark_repaint`)
 - Text shaping and font handling
 - SVG and iframe integration patterns
 - Per-crate documentation (see `crates/` directory)

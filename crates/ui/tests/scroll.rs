@@ -574,3 +574,64 @@ fn resizing_viewport_reclamps_page_scroll() {
         "top content visible after reclamp"
     );
 }
+
+#[test]
+fn ordered_deltas_share_one_position_pass_and_preserve_notifications() {
+    let mut w = Window::from_html(HTML);
+    w.pump();
+    w.scene();
+    let list = w.document().by_id("list").unwrap();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    w.add_event_listener(list, move |_, ev| {
+        if let Event::Scroll { target } = ev.event {
+            seen.borrow_mut().push(target);
+        }
+    });
+    let d = w.document();
+    let before = (
+        d.style_pass_count(),
+        d.relayout_count(),
+        d.scene_build_count(),
+        d.position_update_count(),
+    );
+    d.scroll_by(list, 0., -50.);
+    for _ in 0..100 {
+        d.scroll_by(list, 0., 0.125);
+    }
+    assert_eq!(d.scroll_offset(list).1, 12.5);
+    assert_eq!(d.position_update_count(), before.3);
+    w.pump();
+    w.scene();
+    let d = w.document();
+    assert_eq!(
+        (d.style_pass_count(), d.relayout_count()),
+        (before.0, before.1)
+    );
+    assert_eq!(d.scene_build_count(), before.2 + 1);
+    assert_eq!(d.position_update_count(), before.3 + 1);
+    assert_eq!(*events.borrow(), vec![list; 100]);
+}
+
+#[test]
+fn listener_content_changes_refresh_ranges_before_the_next_delta() {
+    let mut w = Window::from_html(
+        "<div id=list style='overflow:auto;height:50px'><div id=row style='height:100px'></div></div>",
+    );
+    w.pump();
+    w.scene();
+    let list = w.document().by_id("list").unwrap();
+    let row = w.document().by_id("row").unwrap();
+    w.add_event_listener(list, move |w, ev| {
+        if matches!(ev.event, Event::Scroll { .. }) {
+            w.document().set_attribute(row, "style", "height:300px");
+        }
+    });
+    let layouts = w.document().relayout_count();
+    w.document().scroll_by(list, 0., 50.);
+    w.pump();
+    w.document().scroll_by(list, 0., 120.);
+    w.scene();
+    assert_eq!(w.document().scroll_offset(list).1, 170.);
+    assert_eq!(w.document().relayout_count(), layouts + 1);
+}

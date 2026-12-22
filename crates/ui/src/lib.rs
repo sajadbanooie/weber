@@ -227,7 +227,9 @@ pub struct Document {
     translations: HashMap<NodeId, (f32, f32)>,
     layout_overrides: HashMap<NodeId, Sizing>,
     layout_dirty: bool,
-    layout: Option<LayoutBox>,
+    layout: Option<layout::PositionedLayout>,
+    scroll_dirty: bool,
+    position_update_count: u64,
     /// Set when only a restyle may be needed (state pseudos) — see
     /// [`Document::mark_restyle`].
     restyle_only: bool,
@@ -235,6 +237,7 @@ pub struct Document {
     styled_hover: Option<NodeId>,
     /// Full relayouts performed (diagnostics).
     relayout_count: u64,
+    scene_build_count: u64,
     style_pass_count: u64,
     scene: Option<Scene>,
     /// Focus/hover as of the last restyle, fed to the style engine
@@ -282,7 +285,7 @@ pub struct Document {
     animator: animate::Animator,
     /// The document clock — the Window sets it before each scene build.
     now: std::time::Duration,
-    /// The viewport of the last relayout (page-scroll clamping).
+    /// Current viewport, including resizes pending layout for scroll clamping.
     last_viewport: (f32, f32),
 }
 
@@ -318,10 +321,13 @@ impl Document {
             translations: HashMap::new(),
             layout_overrides: HashMap::new(),
             layout_dirty: false,
+            scroll_dirty: false,
+            position_update_count: 0,
             layout: None,
             restyle_only: false,
             styled_hover: None,
             relayout_count: 0,
+            scene_build_count: 0,
             style_pass_count: 0,
             scene: None,
             style_state: StyleState::default(),
@@ -482,6 +488,24 @@ impl Document {
     pub(crate) fn mark_dirty(&mut self) {
         self.layout = None;
         self.scene = None;
+    }
+
+    fn adopt_viewport(&mut self, viewport: (f32, f32)) {
+        if self.last_viewport != viewport {
+            self.last_viewport = viewport;
+            self.mark_dirty();
+        }
+    }
+
+    // A delta needs current ranges, but does not need the previous delta's
+    // positions. Leave those coalesced until a geometry or scene read.
+    fn ensure_scroll_ranges(&mut self) {
+        self.update_styles_and_layout(self.last_viewport);
+    }
+
+    fn mark_scroll(&mut self) {
+        self.scroll_dirty = true;
+        self.mark_repaint();
     }
 
     fn mark_layout(&mut self) {
@@ -913,6 +937,7 @@ impl Document {
     /// delta, clamped to the content extent. Emits Scroll targeted
     /// at the document root.
     pub fn scroll_page_by(&mut self, dx: f32, dy: f32) {
+        self.ensure_scroll_ranges();
         let (ox, oy) = self.scroll.viewport_offset;
         let (ew, eh) = self.scroll.page_extent;
         let vp = self.last_viewport;
@@ -922,13 +947,14 @@ impl Document {
             self.scroll.viewport_offset = (cx, cy);
             let root = self.doc.root();
             self.pending_events.push(Event::Scroll { target: root });
-            self.mark_dirty();
+            self.mark_scroll();
         }
     }
 
     /// Set an absolute scroll offset on one axis of a container
     /// (`Some`) or the page (`None`). Clamps; emits Scroll on change.
     pub fn scroll_abs(&mut self, target: Option<NodeId>, vertical: bool, value: f32) {
+        self.ensure_scroll_ranges();
         match target {
             Some(node) => {
                 let (ox, oy) = self.scroll_offset(node);
@@ -956,33 +982,40 @@ impl Document {
     /// Home/End scroll to the edges. Returns whether the key was a
     /// scroll key.
     pub fn scroll_key(&mut self, focused: NodeId, key: &str, viewport: (f32, f32)) -> bool {
-        let container = self.scrollable_ancestor(focused);
-        let own_h = container
-            .and_then(|n| self.layout.as_ref().and_then(|lb| find_box(lb, n)))
-            .map_or(viewport.1, |b| b.height);
-        let by = |this: &mut Self, dx: f32, dy: f32| match container {
-            Some(n) => this.scroll_by(n, dx, dy),
-            None => this.scroll_page_by(dx, dy),
-        };
-        match key {
-            "ArrowDown" => by(self, 0.0, 40.0),
-            "ArrowUp" => by(self, 0.0, -40.0),
-            "ArrowRight" => by(self, 40.0, 0.0),
-            "ArrowLeft" => by(self, -40.0, 0.0),
-            "PageDown" => by(self, 0.0, own_h * 0.9),
-            "PageUp" => by(self, 0.0, -own_h * 0.9),
-            "Home" => self.scroll_abs(container, true, 0.0),
-            "End" => self.scroll_abs(container, true, f32::MAX),
+        let (dx, dy) = match key {
+            "ArrowDown" => (0., 40.),
+            "ArrowUp" => (0., -40.),
+            "ArrowRight" => (40., 0.),
+            "ArrowLeft" => (-40., 0.),
+            "PageDown" | "PageUp" | "Home" | "End" => (0., 0.),
             _ => return false,
+        };
+        self.adopt_viewport(viewport);
+        self.ensure_scroll_ranges();
+        let container = self.scrollable_ancestor(focused);
+        if matches!(key, "Home" | "End") {
+            self.scroll_abs(container, true, if key == "Home" { 0. } else { f32::MAX });
+            return true;
+        }
+        let dy = if matches!(key, "PageUp" | "PageDown") {
+            let height = container
+                .and_then(|n| self.layout.as_ref().and_then(|lb| find_box(lb, n)))
+                .map_or(viewport.1, |b| b.height);
+            height * if key == "PageUp" { -0.9 } else { 0.9 }
+        } else {
+            dy
+        };
+        match container {
+            Some(n) => self.scroll_by(n, dx, dy),
+            None => self.scroll_page_by(dx, dy),
         }
         true
     }
 
     /// Scroll a container by a delta, clamped to its content extent.
-    /// Marks the document dirty. The container's own box size comes
-    /// from the current layout (falls back to no upper clamp when
-    /// not laid out yet).
+    /// Refresh stale ranges before applying the delta.
     pub fn scroll_by(&mut self, node: NodeId, dx: f32, dy: f32) {
+        self.ensure_scroll_ranges();
         let own = self
             .layout
             .as_ref()
@@ -993,7 +1026,7 @@ impl Document {
         if (cx, cy) != (ox, oy) {
             self.scroll.offsets.insert(node, (cx, cy));
             self.pending_events.push(Event::Scroll { target: node });
-            self.mark_dirty();
+            self.mark_scroll();
         }
     }
 
@@ -1144,8 +1177,8 @@ impl Document {
     /// Resolve a point (CSS pixels) to a text position, for any text
     /// (light or shadow). Widgets use this for their internal text.
     pub fn hit_text_any(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<TextPoint> {
-        let layout = self.layout_tree(viewport).clone();
-        let (node, offset) = layout::hit_text(&layout, &self.styles, point)?;
+        self.relayout_if_needed(viewport);
+        let (node, offset) = layout::hit_text(self.layout.as_ref()?, &self.styles, point)?;
         Some(TextPoint { node, offset })
     }
 
@@ -1306,7 +1339,7 @@ impl Document {
     /// strips first (they paint on top), then clipping containers,
     /// topmost (last-painted) first.
     pub fn scrollbar_at(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<Scrollbar> {
-        let layout = self.layout_tree(viewport).clone();
+        self.relayout_if_needed(viewport);
         for vertical in [true, false] {
             if let Some(sb) = self.page_scrollbar(vertical, viewport) {
                 if in_rect(point, sb.track) {
@@ -1314,7 +1347,7 @@ impl Document {
                 }
             }
         }
-        scrollbar_hit(&layout, &self.styles, &self.scroll, point)
+        scrollbar_hit(self.layout.as_ref()?, &self.styles, &self.scroll, point)
     }
 
     /// Does the element clip its overflow (making it a scroll
@@ -1428,23 +1461,13 @@ impl Document {
         };
         let mut scroll = std::mem::take(&mut self.scroll);
         self.last_viewport = viewport;
-        // Re-clamp scroll positions against the new viewport/content
-        // extents and re-layout until stable. A scroll offset left
-        // over from a smaller viewport would otherwise shift content
-        // out of view (blank page) with no scrollbar to recover.
         let mut layout =
-            layout::layout_tree(&self.doc, &self.styles, viewport, &intrinsics, &mut scroll);
-        for _ in 0..3 {
-            scroll.page_extent = page_extent_for(&layout, scroll.viewport_offset);
-            let changed = clamp_scroll_state(&mut scroll, &layout, viewport);
-            if !changed {
-                break;
-            }
-            layout =
-                layout::layout_tree(&self.doc, &self.styles, viewport, &intrinsics, &mut scroll);
-        }
+            layout::PositionedLayout::new(doc, &self.styles, viewport, &intrinsics, &mut scroll);
         scroll.page_extent = page_extent_for(&layout, scroll.viewport_offset);
-        clamp_scroll_state(&mut scroll, &layout, viewport);
+        if clamp_scroll_state(&mut scroll, &layout, viewport) {
+            layout.reposition(&self.styles, &scroll);
+        }
+        self.scroll_dirty = false;
         self.scroll = scroll;
         for (&node, sizing) in &mut self.layout_overrides {
             sizing.swap(&mut self.styles, node);
@@ -1466,7 +1489,30 @@ impl Document {
         self.relayout_count
     }
 
+    /// Scenes built for this document, excluding cached scene reads.
+    pub fn scene_build_count(&self) -> u64 {
+        self.scene_build_count
+    }
+
+    /// Scroll-only position passes, excluding full layouts.
+    pub fn position_update_count(&self) -> u64 {
+        self.position_update_count
+    }
+
     fn relayout_if_needed(&mut self, viewport: (f32, f32)) {
+        self.adopt_viewport(viewport);
+        self.update_styles_and_layout(viewport);
+        if self.scroll_dirty {
+            self.layout
+                .as_mut()
+                .unwrap()
+                .reposition(&self.styles, &self.scroll);
+            self.scroll_dirty = false;
+            self.position_update_count += 1;
+        }
+    }
+
+    fn update_styles_and_layout(&mut self, viewport: (f32, f32)) {
         if self.layout.is_some() && !self.restyle_only {
             if self.styled_hover == self.style_state.hovered {
                 if self.layout_dirty {
@@ -1512,7 +1558,6 @@ impl Document {
     }
 
     /// The positioned box tree, computing it on first use.
-    /// `viewport` is only consulted when a relayout is needed.
     pub fn layout_tree(&mut self, viewport: (f32, f32)) -> &LayoutBox {
         self.relayout_if_needed(viewport);
         self.layout.as_ref().unwrap()
@@ -1552,7 +1597,7 @@ impl Document {
         viewport: (f32, f32),
         fragments: HashMap<NodeId, Canvas2d>,
     ) -> &Scene {
-        if self.scene.is_none() {
+        if self.scene.is_none() || self.last_viewport != viewport {
             self.relayout_if_needed(viewport);
             let sel = self.ordered_selection();
             let mut caret = self.caret.map(|(point, fallback)| {
@@ -1625,6 +1670,7 @@ impl Document {
                 }
             }
             self.scene = Some(scene);
+            self.scene_build_count += 1;
             self.sync_iframe_layouts();
         }
         self.scene.as_ref().unwrap()

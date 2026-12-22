@@ -251,8 +251,14 @@ fn drag_past_the_edge_autoscrolls_extends_and_clips() {
     assert_ne!(f.node, a.node, "selection extended to newly revealed text");
 
     // Drag further out: scrolls more, anchor still intact.
+    let passes = window.document().relayout_count();
     drag(&mut window, below);
+    assert_eq!(window.document().relayout_count(), passes);
     assert_eq!(window.document().scroll_offset(list).1, 60.0);
+    let focus = selection(&mut window).unwrap().1;
+    let _ = window.document().dom_mut(); // Force the reference layout.
+    let edge = (below.0, lb.y + lb.height - 1.);
+    assert_eq!(window.document().hit_text(edge, (800., 600.)), Some(focus));
     let (a2, _) = selection(&mut window).unwrap();
     assert_eq!(
         a2, anchor,

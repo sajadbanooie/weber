@@ -11,7 +11,7 @@ This is the middle layer between the style system (`style-core` + `style-stylo`)
 1. **Block, flex, and grid layout** via [taffy](https://github.com/taffytaffy/taffy) — a Rust port of the Servo layout engine
 2. **Inline text shaping** via [cosmic-text] — shapes paragraphs at measure time, enabling text wrapping and alignment within assigned widths
 3. **Produce `LayoutBox` trees** with positions, sizes, backgrounds, text runs, and hit-test data
-4. **Integrate with the three-tier dirty model** — only relayout when geometry actually changes
+4. **Integrate with the five-tier dirty model** — only relayout when geometry actually changes
 
 ## Layout Pipeline
 
@@ -32,13 +32,13 @@ The core entry point is [`layout_tree()`](https://github.com/weber-ui/weber/blob
    - IFCs expand into line boxes with positioned runs
    - Inline-blocks retain their measured Taffy trees until `extract` knows the outer containing block. Only its geometry crosses tree boundaries because node IDs are local. `place_atom` moves static axes with the line and leaves externally anchored inset axes in place. Relative offsets apply once in the document positioning pass.
    - `extract` tracks the nearest positioned or transformed padding box, starting with the viewport. When static wrappers intervene, it reruns Taffy on the absolute subtree with a temporary parent of that size. The resulting `LayoutBox` stays under its original parent and keeps its static position on axes with both insets auto.
-   - Scroll containers record content extents and shift children by scroll offsets
+   - Scroll containers record content extents in unscrolled coordinates
    - List markers (`::before`/`::after`) are prepended
    - Backgrounds and text runs are attached
 
 4. **`float_pass()`** restacks floats and reshapes adjacent lines.
 
-5. **`apply_positioning()`** applies relative, fixed and sticky offsets before descending, then sorts children by z-index. Extraction already applies scroll offsets in viewport coordinates. Sticky insets resolve against the nearest scrollport (the padding box or viewport), while the parent content area limits travel. A scrolling parent includes its scrollable extent in that limit.
+5. **`PositionedLayout`** sorts siblings by z-index once and records one unscrolled (x, y) pair per box in preorder. Its read-only tree keeps those origins aligned. `reposition()` walks the tree from those origins, passing page and container displacement down to children and resolving relative, fixed and sticky positions before descending. Transformed ancestors establish fixed containing blocks. Sticky insets resolve against the nearest scrollport (the padding box or viewport), while the parent content area limits travel. A scrolling parent includes its scrollable extent in that limit.
 
 ## Core Types
 
@@ -124,15 +124,17 @@ No crate above `layout` depends on it incorrectly — `ui` uses `layout` as a pu
 
 ## Interaction with the Dirty Model
 
-The layout layer is gated by the **three-tier dirty model** (see [`dirty-model.md`][]):
+The layout layer is gated by the **five-tier dirty model** (see [`dirty-model.md`][]):
 
 | Tier | Trigger | What Happens |
 |---|---|---|
 | `mark_dirty` | Structural DOM mutations, `display: none` toggles, position/float changes | Full relayout + restyle + scene rebuild |
 | `mark_restyle` | Property-only changes (color, background, `:hover`/`:focus`, font metrics) | Recompute styles; if `layout_eq` geometry unchanged → skip relayout, just rebuild scene |
-| `mark_repaint` | Selection, caret blink, scroll offset changes, `request_repaint()` | Scene rebuild only; no layout or restyle |
+| `mark_layout` | Temporary sizing | Reflow with current styles |
+| `mark_scroll` | Scroll offset changes | Reposition from cached origins |
+| `mark_repaint` | Selection, caret blink, `request_repaint()` | Scene rebuild only; no layout or restyle |
 
-`Document.layout: Option<LayoutBox>` is set to `None` on `mark_dirty()`, forcing a full relayout on the next scene build. `mark_restyle()` only invalidates the scene; the cached layout is reused if `layout_eq` says geometry didn't change.
+`Document.layout: Option<PositionedLayout>` is set to `None` on `mark_dirty()`, forcing a full relayout on the next scene build. `mark_restyle()` only invalidates the scene; the cached layout is reused if `layout_eq` says geometry didn't change.
 
 ## Key Functions
 

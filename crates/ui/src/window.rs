@@ -296,11 +296,13 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(document: Document) -> Self {
+    pub fn new(mut document: Document) -> Self {
+        let viewport = (800.0, 600.0);
+        document.adopt_viewport(viewport);
         let root = document.root();
         Window {
             document,
-            viewport: (800.0, 600.0),
+            viewport,
             focused: root,
             hovered: None,
             active: None,
@@ -386,8 +388,8 @@ impl Window {
             return;
         }
         self.viewport = (width, height);
+        self.document.adopt_viewport(self.viewport);
         self.event_queue.push(Event::Resize { width, height });
-        self.document.mark_dirty();
     }
 
     /// Provide bytes for `<img src="key">` (see `Document`).
@@ -1317,8 +1319,8 @@ impl Window {
         let vp = self.viewport;
         let region = match container {
             Some(n) => {
-                let layout = self.document.layout_tree(vp).clone();
-                let b = find_node_box(&layout, n)?;
+                let layout = self.document.layout_tree(vp);
+                let b = crate::find_box(layout, n)?;
                 [b.x, b.y, b.width, b.height]
             }
             None => [0.0, 0.0, vp.0, vp.1],
@@ -1594,6 +1596,7 @@ impl Window {
                     _ => 1.0,
                 };
                 if let Some(t) = dispatch.target() {
+                    self.document.ensure_scroll_ranges();
                     match self.document.scrollable_ancestor(t) {
                         Some(container) => {
                             self.document.scroll_by(
@@ -1915,7 +1918,7 @@ impl Window {
                 let size = (*width, *height);
                 if self.viewport != size {
                     self.viewport = size;
-                    self.document.mark_dirty();
+                    self.document.adopt_viewport(size);
                 }
             }
             self.deliver_to_path(&mut dispatch, &[self.document.root()], true);
@@ -2209,13 +2212,13 @@ impl Window {
         // hooks see their host's content-box size), then collect the
         // fragments of components that custom-paint.
         if self.document.scene_is_stale() {
-            let layout = self.document.layout_tree(self.viewport).clone();
+            let layout = self.document.layout_tree(self.viewport);
             let mut fragments = std::collections::HashMap::new();
             for entry in &self.components {
                 let Some(instance) = &entry.instance else {
                     continue;
                 };
-                let Some(b) = find_node_box(&layout, entry.host) else {
+                let Some(b) = crate::find_box(layout, entry.host) else {
                     continue;
                 };
                 let mut ctx = crate::Canvas2d::new(b.width, b.height);
@@ -2254,14 +2257,6 @@ impl Document {
     pub(crate) fn images_mut(&mut self) -> &mut ImagesMap {
         &mut self.images
     }
-}
-
-/// Find a node's layout box (cloned) — for the auto-scroll region.
-fn find_node_box(lb: &crate::layout::LayoutBox, node: NodeId) -> Option<crate::layout::LayoutBox> {
-    if lb.node == Some(node) {
-        return Some(lb.clone());
-    }
-    lb.children.iter().find_map(|c| find_node_box(c, node))
 }
 
 fn pointer_id_of(event: &Event) -> Option<i32> {

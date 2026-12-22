@@ -4,8 +4,8 @@
 
 The engine: `Document` (DOM + styles + layout + timers + components) and
 `Window` (viewport, scene build, events, focus, selection, scrolling).
-It drives the four-tier dirty model (`mark_dirty` → `mark_restyle` → `mark_layout` →
-`mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
+It drives the five-tier dirty model (`mark_dirty` → `mark_restyle` → `mark_layout` →
+`mark_scroll` → `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
 
 ## Temporary sizing

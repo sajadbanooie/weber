@@ -161,3 +161,17 @@ fn sticky_with_auto_z_index_contains_positioned_descendants() {
         Some(overlay)
     );
 }
+
+#[test]
+fn fixed_children_follow_only_their_fixed_containing_block() {
+    let mut w = scroller(
+        "<div id=viewport></div><div id=layer><div id=local></div></div>",
+        "#layer { transform: translateX(1px); margin-top: 40px; height: 300px }
+         #local, #viewport { position: fixed; top: 8px; left: 10px; height: 5px; width: 5px }",
+    );
+    let sc = w.document().by_id("sc").unwrap();
+    assert_eq!(box_xy(&mut w, "local"), (10., 48.));
+    w.document().scroll_by(sc, 0., 25.);
+    assert_eq!(box_xy(&mut w, "viewport"), (10., 8.));
+    assert_eq!(box_xy(&mut w, "local"), (10., 23.));
+}
