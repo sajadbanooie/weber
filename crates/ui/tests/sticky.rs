@@ -1,9 +1,8 @@
-//! position: sticky — sticks to the scroll container's top inset,
-//! never leaves its container's bottom.
+//! Sticky geometry in viewport coordinates.
 
 use ui::Window;
 
-fn box_y(window: &mut Window, id: &str) -> (f32, f32) {
+fn box_xy(window: &mut Window, id: &str) -> (f32, f32) {
     let layout = window.document().layout_tree((800.0, 600.0)).clone();
     fn find<'a>(
         lb: &'a ui::layout::LayoutBox,
@@ -16,7 +15,7 @@ fn box_y(window: &mut Window, id: &str) -> (f32, f32) {
     }
     let n = window.document().by_id(id).unwrap();
     let b = find(&layout, n).expect("box");
-    (b.y, b.height)
+    (b.x, b.y)
 }
 
 #[test]
@@ -38,30 +37,24 @@ fn sticky_sticks_to_the_viewport_then_stops_at_container_end() {
 
     // Unscrolled: `top: 10px` means the top edge can never be above
     // viewport top + 10 — it sits at the threshold already.
-    let (y0, _) = box_y(&mut window, "s");
+    let (_, y0) = box_xy(&mut window, "s");
     assert_eq!(y0, 10.0);
 
     // Scroll a bit: the header sticks at viewport top + 10.
     window.document().scroll_page_by(0.0, 80.0);
-    let (y1, _) = box_y(&mut window, "s");
+    let (_, y1) = box_xy(&mut window, "s");
     let (_, page_off) = window.document().page_scroll();
     assert_eq!(page_off, 80.0);
-    assert!(
-        (y1 - (page_off + 10.0)).abs() < 0.01,
-        "stuck at top+10: {y1}"
+    assert_eq!(y1, 10.0);
+    let sticky = window.document().by_id("s").unwrap();
+    assert_eq!(
+        window.document().hit_test((100., 15.), (800., 600.)),
+        Some(sticky)
     );
 
-    // Scroll past the container's end: it rides the container's
-    // bottom edge instead of staying stuck (container is 200 tall,
-    // header 30 → max stick y = 170 in container coords = 170 - 80?).
+    // The parent ends at y = 200 - 300. The header is 30px tall.
     window.document().scroll_page_by(0.0, 220.0);
-    let (y2, _) = box_y(&mut window, "s");
-    let (_, page_off2) = window.document().page_scroll();
-    assert!(
-        y2 < page_off2 + 10.0 + 1.0,
-        "unsticks at container end: {y2} vs {}",
-        page_off2 + 10.0
-    );
+    assert_eq!(box_xy(&mut window, "s").1, -130.0);
 }
 
 #[test]
@@ -81,10 +74,90 @@ fn sticky_inside_a_scroll_container() {
     window.set_viewport(800.0, 600.0);
     window.pump();
     let sc = window.document().by_id("sc").unwrap();
-    let (y0, _) = box_y(&mut window, "s");
+    let (_, y0) = box_xy(&mut window, "s");
     assert_eq!(y0, 5.0, "already at the container threshold");
     // Scroll the container: the header sticks to its content top + 5.
     window.document().scroll_by(sc, 0.0, 100.0);
-    let (y1, _) = box_y(&mut window, "s");
+    let (_, y1) = box_xy(&mut window, "s");
     assert!((y1 - 5.0).abs() < 0.01, "sticks inside the container: {y1}");
+}
+
+fn scroller(content: &str, css: &str) -> Window {
+    let mut window = Window::from_html(&format!(
+        "<style>body {{ margin: 0 }} #sc {{ width: 200px; height: 100px; overflow: auto }}
+         #s {{ position: sticky; width: 40px; height: 20px }} {css}</style>
+         <div id=sc>{content}</div>"
+    ));
+    window.set_viewport(800., 600.);
+    window.pump();
+    window.document().layout_tree((800., 600.));
+    window
+}
+
+#[test]
+fn bottom_and_right_release_when_normal_position_enters_view() {
+    let mut w = scroller(
+        "<div id=content><div id=row><div id=space></div><div id=s></div></div></div>",
+        "#content { width: 500px; height: 420px }
+         #row { display: flex; height: 420px; align-items: center } #space { width: 300px } #s { right: 10%; bottom: 10% }",
+    );
+    assert_eq!(box_xy(&mut w, "s"), (140., 70.));
+    let sc = w.document().by_id("sc").unwrap();
+    w.document().scroll_by(sc, 250., 180.);
+    assert_eq!(box_xy(&mut w, "s"), (50., 20.));
+    w.document().scroll_by(sc, 50., 100.);
+    assert_eq!(box_xy(&mut w, "s"), (0., -80.));
+}
+
+#[test]
+fn nested_parent_limits_both_axes_and_carries_children() {
+    let mut w = scroller(
+        "<div id=parent><div id=s><div id=child></div></div></div><div id=tail></div>",
+        "#parent { width: 300px; height: 150px } #tail { width: 800px; height: 600px }
+         #s { inset: 10% auto auto 10%; margin: 0 5px 7px 0; overflow: hidden }
+         #child { width: 10px; height: 10px }",
+    );
+    let sc = w.document().by_id("sc").unwrap();
+    w.document().scroll_by(sc, 100., 80.);
+    assert_eq!(box_xy(&mut w, "child"), (20., 10.));
+    w.document().scroll_by(sc, 150., 40.);
+    assert_eq!(box_xy(&mut w, "s"), (5., 3.));
+}
+
+#[test]
+fn oversized_box_keeps_start_inset_and_auto_axis_scrolls() {
+    let mut w = scroller(
+        "<div id=s></div><div id=tail></div>",
+        "#s { top: -5px; bottom: 15px; height: 150px } #tail { width: 600px; height: 600px }",
+    );
+    let sc = w.document().by_id("sc").unwrap();
+    w.document().scroll_by(sc, 50., 300.);
+    assert_eq!(box_xy(&mut w, "s"), (-50., -5.));
+}
+
+#[test]
+fn positioned_scroller_uses_its_inner_border_edge() {
+    let mut w = scroller(
+        "<div id=s></div><div id=tail></div>",
+        "#sc { position: relative; top: 30px; border: 3px solid black; padding: 12px }
+         #s { top: 5px } #tail { height: 500px }",
+    );
+    let sc = w.document().by_id("sc").unwrap();
+    assert_eq!(box_xy(&mut w, "s").1, 45.);
+    w.document().scroll_by(sc, 0., 100.);
+    assert_eq!(box_xy(&mut w, "s").1, 38.);
+}
+
+#[test]
+fn sticky_with_auto_z_index_contains_positioned_descendants() {
+    let mut w = scroller(
+        "<div id=s><div id=high></div></div><div id=overlay></div>",
+        "#high, #overlay { position: relative; width: 40px; height: 20px }
+         #high { z-index: 10 } #overlay { top: -20px; z-index: 1 }",
+    );
+    let overlay = w.document().by_id("overlay").unwrap();
+    assert_eq!(
+        w.document().hit_test((10., 10.), (800., 600.)),
+        Some(overlay)
+    );
 }

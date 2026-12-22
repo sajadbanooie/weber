@@ -399,10 +399,10 @@ positioned ancestor (matters with static intermediates); negative
 z-index descendants of in-flow subtrees order locally, not against the
 context (deep `z-index: -1`); fixed
 inside a scrolled container scrolls with it.
-**Done — sticky:** `position: sticky` with a `top` inset (v1): the
-box sticks to its scroll container's content top (or the viewport's),
-clamped to the container's bottom edge; re-evaluated per relayout, so
-scrolling animates the stick. Other inset sides are not yet modeled.
+**Done — sticky:** `position: sticky` supports all four physical sides
+and the `inset` shorthand. Percentage insets use the nearest scrollport
+or viewport. Each axis sticks independently within the containing block.
+Sticky boxes form stacking contexts even with `z-index: auto`.
 
 **Done — floats:** `float: left/right` and `clear` (v1 model): floats
 leave the flow, shrink-to-fit (a max-content probe clamped to the

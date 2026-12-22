@@ -28,19 +28,17 @@ The core entry point is [`layout_tree()`](https://github.com/weber-ui/weber/blob
 
 2. **`compute_with_measure()`** — For inline formatting contexts, taffy assigns a width (from flex/grid constraints), and the measure callback reshapes the paragraph's text at that width using cosmic-text.
 
-3. **`float_pass()`** — Post-layout: restack floats at container content edges, apply clearance, shorten line boxes beside floats.
-
-4. **`apply_sticky()`** — Sticky positioning: `position: sticky` with inset thresholds relative to scroll containers.
-
-5. **`apply_positioning()`** — Relative offsets, fixed viewport coordinates, z-index sorting.
-
-6. **`extract()`** — Convert taffy layout into `LayoutBox` trees:
+3. **`extract()`** — Convert taffy layout into `LayoutBox` trees:
    - IFCs expand into line boxes with positioned runs
    - Inline-blocks retain their measured Taffy trees until `extract` knows the outer containing block. Only its geometry crosses tree boundaries because node IDs are local. `place_atom` moves static axes with the line and leaves externally anchored inset axes in place. Relative offsets apply once in the document positioning pass.
    - `extract` tracks the nearest positioned or transformed padding box, starting with the viewport. When static wrappers intervene, it reruns Taffy on the absolute subtree with a temporary parent of that size. The resulting `LayoutBox` stays under its original parent and keeps its static position on axes with both insets auto.
    - Scroll containers record content extents and shift children by scroll offsets
    - List markers (`::before`/`::after`) are prepended
    - Backgrounds and text runs are attached
+
+4. **`float_pass()`** restacks floats and reshapes adjacent lines.
+
+5. **`apply_positioning()`** applies relative, fixed and sticky offsets before descending, then sorts children by z-index. Extraction already applies scroll offsets in viewport coordinates. Sticky insets resolve against the nearest scrollport (the padding box or viewport), while the parent content area limits travel. A scrolling parent includes its scrollable extent in that limit.
 
 ## Core Types
 
@@ -147,8 +145,7 @@ The layout layer is gated by the **three-tier dirty model** (see [`dirty-model.m
 | `shape_ifc(...)` | Cosmic-text shaping at measure time |
 | `extract(...)` | Convert taffy → LayoutBox (IFCs, scroll, markers, hit-test) |
 | `float_pass(...)` | Post-layout: restack floats, clearance, line-shortening |
-| `apply_sticky(...)` | Sticky positioning per CSS `position: sticky` |
-| `apply_positioning(...)` | Relative/fixed/z-index |
+| `apply_positioning(...)` | Relative, fixed and sticky offsets and z-index sorting |
 | `hit_text(...)` | Hit-test point into text for selection |
 
 ## Related Knowledge

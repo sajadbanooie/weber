@@ -31,7 +31,7 @@ fn log_window() -> (Window, Rc<RefCell<Vec<String>>>) {
 | `gradient.rs` | Gradient rendering and painting |
 | `inline.rs` | Inline text flow and baseline alignment |
 | `pseudo.rs` | Pseudo-class state matching (:hover, :focus, etc.) |
-| `sticky.rs` | `position: sticky` with top inset |
+| `sticky.rs` | `position: sticky` on both axes, containing blocks and hit testing |
 | `scrollintoview.rs` | `scroll-into-view` behavior |
 | `dblclick.rs` | Double-click synthesis (4px within 500ms) |
 | `slots.rs` | Shadow DOM slot content projection |

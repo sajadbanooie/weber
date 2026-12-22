@@ -37,13 +37,11 @@ The core entry point is `layout_tree()` (called from `Document::relayout()`), wh
 
 2. **`compute_with_measure()`** — For IFCs, taffy assigns a width; the measure callback reshapes the paragraph's text at that width using cosmic-text (enables text wrapping and alignment).
 
-3. **`float_pass()`** — Post-layout: restack floats at container content edges, apply clearance, shorten line boxes beside floats.
+3. **`extract()`** — Convert taffy layout into `LayoutBox` trees (IFCs → line boxes, scroll containers → shift children, markers, hit-test data).
 
-4. **`apply_sticky()`** — Sticky positioning: `position: sticky` with inset thresholds relative to scroll containers.
+4. **`float_pass()`** restacks floats and reshapes adjacent lines.
 
-5. **`apply_positioning()`** — Relative offsets, fixed viewport coordinates, z-index sorting.
-
-6. **`extract()`** — Convert taffy layout into `LayoutBox` trees (IFCs → line boxes, scroll containers → shift children, markers, hit-test data).
+5. **`apply_positioning()`** applies relative, fixed and sticky offsets before descending, then sorts children by z-index. Extraction already applies scroll offsets in viewport coordinates. Sticky insets resolve against the nearest scrollport (the padding box or viewport), while the parent content area limits travel. A scrolling parent includes its scrollable extent in that limit.
 
 ## Core Types
 
@@ -108,8 +106,7 @@ pub struct TextRun {
 | `shape_ifc(entries, align, doc, styles, width)` | Cosmic-text shaping at measure time |
 | `extract(tree, doc, styles, ifcs, markers, scroll, taffy_node, origin_x, origin_y)` | Convert taffy → LayoutBox (IFCs, scroll, markers, hit-test data) |
 | `float_pass(root, doc, styles, ifcs, floats)` | Post-layout: restack floats, clearance, line-shortening |
-| `apply_sticky(lb, styles, scroll, viewport)` | Sticky positioning per CSS `position: sticky` |
-| `apply_positioning(lb, styles, viewport)` | Relative/fixed/z-index |
+| `apply_positioning(...)` | Relative, fixed and sticky offsets and z-index sorting |
 | `hit_text(lb, styles, point)` | Hit-test point into text for selection |
 
 ## Dependency Direction

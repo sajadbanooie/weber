@@ -528,6 +528,7 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     _ => crate::Position::Static,
                 };
             }
+            "inset" => style.inset = parse_sides(value),
             "top" => style.inset.top = parse_length(value),
             "right" => style.inset.right = parse_length(value),
             "bottom" => style.inset.bottom = parse_length(value),

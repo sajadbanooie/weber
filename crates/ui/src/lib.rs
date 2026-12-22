@@ -1679,10 +1679,11 @@ fn paint_layer(lb: &LayoutBox, styles: &StyleMap) -> Layer {
     }
 }
 
-/// Stacking-context boundary: positioned with an explicit z-index.
+/// Sticky boxes establish a stacking context even with z-index: auto.
 fn is_stacking_context(lb: &LayoutBox, styles: &StyleMap) -> bool {
     lb.node.and_then(|n| styles.get(n)).is_some_and(|st| {
         !st.transform_ops.is_empty()
+            || st.position == style::Position::Sticky
             || (st.position != style::Position::Static && st.z_index.is_some())
     })
 }

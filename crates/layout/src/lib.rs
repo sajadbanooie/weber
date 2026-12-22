@@ -213,8 +213,13 @@ pub fn layout_tree(
         -scroll.viewport_offset.1,
     );
     float_pass(&mut root, doc, styles, &mut ifcs, &floats);
-    apply_sticky(&mut root, styles, scroll, viewport);
-    apply_positioning(&mut root, styles, viewport);
+    let page = Sides {
+        left: 0.,
+        top: 0.,
+        right: viewport.0,
+        bottom: viewport.1,
+    };
+    apply_positioning(&mut root, styles, scroll, viewport, page, page);
     root
 }
 
@@ -409,69 +414,78 @@ fn find_box_mut<'a>(lb: &'a mut LayoutBox, node: NodeId) -> Option<&'a mut Layou
     None
 }
 
-/// Sticky positioning (top-inset v1): a sticky box flows normally
-/// until its top edge would cross its scroll container's content top
-/// + inset, then sticks — clamped so it never leaves the container's
-/// bottom edge. Page-level stickiness uses the viewport. Re-evaluates
-/// per relayout, so scrolling animates the stick for free.
-fn apply_sticky(lb: &mut LayoutBox, styles: &StyleMap, scroll: &ScrollState, viewport: (f32, f32)) {
-    fn walk(
-        lb: &mut LayoutBox,
-        styles: &StyleMap,
-        scroll: &ScrollState,
-        viewport: (f32, f32),
-        // Nearest clipping ancestor's content rect and the page's
-        // visible top, in absolute coordinates.
-        container: Option<(f32, f32, f32)>, // (content_top, content_bottom, viewport_top)
-        page_top: f32,
-    ) {
-        let mut container = container;
-        if let Some(n) = lb.node {
-            if let Some(st) = styles.get(n) {
-                // A clipping container becomes the sticky context for
-                // its descendants.
-                if st.overflow.x.clips() || st.overflow.y.clips() {
-                    let b = st.border_width;
-                    let pad_top = st.padding.top.resolve(lb.width, st.font_size, 0.0);
-                    let pad_bottom = st.padding.bottom.resolve(lb.width, st.font_size, 0.0);
-                    container = Some((
-                        lb.y + b.top + pad_top,
-                        lb.y + lb.height - b.bottom - pad_bottom,
-                        lb.y + b.top + pad_top,
-                    ));
-                }
-                if st.position == style_core::Position::Sticky && !st.inset.top.is_auto() {
-                    let t = st.inset.top.resolve(lb.height, st.font_size, 0.0);
-                    let (top_limit, bottom_limit) = match container {
-                        Some((ct, cb, _)) => (ct + t, cb),
-                        None => (page_top + t, page_top + viewport.1),
-                    };
-                    if lb.y < top_limit {
-                        let new_y = top_limit.min(bottom_limit - lb.height).max(lb.y);
-                        if new_y > lb.y {
-                            shift_box(lb, 0.0, new_y - lb.y);
-                        }
-                    }
-                }
-            }
-        }
-        for c in &mut lb.children {
-            walk(c, styles, scroll, viewport, container, page_top);
-        }
+/// CSS Position §3.4. Insets constrain the border box, while the
+/// containing block limits travel of the margin box. Never move a box
+/// away from its normal position just to fit an overflowing margin.
+fn sticky_delta(
+    pos: f32,
+    size: f32,
+    port: (f32, f32),
+    bounds: (f32, f32),
+    inset: (Option<f32>, Option<f32>),
+    margin: (f32, f32),
+) -> f32 {
+    let start = port.0 + inset.0.unwrap_or_default();
+    // Reduce the end inset when the sticky view rectangle is too small.
+    let end = (port.1 - inset.1.unwrap_or_default() - size).max(start);
+    if inset.0.is_some() && pos < start {
+        (start - pos).min(bounds.1 - margin.1 - size - pos).max(0.)
+    } else if inset.1.is_some() && pos > end {
+        (end - pos).max(bounds.0 + margin.0 - pos).min(0.)
+    } else {
+        0.
     }
-    walk(lb, styles, scroll, viewport, None, scroll.viewport_offset.1);
 }
 
-/// Post-pass: relative offsets, fixed viewport coordinates, and
-/// z-index paint ordering. (Absolute geometry is Taffy's.)
-fn apply_positioning(lb: &mut LayoutBox, styles: &StyleMap, viewport: (f32, f32)) {
-    for child in &mut lb.children {
-        apply_positioning(child, styles, viewport);
-    }
+/// Position ancestors first so descendants see the final scrollport
+/// and containing block in viewport coordinates. Extraction has already
+/// subtracted the page and element scroll offsets.
+fn apply_positioning(
+    lb: &mut LayoutBox,
+    styles: &StyleMap,
+    scroll: &ScrollState,
+    viewport: (f32, f32),
+    mut port: Sides<f32>,
+    mut bounds: Sides<f32>,
+) {
     let Some(style) = lb.node.and_then(|n| styles.get(n)) else {
+        for child in &mut lb.children {
+            apply_positioning(child, styles, scroll, viewport, port, bounds);
+        }
         return;
     };
     match style.position {
+        Position::Sticky => {
+            let font = style.font_size;
+            let margin =
+                |v: &Length| v.resolve_viewport(bounds.right - bounds.left, font, 0., viewport);
+            let inset = |v: &Length, span| {
+                (!v.is_auto()).then(|| v.resolve_viewport(span, font, 0., viewport))
+            };
+            let w = port.right - port.left;
+            let h = port.bottom - port.top;
+            let m = &style.margin;
+            let i = &style.inset;
+            let dx = sticky_delta(
+                lb.x,
+                lb.width,
+                (port.left, port.right),
+                (bounds.left, bounds.right),
+                (inset(&i.left, w), inset(&i.right, w)),
+                (margin(&m.left), margin(&m.right)),
+            );
+            let dy = sticky_delta(
+                lb.y,
+                lb.height,
+                (port.top, port.bottom),
+                (bounds.top, bounds.bottom),
+                (inset(&i.top, h), inset(&i.bottom, h)),
+                (margin(&m.top), margin(&m.bottom)),
+            );
+            if dx != 0. || dy != 0. {
+                shift_box(lb, dx, dy);
+            }
+        }
         Position::Relative => {
             let font = style.font_size;
             let dx = match (style.inset.left.is_auto(), style.inset.right.is_auto()) {
@@ -514,6 +528,41 @@ fn apply_positioning(lb: &mut LayoutBox, styles: &StyleMap, viewport: (f32, f32)
             shift_box(lb, dx, dy);
         }
         _ => {}
+    }
+    if !lb.children.is_empty() {
+        let b = style.border_width;
+        let padding_box = Sides {
+            left: lb.x + b.left,
+            top: lb.y + b.top,
+            right: lb.x + lb.width - b.right,
+            bottom: lb.y + lb.height - b.bottom,
+        };
+        let pad = |v: &Length| {
+            v.resolve_viewport(bounds.right - bounds.left, style.font_size, 0., viewport)
+        };
+        let p = &style.padding;
+        bounds = Sides {
+            left: padding_box.left + pad(&p.left),
+            top: padding_box.top + pad(&p.top),
+            right: padding_box.right - pad(&p.right),
+            bottom: padding_box.bottom - pad(&p.bottom),
+        };
+        if style.overflow.x.clips() || style.overflow.y.clips() {
+            // The visible padding box stays put. The content containing
+            // direct sticky children travels with the scrollable overflow.
+            port = padding_box;
+            if let Some(id) = lb.node {
+                let (x, y) = scroll.offsets.get(&id).copied().unwrap_or_default();
+                let (w, h) = scroll.extents.get(&id).copied().unwrap_or_default();
+                bounds.left -= x;
+                bounds.top -= y;
+                bounds.right = bounds.right.max(lb.x + w) - x;
+                bounds.bottom = bounds.bottom.max(lb.y + h) - y;
+            }
+        }
+        for child in &mut lb.children {
+            apply_positioning(child, styles, scroll, viewport, port, bounds);
+        }
     }
     // Stacking: stable sort children by z-index (auto = 0).
     lb.children.sort_by_key(|c| {

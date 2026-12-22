@@ -114,7 +114,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 | `dom` | Document tree: elements, text, shadow roots, attributes |
 | `style-core` | Shared computed-style vocabulary, UA styles and dialog defaults |
 | `style-stylo` | Servo's Stylo selector matching and cascade |
-| `layout` | Box layout with taffy and cosmic-text, table spans and collapsed borders |
+| `layout` | Box layout with taffy and cosmic-text, table spans, collapsed borders and sticky positioning |
 | `paint` | Scene vocabulary + PaintBackend trait (dependency-free) |
 | `paint-wgpu` | wgpu backend: sRGB color handling, SDF rects, glyph/image caches |
 | `ui` | Engine: Document + Window, events, focus, selection, Canvas2d |
