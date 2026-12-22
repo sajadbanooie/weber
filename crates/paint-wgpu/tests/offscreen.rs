@@ -845,6 +845,31 @@ fn real_backend_scroll_moves_text_pixels() {
 }
 
 #[test]
+fn rotated_box_antialiases_both_border_edges() {
+    let mut window = ui::Window::from_html(
+        r#"<body style="margin:0; background:white">
+            <div style="margin:50px; width:80px; height:60px; background:red;
+                        border:6px solid black; transform:rotate(23deg)"></div>
+           </body>"#,
+    );
+    window.pump();
+    let mut backend = paint_wgpu::WgpuBackend::new_headless(200, 200);
+    backend.present(window.scene());
+    let pixels = backend.read_pixels();
+    // Black against white on the outside, black against red on the inside.
+    let mut outer = 0;
+    let mut inner = 0;
+    for px in pixels.chunks_exact(4) {
+        if (10..245).contains(&px[0]) {
+            outer += usize::from(px[0] == px[1]);
+            inner += usize::from(px[1] == 0);
+        }
+    }
+    assert!(outer > 100, "only {outer} partially covered outer pixels");
+    assert!(inner > 100, "only {inner} partially covered inner pixels");
+}
+
+#[test]
 fn real_backend_transforms_rotate_rects() {
     // A wide red bar rotated 90° about its center becomes a TALL bar:
     // pixels left/right of center (outside the narrow column) stay

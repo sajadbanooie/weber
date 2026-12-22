@@ -162,6 +162,7 @@ struct VOut {
     @location(14) filter_m3: vec4f,
     @location(15) filter_t: vec4f,
     @location(16) @interpolate(flat) pattern: vec4f,
+    @location(17) @interpolate(flat) angled: u32,
 };
 
 fn clip_space(pixel: vec2f) -> vec2f {
@@ -183,12 +184,17 @@ fn quad_corner(vi: u32) -> vec2f {
 
 @vertex
 fn vs_rect(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
-    return quad(vi, inst);
+    return quad(vi, inst, true);
+}
+
+@vertex
+fn vs_text(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
+    return quad(vi, inst, false);
 }
 
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
-    var out = quad(vi, inst);
+    var out = quad(vi, inst, false);
     out.position = vec4f(quad_corner(vi) * 2.0 - 1.0, 0.0, 1.0);
     return out;
 }
@@ -197,7 +203,7 @@ fn vs_full(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
 // the vertical kernel halo around the transformed box, even beyond its clip.
 @vertex
 fn vs_horizontal(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
-    var out = quad(vi, inst);
+    var out = quad(vi, inst, false);
     let x = inst.xf0.xy;
     let y = inst.xf0.zw;
     let c = inst.pos + inst.size * 0.5;
@@ -209,18 +215,31 @@ fn vs_horizontal(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
     return out;
 }
 
-fn quad(vi: u32, inst: Instance) -> VOut {
+fn quad(vi: u32, inst: Instance, box_edges: bool) -> VOut {
     let corner = quad_corner(vi);
     var out: VOut;
+    // Give fragments centered just outside a sloping edge a chance to
+    // contribute. Map a device pixel's half-extents through the inverse
+    // linear transform, keeping the original box for the SDF and UVs.
+    let m = inst.xf0;
+    let det = abs(m.x * m.w - m.y * m.z);
+    let aligned = all(abs(m.yz) < vec2f(1e-6)) || all(abs(m.xw) < vec2f(1e-6));
+    var local = corner * inst.size;
+    out.angled = 0u;
+    if box_edges && !aligned && det > 1e-8 {
+        let pad = 0.5 * (abs(m.wy) + abs(m.zx)) / det;
+        local += (2.0 * corner - 1.0) * pad;
+        out.angled = 1u;
+    }
     // The item's affine transform (CSS transform), identity by default.
-    let p = inst.pos + corner * inst.size;
+    let p = inst.pos + local;
     let tp = vec2f(
         inst.xf0.x * p.x + inst.xf0.z * p.y + inst.xf1.x,
         inst.xf0.y * p.x + inst.xf0.w * p.y + inst.xf1.y,
     );
     out.position = vec4f(clip_space(tp), 0.0, 1.0);
     out.color = inst.color;
-    out.local = corner * inst.size;
+    out.local = local;
     out.size = inst.size;
     out.border_width = inst.border_width;
     out.pattern = inst.pattern;
@@ -242,6 +261,11 @@ fn quad(vi: u32, inst: Instance) -> VOut {
 fn sd_rounded_box(p: vec2f, half_size: vec2f, r: f32) -> f32 {
     let q = abs(p) - half_size + vec2f(r);
     return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn edge_coverage(d: f32) -> f32 {
+    let aa = max(0.5 * fwidth(d), 0.0001);
+    return 1.0 - smoothstep(-aa, aa, d);
 }
 
 fn coverage_blur(d: f32, blur: f32) -> f32 {
@@ -303,11 +327,12 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
     }
 
     let d = sd_rounded_box(p, half, r);
-    // The rasterizer already clips the quad to its straight edges.
+    // For axis-aligned boxes the rasterizer clips the quad to its straight edges.
     // Applying the SDF fade again leaks background through square corners.
     let q = abs(p) - half + vec2f(r);
     let straight = any(q <= vec2f(0.0)) && in.blur <= 0.0;
-    let cov = select(coverage_blur(d, in.blur), 1.0, straight);
+    let cov = select(select(coverage_blur(d, in.blur), 1.0, straight),
+                     edge_coverage(d), in.angled != 0u && in.blur <= 0.0);
 
     let bw = in.border_width;
     if all(bw <= vec4f(0.0)) {
@@ -319,13 +344,15 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
     let edges = vec4f(half.y + p.y, half.x - p.x, half.y - p.y, half.x + p.x);
     let inner = edges - bw;
     let inside = inner.w >= 0.0 && inner.x >= 0.0 && inner.y > 0.0 && inner.z > 0.0;
+    var inner_d = -min(min(inner.x, inner.y), min(inner.z, inner.w));
     var inner_cov = select(0.0, 1.0, inside);
     let adjacent = vec2f(select(bw.w, bw.y, p.x >= 0.0), select(bw.x, bw.z, p.y >= 0.0));
     let axes = vec2f(r) - adjacent;
     if all(axes > vec2f(0.0)) && all(q > vec2f(0.0)) {
-        let ellipse = (length(q / axes) - 1.0) * min(axes.x, axes.y);
-        inner_cov = 1.0 - smoothstep(-0.5, 0.5, ellipse);
+        inner_d = (length(q / axes) - 1.0) * min(axes.x, axes.y);
+        inner_cov = 1.0 - smoothstep(-0.5, 0.5, inner_d);
     }
+    inner_cov = select(inner_cov, edge_coverage(inner_d), in.angled != 0u);
 
     // Bisect joins in proportion to the adjacent widths.
     let dist = select(vec4f(1e30), edges / max(bw, vec4f(0.00001)), bw > vec4f(0.0));
@@ -433,10 +460,7 @@ fn fs_image(in: VOut) -> @location(0) vec4f {
     let p = in.local - half;
     let r = min(corner_radius(p, in.radius), min(half.x, half.y));
     let d = sd_rounded_box(p, half, r);
-    // The quad already clips square edges. Keep the rounded transition
-    // one device pixel wide under DPI scaling and transforms.
-    let aa = max(0.5 * fwidth(d), 0.0001);
-    let cov = select(1.0, 1.0 - smoothstep(-aa, aa, d), r > 0.0);
+    let cov = select(1.0, edge_coverage(d), r > 0.0 || in.angled != 0u);
     // Apply CSS filter color matrix to the image color.
     let f = apply_filter_matrix(
         vec4f(c.rgb * in.color.rgb, c.a * in.color.a),
@@ -1137,7 +1161,7 @@ impl WgpuBackend {
     /// Lazily spin up text rendering (loads system fonts).
     fn text_renderer(&mut self) -> &mut TextRenderer {
         if self.text.is_none() {
-            let pipeline = self.textured_pipeline("fs_text");
+            let pipeline = self.quad_pipeline("vs_text", "fs_text");
             self.text = Some(TextRenderer {
                 font_system: FontSystem::new(),
                 swash_cache: SwashCache::new(),

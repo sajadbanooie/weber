@@ -19,11 +19,18 @@ Images and rasterized gradients share `rgba_texture`, which premultiplies
 encoded RGB by alpha before linear sampling. This prevents transparent
 texels from bleeding color into scaled edges. `fs_image` restores straight
 RGB before CSS filters and applies rounded coverage only to alpha because
-the pipeline uses `ALPHA_BLENDING`. Square image edges rely on quad coverage.
+the pipeline uses `ALPHA_BLENDING`. Axis-aligned square image edges rely on quad coverage.
 
 ## Square corners
 
-For unblurred square corners, `fs_rect` uses the rasterized quad for outer
+For rotated or skewed boxes, the vertex shader expands the quad by the
+inverse-transformed half-pixel footprint while preserving the original
+box size. This lets the fragment shader evaluate partial coverage on
+both sides of sloping edges, including inner borders and image or gradient
+edges. Glyphs keep their original quads. See
+`rotated_box_antialiases_both_border_edges` in `tests/offscreen.rs`.
+
+For axis-aligned unblurred square corners, `fs_rect` uses the rasterized quad for outer
 coverage and a pixel-center test for the inner border. Applying the rounded
 box fade to these edges lets the background show through. At corners,
 neighboring fragments can even have identical distances, so guard against
