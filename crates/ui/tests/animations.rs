@@ -64,6 +64,7 @@ fn an_opacity_transition_fades_the_scene_alpha() {
     window.document().add_class(d, "dim");
     window.pump();
     window.scene();
+    let layouts = window.document().relayout_count();
     let alpha = |window: &mut Window| {
         window
             .scene()
@@ -78,6 +79,7 @@ fn an_opacity_transition_fades_the_scene_alpha() {
     assert!((a - 0.5).abs() < 0.05, "half-faded: {a}");
     window.advance_time(std::time::Duration::from_millis(600));
     assert_eq!(alpha(&mut window), 0.0, "faded out");
+    assert_eq!(window.document().relayout_count(), layouts);
 }
 
 #[test]

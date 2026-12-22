@@ -1612,7 +1612,7 @@ impl Window {
             .map(|n| self.propagation_path(n, true))
             .unwrap_or_default();
         self.hovered = target;
-        self.document.mark_restyle();
+        self.document.set_hover(target);
         // MouseLeave before MouseEnter.
         for &n in old_chain.iter().filter(|n| !new_chain.contains(n)) {
             self.dispatch(Event::MouseLeave(mouse_data(n, target)));
@@ -1712,7 +1712,7 @@ impl Window {
         }
         if self.hovered.is_some_and(|n| !self.document.is_connected(n)) {
             self.hovered = None;
-            self.document.mark_restyle();
+            self.document.set_hover(None);
         }
         if self.active.is_some_and(|n| !self.document.is_connected(n)) {
             self.active = None;
@@ -2188,13 +2188,7 @@ impl Window {
         self.activate_scripts();
         self.sync_style_state();
         self.run_animation_frame_callbacks();
-        self.document.set_now(self.now());
-        if self.document.animating() {
-            // Animations progress in the style layer: restyle each
-            // frame; the document relayouts only when the animated
-            // values move geometry (see mark_restyle).
-            self.document.mark_restyle();
-        }
+        self.document.advance_animations(self.now(), self.viewport);
         // Paint hooks: when the scene is stale, lay out first (the
         // hooks see their host's content-box size), then collect the
         // fragments of components that custom-paint.

@@ -8,13 +8,13 @@
 //! spec exists (the start value is the currently displayed one — so
 //! retargeting mid-flight is smooth); a keyframe animation starts when
 //! its `animation-name` appears on the node and stops when it
-//! disappears. Animating keeps the document dirty (every frame
-//! restyles while anything runs).
+//! disappears. Clock-only frames sample the cached natural styles of
+//! animated nodes without running the cascade again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use dom::{Document as Dom, NodeId};
+use dom::NodeId;
 use style_core::{
     AnimationDirection, AnimationSpec, Color, ComputedStyle, KeyframesMap, StyleMap, TimingFn,
     TransformOp, transform_compose,
@@ -306,214 +306,282 @@ struct NodeAnims {
     animations: Vec<ActiveAnimation>,
 }
 
-/// The animation engine: per-node transition/animation state.
+impl NodeAnims {
+    fn active(&self) -> bool {
+        !self.transitions.is_empty() || self.animations.iter().any(|a| a.needs_frame)
+    }
+
+    fn reconcile(
+        &mut self,
+        natural_style: &ComputedStyle,
+        prev: Option<&ComputedStyle>,
+        now: Duration,
+        keyframes: &KeyframesMap,
+        vp: (f32, f32),
+    ) {
+        // Match animation names against the previous list from the end.
+        // A name can occur more than once, and later entries paint on top.
+        let mut previous = std::mem::take(&mut self.animations);
+        for spec in natural_style.animations.iter().rev() {
+            let Some(stops_src) = keyframes.get(&spec.name) else {
+                continue;
+            };
+            if let Some(index) = previous.iter().rposition(|a| a.spec.name == spec.name) {
+                let mut animation = previous.remove(index);
+                animation.update_spec(spec, now);
+                self.animations.push(animation);
+                continue;
+            }
+            let mut tracks: BTreeMap<String, Vec<PropertyStop>> = Default::default();
+            // Merge duplicate offsets before applying declarations, so the
+            // last declaration of each property at that offset wins.
+            let mut ordered: Vec<_> = stops_src.iter().collect();
+            ordered.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            let mut remaining = ordered.as_slice();
+            while let Some((offset, _)) = remaining.first() {
+                let end = remaining.partition_point(|(other, _)| other.total_cmp(offset).is_eq());
+                let decls: Vec<_> = remaining[..end]
+                    .iter()
+                    .flat_map(|(_, decls)| decls.iter().cloned())
+                    .collect();
+                remaining = &remaining[end..];
+                let timing = decls
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == "animation-timing-function")
+                    .map(|(_, value)| style_core::decls::parse_timing(value));
+                let mut style = natural_style.clone();
+                style_core::apply_declarations(&mut style, &decls);
+                for (name, _) in decls {
+                    let Some(value) = anim_get(&style, &name, vp) else {
+                        continue;
+                    };
+                    let track = tracks.entry(name).or_default();
+                    if track.last().is_none_or(|stop| stop.offset != *offset) {
+                        track.push(PropertyStop {
+                            offset: *offset,
+                            value,
+                            timing,
+                        });
+                    }
+                }
+            }
+            self.animations.push(ActiveAnimation {
+                spec: spec.clone(),
+                tracks,
+                start: now,
+                paused_since: spec.paused.then_some(now),
+                needs_frame: false,
+            });
+        }
+        self.animations.reverse();
+
+        // --- transitions: (re)start on natural-value changes.
+        // Current displayed values for transition start points.
+        // Finished transitions settle at their target: drop them
+        // and do NOT restart from the mid-flight value this frame.
+        let mut just_finished: Vec<String> = Vec::new();
+        let mut keep = Vec::new();
+        for tr in self.transitions.drain(..) {
+            let natural_now = anim_get(natural_style, &tr.property, vp);
+            let alive = match natural_now {
+                Some(nv) => nv.approx_eq(&tr.to),
+                None => false,
+            };
+            if !alive {
+                continue; // retargeted away: may restart below
+            }
+            if tr.finished(now) {
+                just_finished.push(tr.property.clone());
+                continue;
+            }
+            keep.push(tr);
+        }
+        self.transitions = keep;
+        for spec in &natural_style.transitions {
+            if spec.duration <= 0.0 {
+                continue;
+            }
+            let props: Vec<String> = if spec.property == "all" {
+                ANIMATABLE.iter().map(|s| s.to_string()).collect()
+            } else {
+                expand_shorthand(&spec.property)
+            };
+            for prop in props {
+                let Some(nv) = anim_get(natural_style, &prop, vp) else {
+                    continue;
+                };
+                // Already animating toward this value: keep it;
+                // just-finished: settled at the target.
+                if self.transitions.iter().any(|t| t.property == prop)
+                    || just_finished.contains(&prop)
+                {
+                    continue;
+                }
+                let current = prev
+                    .and_then(|p| anim_get(p, &prop, vp))
+                    .unwrap_or_else(|| nv.clone());
+                if current.approx_eq(&nv) {
+                    continue; // no change — nothing to animate
+                }
+                self.transitions.push(ActiveTransition {
+                    property: prop,
+                    from: current,
+                    to: nv,
+                    start: now,
+                    duration: spec.duration,
+                    delay: spec.delay,
+                    timing: spec.timing,
+                });
+            }
+        }
+    }
+
+    fn sample(
+        &mut self,
+        natural_style: &ComputedStyle,
+        now: Duration,
+        vp: (f32, f32),
+    ) -> ComputedStyle {
+        let mut displayed = natural_style.clone();
+        // --- apply running transitions, then animations on top.
+        for tr in &self.transitions {
+            let t = ((now - tr.start).as_secs_f32() - tr.delay) / tr.duration;
+            let t = t.clamp(0.0, 1.0);
+            let v = AnimValue::lerp(&tr.from, &tr.to, tr.timing.eval(t));
+            anim_set(&mut displayed, &tr.property, &v);
+        }
+        for an in &mut self.animations {
+            let Some(phase) = an.sample(now) else {
+                continue;
+            };
+            for (property, stops) in &an.tracks {
+                let next = stops.partition_point(|stop| stop.offset < phase);
+                let after = stops.get(next);
+                if let Some(stop) = after.filter(|stop| stop.offset == phase) {
+                    anim_set(&mut displayed, property, &stop.value);
+                    continue;
+                }
+                let before = next.checked_sub(1).map(|i| &stops[i]);
+                let underlying = || anim_get(natural_style, property, vp);
+                let (from, start, timing) = match before {
+                    Some(stop) => (Some(stop.value.clone()), stop.offset, stop.timing),
+                    None => (underlying(), 0.0, None),
+                };
+                let (to, end) = match after {
+                    Some(stop) => (Some(stop.value.clone()), stop.offset),
+                    None => (underlying(), 1.0),
+                };
+                if let (Some(from), Some(to)) = (from, to) {
+                    let local = if start < end {
+                        (phase - start) / (end - start)
+                    } else {
+                        1.0
+                    };
+                    let eased = timing.unwrap_or(an.spec.timing).eval(local);
+                    let value = AnimValue::lerp(&from, &to, eased);
+                    anim_set(&mut displayed, property, &value);
+                }
+            }
+        }
+
+        displayed
+    }
+}
+
+/// Keep the unanimated base only for nodes with transitions or keyframes.
 #[derive(Default)]
 pub struct Animator {
-    nodes: HashMap<NodeId, NodeAnims>,
-    /// The styles as last DISPLAYED (with overrides) — transition
-    /// start values read from here.
-    displayed: StyleMap,
+    nodes: HashMap<NodeId, (ComputedStyle, NodeAnims)>,
 }
 
 impl Animator {
-    /// Whether anything is mid-flight (drives per-frame restyle).
     pub fn active(&self) -> bool {
-        self.nodes
-            .values()
-            .any(|n| !n.transitions.is_empty() || n.animations.iter().any(|a| a.needs_frame))
+        self.nodes.values().any(|(_, state)| state.active())
+    }
+
+    pub fn base(&self, node: NodeId) -> Option<&ComputedStyle> {
+        self.nodes.get(&node).map(|(base, _)| base)
+    }
+
+    /// Retarget only the nodes that participated in the hover cascade.
+    pub fn apply_hover(
+        &mut self,
+        styles: &mut StyleMap,
+        updates: Vec<(NodeId, style_core::ElementStyle)>,
+        now: Duration,
+        keyframes: &KeyframesMap,
+        vp: (f32, f32),
+    ) -> bool {
+        // Sample unaffected animations once. Updated nodes reconcile
+        // against the previous frame before sampling their new targets.
+        let mut pending = HashMap::new();
+        for (node, _) in &updates {
+            if let Some((_, state)) = self.nodes.remove(node) {
+                pending.insert(*node, state);
+            }
+        }
+        let mut needs_layout = self.tick(styles, now, vp);
+        for (node, mut update) in updates {
+            let mut state = pending.remove(&node).unwrap_or_default();
+            let prev = styles.get(node);
+            state.reconcile(&update.style, prev, now, keyframes, vp);
+            if !state.transitions.is_empty() || !state.animations.is_empty() {
+                let base = update.style;
+                update.style = state.sample(&base, now, vp);
+                self.nodes.insert(node, (base, state));
+            }
+            needs_layout |= prev.is_none_or(|old| !old.layout_eq(&update.style))
+                || !super::generated_layout_eq(styles.pseudo(node), update.pseudo.as_ref());
+            styles.set_element(node, update);
+        }
+        needs_layout
+    }
+
+    /// Sample only moving nodes. Return whether any box needs layout.
+    pub fn tick(&mut self, styles: &mut StyleMap, now: Duration, vp: (f32, f32)) -> bool {
+        let mut needs_layout = false;
+        self.nodes.retain(|&node, (base, state)| {
+            if state.active() {
+                state.transitions.retain(|tr| !tr.finished(now));
+                let next = state.sample(base, now, vp);
+                let current = styles.ensure(node);
+                needs_layout |= !current.layout_eq(&next);
+                *current = next;
+            }
+            !state.transitions.is_empty() || !state.animations.is_empty()
+        });
+        needs_layout
     }
 
     /// Reconcile the natural styles with the running state and produce
     /// the displayed styles for time `now`.
     pub fn animate(
         &mut self,
-        doc: &Dom,
-        natural: &StyleMap,
+        displayed: &StyleMap,
+        mut natural: StyleMap,
         now: Duration,
         keyframes: &KeyframesMap,
         vp: (f32, f32),
     ) -> StyleMap {
-        let mut out = StyleMap::default();
+        // Only nodes still styled can carry playback state into this cascade.
+        let mut old = std::mem::take(&mut self.nodes);
         for (node, natural_style) in natural.iter() {
-            let entry = self.nodes.entry(node).or_default();
+            let mut entry = old
+                .remove(&node)
+                .map(|(_, state)| state)
+                .unwrap_or_default();
 
-            // Match animation names against the previous list from the end.
-            // A name can occur more than once, and later entries paint on top.
-            let mut previous = std::mem::take(&mut entry.animations);
-            for spec in natural_style.animations.iter().rev() {
-                let Some(stops_src) = keyframes.get(&spec.name) else {
-                    continue;
-                };
-                if let Some(index) = previous.iter().rposition(|a| a.spec.name == spec.name) {
-                    let mut animation = previous.remove(index);
-                    animation.update_spec(spec, now);
-                    entry.animations.push(animation);
-                    continue;
-                }
-                let mut tracks: BTreeMap<String, Vec<PropertyStop>> = Default::default();
-                // Merge duplicate offsets before applying declarations, so the
-                // last declaration of each property at that offset wins.
-                let mut ordered: Vec<_> = stops_src.iter().collect();
-                ordered.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-                let mut remaining = ordered.as_slice();
-                while let Some((offset, _)) = remaining.first() {
-                    let end =
-                        remaining.partition_point(|(other, _)| other.total_cmp(offset).is_eq());
-                    let decls: Vec<_> = remaining[..end]
-                        .iter()
-                        .flat_map(|(_, decls)| decls.iter().cloned())
-                        .collect();
-                    remaining = &remaining[end..];
-                    let timing = decls
-                        .iter()
-                        .rev()
-                        .find(|(name, _)| name == "animation-timing-function")
-                        .map(|(_, value)| style_core::decls::parse_timing(value));
-                    let mut style = natural_style.clone();
-                    style_core::apply_declarations(&mut style, &decls);
-                    for (name, _) in decls {
-                        let Some(value) = anim_get(&style, &name, vp) else {
-                            continue;
-                        };
-                        let track = tracks.entry(name).or_default();
-                        if track.last().is_none_or(|stop| stop.offset != *offset) {
-                            track.push(PropertyStop {
-                                offset: *offset,
-                                value,
-                                timing,
-                            });
-                        }
-                    }
-                }
-                entry.animations.push(ActiveAnimation {
-                    spec: spec.clone(),
-                    tracks,
-                    start: now,
-                    paused_since: spec.paused.then_some(now),
-                    needs_frame: false,
-                });
-            }
-            entry.animations.reverse();
-
-            // --- transitions: (re)start on natural-value changes.
-            let mut displayed = natural_style.clone();
-            // Current displayed values for transition start points.
-            let prev = self.displayed.get(node);
-            // Finished transitions settle at their target: drop them
-            // and do NOT restart from the mid-flight value this frame.
-            let mut just_finished: Vec<String> = Vec::new();
-            let mut keep = Vec::new();
-            for tr in entry.transitions.drain(..) {
-                let natural_now = anim_get(natural_style, &tr.property, vp);
-                let alive = match natural_now {
-                    Some(nv) => nv.approx_eq(&tr.to),
-                    None => false,
-                };
-                if !alive {
-                    continue; // retargeted away: may restart below
-                }
-                if tr.finished(now) {
-                    just_finished.push(tr.property.clone());
-                    continue;
-                }
-                keep.push(tr);
-            }
-            entry.transitions = keep;
-            for spec in &natural_style.transitions {
-                if spec.duration <= 0.0 {
-                    continue;
-                }
-                let props: Vec<String> = if spec.property == "all" {
-                    ANIMATABLE.iter().map(|s| s.to_string()).collect()
-                } else {
-                    expand_shorthand(&spec.property)
-                };
-                for prop in props {
-                    let Some(nv) = anim_get(natural_style, &prop, vp) else {
-                        continue;
-                    };
-                    // Already animating toward this value: keep it;
-                    // just-finished: settled at the target.
-                    if entry.transitions.iter().any(|t| t.property == prop)
-                        || just_finished.contains(&prop)
-                    {
-                        continue;
-                    }
-                    let current = prev
-                        .and_then(|p| anim_get(p, &prop, vp))
-                        .unwrap_or_else(|| nv.clone());
-                    if current.approx_eq(&nv) {
-                        continue; // no change — nothing to animate
-                    }
-                    entry.transitions.push(ActiveTransition {
-                        property: prop,
-                        from: current,
-                        to: nv,
-                        start: now,
-                        duration: spec.duration,
-                        delay: spec.delay,
-                        timing: spec.timing,
-                    });
-                }
-            }
-
-            // --- apply running transitions, then animations on top.
-            for tr in &entry.transitions {
-                let t = ((now - tr.start).as_secs_f32() - tr.delay) / tr.duration;
-                let t = t.clamp(0.0, 1.0);
-                let v = AnimValue::lerp(&tr.from, &tr.to, tr.timing.eval(t));
-                anim_set(&mut displayed, &tr.property, &v);
-            }
-            for an in &mut entry.animations {
-                let Some(phase) = an.sample(now) else {
-                    continue;
-                };
-                for (property, stops) in &an.tracks {
-                    let next = stops.partition_point(|stop| stop.offset < phase);
-                    let after = stops.get(next);
-                    if let Some(stop) = after.filter(|stop| stop.offset == phase) {
-                        anim_set(&mut displayed, property, &stop.value);
-                        continue;
-                    }
-                    let before = next.checked_sub(1).map(|i| &stops[i]);
-                    let underlying = || anim_get(natural_style, property, vp);
-                    let (from, start, timing) = match before {
-                        Some(stop) => (Some(stop.value.clone()), stop.offset, stop.timing),
-                        None => (underlying(), 0.0, None),
-                    };
-                    let (to, end) = match after {
-                        Some(stop) => (Some(stop.value.clone()), stop.offset),
-                        None => (underlying(), 1.0),
-                    };
-                    if let (Some(from), Some(to)) = (from, to) {
-                        let local = if start < end {
-                            (phase - start) / (end - start)
-                        } else {
-                            1.0
-                        };
-                        let eased = timing.unwrap_or(an.spec.timing).eval(local);
-                        let value = AnimValue::lerp(&from, &to, eased);
-                        anim_set(&mut displayed, property, &value);
-                    }
-                }
-            }
-
-            if entry.transitions.is_empty() && entry.animations.is_empty() {
-                self.nodes.remove(&node);
-            }
-            out.ensure(node).clone_from(&displayed);
-            // Pseudo-element styles pass through unanimated (animating
-            // pseudo rules is a v1 gap).
-            if let Some(ps) = natural.pseudo(node) {
-                *out.ensure_pseudo(node) = ps.clone();
+            entry.reconcile(natural_style, displayed.get(node), now, keyframes, vp);
+            if !entry.transitions.is_empty() || !entry.animations.is_empty() {
+                self.nodes.insert(node, (natural_style.clone(), entry));
             }
         }
-        // Drop state for nodes no longer styled.
-        let styled: Vec<NodeId> = natural.iter().map(|(n, _)| n).collect();
-        self.nodes
-            .retain(|n, _| styled.contains(n) || doc.is_connected(*n));
-        self.displayed = out.clone();
-        out
+        // Reuse the cascade's map, including unchanged nodes and pseudo styles.
+        for (&node, (base, state)) in &mut self.nodes {
+            *natural.ensure(node) = state.sample(base, now, vp);
+        }
+        natural
     }
 }
 

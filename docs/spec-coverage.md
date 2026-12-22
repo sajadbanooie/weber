@@ -964,9 +964,10 @@ in `demo/tests/boot.rs`).
   three dirty tiers — `mark_dirty` (full relayout), `mark_restyle`
   (recompute styles; relayout only when `ComputedStyle::layout_eq`
   says geometry moved), and `mark_repaint` (scene rebuild only, for
-  selection/caret/component repaints). Hover/active/focus and
-  per-frame animation ticks take the restyle tier, so color/opacity
-  transitions never touch taffy.
+  selection/caret/component repaints). Active and focus changes use
+  the restyle tier. Hover-only changes rematch dependent elements
+  and propagate changed inherited values. Animation ticks interpolate from cached base styles
+  without selector matching and run layout only when geometry changes.
 - `Module` trait + `Ui::dispatch`/`drain_events`: all behavior above
   the box-rendering layer is user-land Rust, including widgets (which
   live in their own `widgets` crate, built on the public `ui` API).

@@ -24,8 +24,19 @@ node, plus `StyleMap::pseudo` for `::before`/`::after`/`::backdrop`.
 Stylo's Servo parser preference for `:has()` is enabled before stylesheets
 are parsed. The selector adapter uses the DOM element's address as its
 opaque identity so relative selector anchors and per-pass caches see the
-same identity across wrappers. The cache is rebuilt on every style pass,
-so mutations and restyles can change the matching ancestors and siblings.
+same identity across wrappers. Selector caches are shared within a single subject so cached relative
+and nth-selector results cannot hide another subject's hover dependencies.
+
+## Incremental hover matching
+
+Each element records which nodes' `:hover` states its selectors consulted,
+including failed matches and pseudo-element rules. `StyleMap` replaces
+these dependencies on every update. The symmetric difference of the
+old and new composed ancestor chains identifies the changed inputs.
+`StyloEngine::hover_updates` processes their dependents parent-first,
+propagating only changes to inherited values through light and shadow
+children. The shared `inherited_fields!` list controls both inheritance
+and propagation. Animated parents supply their unanimated base values.
 
 ## Gotchas
 

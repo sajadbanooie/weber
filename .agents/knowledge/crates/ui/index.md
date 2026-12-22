@@ -66,6 +66,14 @@ Full filter notes: `../../css/css-filters.md`.
 
 ## CSS animation playback
 
+On a cascade, `Animator::animate` reads transition start values from the
+document's displayed styles and caches the natural style for each node
+with playback state. It reuses the cascade's map for the new display.
+On clock-only frames, `Document::advance_animations` calls `Animator::tick`
+to sample moving nodes from those bases. Only changes that fail
+`layout_eq` require layout. Pending restyles and full invalidations take
+precedence so the next cascade refreshes the bases before sampling.
+
 The animator matches existing CSS animations by name from the end of the
 list, retaining playback time across style changes and preserving the order
 in which animations override properties. Paused animations use a fixed sample

@@ -13,7 +13,10 @@
 //! `var()`), pseudo-elements (`::before` …), and computed-value types
 //! beyond the shared vocabulary.
 
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Debug};
+use style_core::ElementStyle;
 
 use dom::{Document, NodeId};
 use selectors::Element;
@@ -427,6 +430,7 @@ struct El<'a> {
     doc: &'a Document,
     node: NodeId,
     state: &'a StyleState,
+    hover_reads: &'a RefCell<HashSet<NodeId>>,
     /// Set when matching against a host's pseudo-element: the
     /// pseudo-element delegates element info to the host but matches
     /// its pseudo component and parents to the host.
@@ -440,32 +444,16 @@ impl<'a> Debug for El<'a> {
 }
 
 impl<'a> El<'a> {
-    fn new(doc: &'a Document, node: NodeId, state: &'a StyleState) -> Option<Self> {
-        doc.is_element(node).then_some(El {
-            doc,
+    fn related(&self, node: NodeId) -> Option<Self> {
+        self.doc.is_element(node).then_some(El {
             node,
-            state,
             pseudo: None,
+            ..*self
         })
     }
 
     fn element(&self) -> &dom::ElementData {
         self.doc.element(self.node).expect("element")
-    }
-
-    /// The host's `::before`/`::after` pseudo-element wrapper.
-    fn pseudo_el(
-        doc: &'a Document,
-        host: NodeId,
-        state: &'a StyleState,
-        pe: style::selector_parser::PseudoElement,
-    ) -> Self {
-        El {
-            doc,
-            node: host,
-            state,
-            pseudo: Some(pe),
-        }
     }
 }
 
@@ -483,9 +471,7 @@ impl<'a> Element for El<'a> {
             // The pseudo-element's parent is its host.
             return Some(*self).map(|s| El { pseudo: None, ..s });
         }
-        self.doc
-            .parent(self.node)
-            .and_then(|p| El::new(self.doc, p, self.state))
+        self.doc.parent(self.node).and_then(|p| self.related(p))
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
@@ -498,33 +484,28 @@ impl<'a> Element for El<'a> {
 
     fn containing_shadow_host(&self) -> Option<Self> {
         let root = style_core::scope_of(self.doc, self.node)?;
-        El::new(self.doc, self.doc.shadow_host(root)?, self.state)
+        self.related(self.doc.shadow_host(root)?)
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
         let parent = self.doc.parent(self.node)?;
         let siblings = self.doc.children(parent);
         let pos = siblings.iter().position(|&n| n == self.node)?;
-        siblings[..pos]
-            .iter()
-            .rev()
-            .find_map(|&n| El::new(self.doc, n, self.state))
+        siblings[..pos].iter().rev().find_map(|&n| self.related(n))
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
         let parent = self.doc.parent(self.node)?;
         let siblings = self.doc.children(parent);
         let pos = siblings.iter().position(|&n| n == self.node)?;
-        siblings[pos + 1..]
-            .iter()
-            .find_map(|&n| El::new(self.doc, n, self.state))
+        siblings[pos + 1..].iter().find_map(|&n| self.related(n))
     }
 
     fn first_element_child(&self) -> Option<Self> {
         self.doc
             .children(self.node)
             .iter()
-            .find_map(|&n| El::new(self.doc, n, self.state))
+            .find_map(|&n| self.related(n))
     }
 
     fn is_html_element_in_html_document(&self) -> bool {
@@ -577,7 +558,10 @@ impl<'a> Element for El<'a> {
         };
         match pc {
             Pc::Focus => self.state.focused == Some(self.node),
-            Pc::Hover => ancestor_or_self(self.state.hovered),
+            Pc::Hover => {
+                self.hover_reads.borrow_mut().insert(self.node);
+                ancestor_or_self(self.state.hovered)
+            }
             Pc::FocusWithin => {
                 // True if self or any ancestor is focused.
                 let mut cur = Some(self.node);
@@ -709,16 +693,6 @@ impl StyleEngine for StyloEngine {
 
     fn compute_styles_with(&self, doc: &Document, state: &StyleState) -> StyleMap {
         let mut map = StyleMap::default();
-        let mut caches = SelectorCaches::default();
-        let mut context = MatchingContext::new(
-            MatchingMode::Normal,
-            None,
-            &mut caches,
-            QuirksMode::NoQuirks,
-            NeedsSelectorFlags::No,
-            MatchingForInvalidation::No,
-        );
-
         // Tree-order walk (document + every shadow tree) gives
         // correct inheritance: parents compute before children.
         let mut roots = doc.tree_roots();
@@ -733,217 +707,318 @@ impl StyleEngine for StyloEngine {
                 continue;
             }
 
-            let mut style = style_core::ComputedStyle::default();
-            // Inherit the subset of properties CSS inherits
-            // (through shadow boundaries, from the host). Inheritance
-            // is the cascade's weakest source, so it goes FIRST; UA
-            // declarations follow (apply_ua_style).
-            if let Some(parent) = style_core::inheritance_parent(doc, node)
-                && let Some(parent_style) = map.get(parent)
-            {
-                style.color = parent_style.color;
-                style.caret_color = parent_style.caret_color;
-                style.font_size = parent_style.font_size;
-                style.font_family = parent_style.font_family.clone();
-                style.font_weight = parent_style.font_weight;
-                style.line_height = parent_style.line_height;
-                style.text_align = parent_style.text_align;
-                style.white_space = parent_style.white_space;
-                style.border_collapse = parent_style.border_collapse;
-                style.font_style = parent_style.font_style;
-                style.text_decoration = parent_style.text_decoration;
-                style.letter_spacing = parent_style.letter_spacing;
-                style.word_spacing = parent_style.word_spacing;
-                style.text_shadow = parent_style.text_shadow.clone();
-                style.custom = parent_style.custom.clone();
-                // SVG presentation attributes inherit per SVG.
-                style.fill = parent_style.fill;
-                style.fill_opacity = parent_style.fill_opacity;
-                style.fill_rule_evenodd = parent_style.fill_rule_evenodd;
-                style.stroke = parent_style.stroke;
-                style.stroke_opacity = parent_style.stroke_opacity;
-                style.stroke_width = parent_style.stroke_width;
-            }
-            style_core::apply_ua_style(&mut style, doc, node);
+            let parent = style_core::inheritance_parent(doc, node).and_then(|p| map.get(p));
+            let result = self.cascade_element(doc, node, state, parent);
+            map.set_element(node, result);
+        }
+        map
+    }
 
-            // Collect matching declarations: (specificity, order).
-            let el = El {
-                doc,
-                node,
-                state,
-                pseudo: None,
-            };
-            // Scope-aware matching: document rules match the light
-            // DOM only; a component's rules only its own shadow tree.
-            let scope = style_core::scope_of(doc, node);
-            let mut matched: Vec<(u32, usize, &Decl)> = Vec::new();
-            let empty = Vec::new();
-            let rules: &[Rule] = match scope {
-                None => &self.rules,
-                Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
-            };
-            // Match ::part in the host's scope, retaining Stylo's selector
-            // specificity, state, conditional rules and shorthand expansion.
-            let outer = if el.element().attr("part").is_some() {
-                el.containing_shadow_host()
-            } else {
-                None
-            };
-            let outer_rules = outer.map(|host| match style_core::scope_of(doc, host.node) {
-                Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
-                None => &self.rules,
+    fn hover_updates<'a>(
+        &self,
+        doc: &Document,
+        state: &StyleState,
+        old_hover: Option<NodeId>,
+        styles: &StyleMap,
+        base: &dyn Fn(NodeId) -> Option<&'a ComputedStyle>,
+    ) -> Option<Vec<(NodeId, ElementStyle)>> {
+        let chain =
+            |target| std::iter::successors(target, |&n| doc.flat_parent(n)).collect::<HashSet<_>>();
+        let old = chain(old_hover);
+        let new = chain(state.hovered);
+        // Parents must settle before children, even when both were
+        // independently invalidated by different selectors.
+        let mut pending = BTreeSet::new();
+        for &source in old.symmetric_difference(&new) {
+            for node in styles.hover_dependents(source) {
+                let depth = std::iter::successors(Some(node), |&n| doc.flat_parent(n)).count();
+                pending.insert((depth, node.0));
+            }
+        }
+        let mut updates: Vec<(NodeId, ElementStyle)> = Vec::new();
+        let mut indices = HashMap::<NodeId, usize>::new();
+        while let Some((depth, id)) = pending.pop_first() {
+            let node = NodeId(id);
+            let parent = style_core::inheritance_parent(doc, node).and_then(|p| {
+                indices
+                    .get(&p)
+                    .map(|&i| &updates[i].1.style)
+                    .or_else(|| base(p))
             });
-            for (part, sheet) in [
-                (false, rules),
-                (true, outer_rules.map_or(&[][..], Vec::as_slice)),
+            let result = self.cascade_element(doc, node, state, parent);
+            if !inherited_eq(base(node)?, &result.style) {
+                for &child in doc.children(node) {
+                    if doc.is_element(child) {
+                        pending.insert((depth + 1, child.0));
+                    }
+                }
+                if let Some(root) = doc.shadow_root(node) {
+                    for &child in doc.children(root) {
+                        if doc.is_element(child) {
+                            pending.insert((depth + 2, child.0));
+                        }
+                    }
+                }
+            }
+            indices.insert(node, updates.len());
+            updates.push((node, result));
+        }
+        Some(updates)
+    }
+}
+
+// Keep propagation and inheritance in lockstep as the supported subset grows.
+macro_rules! inherited_fields {
+    ($($field:ident),* $(,)?) => {
+        fn inherit(style: &mut ComputedStyle, parent: &ComputedStyle) {
+            $(style.$field.clone_from(&parent.$field);)*
+        }
+        fn inherited_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+            true $(&& a.$field == b.$field)*
+        }
+    };
+}
+
+inherited_fields!(
+    color,
+    caret_color,
+    font_size,
+    font_family,
+    font_weight,
+    line_height,
+    text_align,
+    white_space,
+    border_collapse,
+    font_style,
+    text_decoration,
+    letter_spacing,
+    word_spacing,
+    text_shadow,
+    custom,
+    fill,
+    fill_opacity,
+    fill_rule_evenodd,
+    stroke,
+    stroke_opacity,
+    stroke_width
+);
+
+impl StyloEngine {
+    fn cascade_element(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        state: &StyleState,
+        parent: Option<&ComputedStyle>,
+    ) -> ElementStyle {
+        let reads = RefCell::new(HashSet::new());
+        let mut pseudo = None;
+        // A shared :has() or nth-of cache can hide another subject's
+        // hover reads. Share selector caches only within one subject.
+        let mut caches = SelectorCaches::default();
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            QuirksMode::NoQuirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+
+        let mut style = style_core::ComputedStyle::default();
+        // Inherit the subset of properties CSS inherits
+        // (through shadow boundaries, from the host). Inheritance
+        // is the cascade's weakest source, so it goes FIRST; UA
+        // declarations follow (apply_ua_style).
+        if let Some(parent_style) = parent {
+            inherit(&mut style, parent_style);
+        }
+        style_core::apply_ua_style(&mut style, doc, node);
+
+        // Collect matching declarations: (specificity, order).
+        let el = El {
+            doc,
+            node,
+            state,
+            pseudo: None,
+            hover_reads: &reads,
+        };
+        // Scope-aware matching: document rules match the light
+        // DOM only; a component's rules only its own shadow tree.
+        let scope = style_core::scope_of(doc, node);
+        let mut matched: Vec<(u32, usize, &Decl)> = Vec::new();
+        let empty = Vec::new();
+        let rules: &[Rule] = match scope {
+            None => &self.rules,
+            Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
+        };
+        // Match ::part in the host's scope, retaining Stylo's selector
+        // specificity, state, conditional rules and shorthand expansion.
+        let outer = if el.element().attr("part").is_some() {
+            el.containing_shadow_host()
+        } else {
+            None
+        };
+        let outer_rules = outer.map(|host| match style_core::scope_of(doc, host.node) {
+            Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
+            None => &self.rules,
+        });
+        for (part, sheet) in [
+            (false, rules),
+            (true, outer_rules.map_or(&[][..], Vec::as_slice)),
+        ] {
+            let start = matched.len();
+            for rule in sheet {
+                if rule.selector.is_part() != part
+                    || rule
+                        .media
+                        .as_ref()
+                        .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
+                    || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
+                {
+                    continue;
+                }
+                let matches = |ctx: &mut MatchingContext<SelectorImpl>| {
+                    matches_selector(&rule.selector, 0, None, el, ctx)
+                };
+                let matched_selector = if part {
+                    context.with_shadow_host(outer, matches)
+                } else {
+                    matches(&mut context)
+                };
+                if matched_selector {
+                    for decl in &rule.decls {
+                        matched.push((rule.specificity, rule.order, decl));
+                    }
+                }
+            }
+            matched[start..].sort_by_key(|&(spec, order, _)| (spec, order));
+        }
+        let mut slotted_decls = Vec::new();
+        if let Some(sr) = doc.parent(node).and_then(|host| doc.shadow_root(host))
+            && let Some(slotted) = self.scoped_slotted.get(&sr)
+        {
+            for (compound, decls) in slotted {
+                if style_core::decls::matches_compound(doc, node, compound) {
+                    slotted_decls.extend(decls);
+                }
+            }
+        }
+        let defaults = doc
+            .default_style(node)
+            .map(parse_declarations)
+            .unwrap_or_default();
+        let inline = doc
+            .element(node)
+            .and_then(|el| el.attr("style"))
+            .map(parse_declarations)
+            .unwrap_or_default();
+
+        // Collect variables first so each var() resolves at its original
+        // cascade position. A fallback must never replay over author CSS.
+        let custom = |important| {
+            matched.iter().filter_map(move |(_, _, d)| {
+                (d.important == important && d.name.starts_with("--"))
+                    .then_some((&d.name, &d.value))
+            })
+        };
+        for (name, value) in defaults
+            .iter()
+            .map(|(n, v)| (n, v))
+            .chain(custom(false))
+            .chain(
+                slotted_decls
+                    .iter()
+                    .copied()
+                    .chain(&inline)
+                    .map(|(n, v)| (n, v)),
+            )
+            .chain(custom(true))
+        {
+            if name.starts_with("--") {
+                style.custom.insert(name.clone(), value.clone());
+            }
+        }
+        if style.custom.values().any(|v| v.contains("var(")) {
+            let lookups = style.custom.clone();
+            for v in style.custom.values_mut() {
+                if let Some(resolved) = style_core::decls::substitute_vars(v, &lookups) {
+                    *v = resolved;
+                }
+            }
+        }
+        for decl in &defaults {
+            apply_resolved(&mut style, decl);
+        }
+        apply_sorted(&mut style, &matched, false);
+        for decl in slotted_decls.into_iter().chain(&inline) {
+            apply_resolved(&mut style, decl);
+        }
+        apply_sorted(&mut style, &matched, true);
+
+        // Pseudo-elements: `::before`/`::after` styles inherit
+        // from the host's computed style; their rules match
+        // against the pseudo-element parameter (inline styles do
+        // NOT apply to pseudos, per css-pseudo-4).
+        if self.has_pseudo {
+            for (kind, pseudo_arg) in [
+                (0u8, style::selector_parser::PseudoElement::Before),
+                (1u8, style::selector_parser::PseudoElement::After),
+                (2u8, style::selector_parser::PseudoElement::Backdrop),
             ] {
-                let start = matched.len();
-                for rule in sheet {
-                    if rule.selector.is_part() != part
-                        || rule
-                            .media
-                            .as_ref()
-                            .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
+                let pel = El {
+                    pseudo: Some(pseudo_arg),
+                    ..el
+                };
+                let mut pmatched: Vec<(u32, usize, &Decl)> = Vec::new();
+                for rule in rules {
+                    if rule
+                        .media
+                        .as_ref()
+                        .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
                         || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
                     {
                         continue;
                     }
-                    let matches = |ctx: &mut MatchingContext<SelectorImpl>| {
-                        matches_selector(&rule.selector, 0, None, el, ctx)
-                    };
-                    let matched_selector = if part {
-                        context.with_shadow_host(outer, matches)
-                    } else {
-                        matches(&mut context)
-                    };
-                    if matched_selector {
+                    if matches_selector(&rule.selector, 0, None, pel, &mut context) {
                         for decl in &rule.decls {
-                            matched.push((rule.specificity, rule.order, decl));
+                            pmatched.push((rule.specificity, rule.order, decl));
                         }
                     }
                 }
-                matched[start..].sort_by_key(|&(spec, order, _)| (spec, order));
-            }
-            let mut slotted_decls = Vec::new();
-            if let Some(sr) = doc.parent(node).and_then(|host| doc.shadow_root(host))
-                && let Some(slotted) = self.scoped_slotted.get(&sr)
-            {
-                for (compound, decls) in slotted {
-                    if style_core::decls::matches_compound(doc, node, compound) {
-                        slotted_decls.extend(decls);
+                if !pmatched.is_empty() {
+                    let mut pstyle = style.clone();
+                    pstyle.content = style_core::ContentValue::Normal;
+                    pmatched.sort_by_key(|&(s, o, _)| (s, o));
+                    apply_sorted(&mut pstyle, &pmatched, false);
+                    apply_sorted(&mut pstyle, &pmatched, true);
+                    resolve_border_widths(&mut pstyle);
+                    let ps = pseudo.get_or_insert_with(style_core::PseudoStyles::default);
+                    if kind == 0 {
+                        ps.before = Some(pstyle);
+                    } else if kind == 1 {
+                        ps.after = Some(pstyle);
+                    } else {
+                        ps.backdrop = Some(pstyle);
                     }
                 }
             }
-            let defaults = doc
-                .default_style(node)
-                .map(parse_declarations)
-                .unwrap_or_default();
-            let inline = doc
-                .element(node)
-                .and_then(|el| el.attr("style"))
-                .map(parse_declarations)
-                .unwrap_or_default();
-
-            // Collect variables first so each var() resolves at its original
-            // cascade position. A fallback must never replay over author CSS.
-            let custom = |important| {
-                matched.iter().filter_map(move |(_, _, d)| {
-                    (d.important == important && d.name.starts_with("--"))
-                        .then_some((&d.name, &d.value))
-                })
-            };
-            for (name, value) in defaults
-                .iter()
-                .map(|(n, v)| (n, v))
-                .chain(custom(false))
-                .chain(
-                    slotted_decls
-                        .iter()
-                        .copied()
-                        .chain(&inline)
-                        .map(|(n, v)| (n, v)),
-                )
-                .chain(custom(true))
-            {
-                if name.starts_with("--") {
-                    style.custom.insert(name.clone(), value.clone());
-                }
-            }
-            if style.custom.values().any(|v| v.contains("var(")) {
-                let lookups = style.custom.clone();
-                for v in style.custom.values_mut() {
-                    if let Some(resolved) = style_core::decls::substitute_vars(v, &lookups) {
-                        *v = resolved;
-                    }
-                }
-            }
-            for decl in &defaults {
-                apply_resolved(&mut style, decl);
-            }
-            apply_sorted(&mut style, &matched, false);
-            for decl in slotted_decls.into_iter().chain(&inline) {
-                apply_resolved(&mut style, decl);
-            }
-            apply_sorted(&mut style, &matched, true);
-
-            // Pseudo-elements: `::before`/`::after` styles inherit
-            // from the host's computed style; their rules match
-            // against the pseudo-element parameter (inline styles do
-            // NOT apply to pseudos, per css-pseudo-4).
-            if self.has_pseudo {
-                for (kind, pseudo_arg) in [
-                    (0u8, style::selector_parser::PseudoElement::Before),
-                    (1u8, style::selector_parser::PseudoElement::After),
-                    (2u8, style::selector_parser::PseudoElement::Backdrop),
-                ] {
-                    let pel = El::pseudo_el(doc, node, state, pseudo_arg);
-                    let mut pmatched: Vec<(u32, usize, &Decl)> = Vec::new();
-                    for rule in rules {
-                        if rule
-                            .media
-                            .as_ref()
-                            .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
-                            || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
-                        {
-                            continue;
-                        }
-                        if matches_selector(&rule.selector, 0, None, pel, &mut context) {
-                            for decl in &rule.decls {
-                                pmatched.push((rule.specificity, rule.order, decl));
-                            }
-                        }
-                    }
-                    if !pmatched.is_empty() {
-                        let mut pstyle = style.clone();
-                        pstyle.content = style_core::ContentValue::Normal;
-                        pmatched.sort_by_key(|&(s, o, _)| (s, o));
-                        apply_sorted(&mut pstyle, &pmatched, false);
-                        apply_sorted(&mut pstyle, &pmatched, true);
-                        resolve_border_widths(&mut pstyle);
-                        let ps = map.ensure_pseudo(node);
-                        if kind == 0 {
-                            ps.before = Some(pstyle);
-                        } else if kind == 1 {
-                            ps.after = Some(pstyle);
-                        } else {
-                            ps.backdrop = Some(pstyle);
-                        }
-                    }
-                }
-            }
-
-            // Keep closed dialogs hidden even when the author sets
-            // display (e.g. flex) for the open dialog.
-            if let Some(element) = doc.element(node)
-                && element.tag == "dialog"
-                && matches!(element.attr("open"), None | Some("false"))
-            {
-                style.display = style_core::Display::None;
-            }
-            resolve_border_widths(&mut style);
-            *map.ensure(node) = style;
         }
-        map
+
+        // Keep closed dialogs hidden even when the author sets
+        // display (e.g. flex) for the open dialog.
+        if let Some(element) = doc.element(node)
+            && element.tag == "dialog"
+            && matches!(element.attr("open"), None | Some("false"))
+        {
+            style.display = style_core::Display::None;
+        }
+        resolve_border_widths(&mut style);
+        ElementStyle {
+            style,
+            pseudo,
+            hover_reads: reads.into_inner(),
+        }
     }
 }
 
@@ -1257,6 +1332,83 @@ mod tests {
         };
         let map = engine.compute_styles_with(&doc, &state);
         assert_eq!(map.get(div).unwrap().background, Color::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn hover_updates_follow_selector_reads_and_inheritance() {
+        let mut doc = Document::new();
+        let group = doc.create_element("section");
+        let a = doc.create_element("button");
+        let b = doc.create_element("span");
+        let child = doc.create_element("i");
+        let other = doc.create_element("aside");
+        doc.append_child(doc.root(), group);
+        doc.append_child(group, a);
+        doc.append_child(group, b);
+        doc.append_child(b, child);
+        doc.append_child(doc.root(), other);
+        let engine = StyloEngine::new(
+            "section:hover { background: red }
+             button:hover + span { color: blue }
+             section:has(button:hover) span::before { content: 'on' }
+             aside:hover { color: red }",
+        );
+        let mut styles = engine.compute_styles(&doc);
+        let mut old = None;
+        for target in [Some(a), Some(b), Some(a), None] {
+            let state = StyleState {
+                hovered: target,
+                ..Default::default()
+            };
+            let updates = engine
+                .hover_updates(&doc, &state, old, &styles, &|n| styles.get(n))
+                .unwrap();
+            assert!(updates.iter().all(|(node, _)| *node != other));
+            let expected = engine.compute_styles_with(&doc, &state);
+            for (node, update) in updates {
+                styles.set_element(node, update);
+            }
+            for node in [group, a, b, child, other] {
+                let actual = styles.get(node).unwrap();
+                let full = expected.get(node).unwrap();
+                assert_eq!(actual.background, full.background);
+                assert_eq!(actual.color, full.color);
+                assert_eq!(
+                    styles.pseudo(node).is_some(),
+                    expected.pseudo(node).is_some()
+                );
+            }
+            assert_eq!(styles.pseudo(b).is_some(), target == Some(a));
+            old = target;
+        }
+    }
+
+    #[test]
+    fn moving_between_siblings_skips_shared_ancestors_and_unrelated_branches() {
+        let mut doc = Document::new();
+        let group = doc.create_element("div");
+        doc.append_child(doc.root(), group);
+        let buttons: Vec<_> = (0..100)
+            .map(|_| {
+                let node = doc.create_element("button");
+                doc.append_child(group, node);
+                node
+            })
+            .collect();
+        let engine = StyloEngine::new(":hover { background: red }");
+        let mut state = StyleState {
+            hovered: Some(buttons[0]),
+            ..Default::default()
+        };
+        let styles = engine.compute_styles_with(&doc, &state);
+        state.hovered = Some(buttons[1]);
+        let updates = engine
+            .hover_updates(&doc, &state, Some(buttons[0]), &styles, &|n| styles.get(n))
+            .unwrap();
+        assert_eq!(
+            updates.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            buttons[..2]
+        );
     }
 
     #[test]

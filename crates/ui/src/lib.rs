@@ -228,6 +228,8 @@ pub struct Document {
     /// Set when only a restyle may be needed (state pseudos) — see
     /// [`Document::mark_restyle`].
     restyle_only: bool,
+    /// Hover target represented by the current selector dependencies.
+    styled_hover: Option<NodeId>,
     /// Full relayouts performed (diagnostics).
     relayout_count: u64,
     scene: Option<Scene>,
@@ -311,6 +313,7 @@ impl Document {
             styles: StyleMap::default(),
             layout: None,
             restyle_only: false,
+            styled_hover: None,
             relayout_count: 0,
             scene: None,
             style_state: StyleState::default(),
@@ -433,13 +436,34 @@ impl Document {
         self.mark_dirty();
     }
 
+    pub(crate) fn set_hover(&mut self, target: Option<NodeId>) {
+        self.style_state.hovered = target;
+        self.mark_repaint();
+    }
+
     pub(crate) fn set_style_state(&mut self, state: StyleState) {
         self.style_state = state;
     }
 
-    /// The document clock (the Window sets it before each scene build).
-    pub(crate) fn set_now(&mut self, now: std::time::Duration) {
+    /// Pending style or tree changes reconcile animations at the new time
+    /// during the normal cascade. Otherwise only sample moving nodes.
+    pub(crate) fn advance_animations(&mut self, now: std::time::Duration, viewport: (f32, f32)) {
         self.now = now;
+        if self.layout.is_none()
+            || self.restyle_only
+            || self.styled_hover != self.style_state.hovered
+            || !self.animating()
+        {
+            return;
+        }
+        if viewport != self.last_viewport {
+            self.mark_dirty();
+            return;
+        }
+        self.mark_repaint();
+        if self.animator.tick(&mut self.styles, now, viewport) {
+            self.relayout_with_current_styles(viewport);
+        }
     }
 
     /// A transition or animation is mid-flight: the next frame differs.
@@ -1321,9 +1345,13 @@ impl Document {
             .engine
             .compute_styles_with(&self.doc, &self.style_state);
 
-        let keyframes = self.engine.keyframes().clone();
-        self.animator
-            .animate(&self.doc, &natural, self.now, &keyframes, viewport)
+        self.animator.animate(
+            &self.styles,
+            natural,
+            self.now,
+            self.engine.keyframes(),
+            viewport,
+        )
     }
 
     /// The `@font-face` descriptor alias for a face:
@@ -1350,12 +1378,11 @@ impl Document {
         }
     }
 
-    fn relayout(&mut self, viewport: (f32, f32)) {
+    fn relayout_with_current_styles(&mut self, viewport: (f32, f32)) {
         self.register_font_faces();
         // Housekeeping: drop svg caches of removed nodes.
         let doc = &self.doc;
         self.svg_cache.retain(|n, _| doc.is_connected(*n));
-        self.styles = self.compute_styles(viewport);
         let images = &self.images;
         let intrinsics = move |doc: &dom::Document, node: NodeId| {
             let el = doc.element(node)?;
@@ -1409,26 +1436,42 @@ impl Document {
     }
 
     fn relayout_if_needed(&mut self, viewport: (f32, f32)) {
-        if self.layout.is_none() {
-            self.relayout(viewport);
-            self.restyle_only = false;
-        } else if self.restyle_only {
-            self.restyle_only = false;
-            self.restyle(viewport);
+        if self.layout.is_some() && !self.restyle_only {
+            if self.styled_hover == self.style_state.hovered {
+                return;
+            }
+            if self.last_viewport == viewport
+                && let Some(updates) = self.engine.hover_updates(
+                    &self.doc,
+                    &self.style_state,
+                    self.styled_hover,
+                    &self.styles,
+                    &|node| self.animator.base(node).or_else(|| self.styles.get(node)),
+                )
+            {
+                self.styled_hover = self.style_state.hovered;
+                if self.animator.apply_hover(
+                    &mut self.styles,
+                    updates,
+                    self.now,
+                    self.engine.keyframes(),
+                    viewport,
+                ) {
+                    self.relayout_with_current_styles(viewport);
+                }
+                return;
+            }
         }
-    }
 
-    /// Restyle and keep the cached layout tree when the differences
-    /// are paint-only (colors, shadows, opacity, transforms — see
-    /// [`ComputedStyle::layout_eq`]); fall back to a full relayout
-    /// when geometry actually moved.
-    fn restyle(&mut self, viewport: (f32, f32)) {
+        self.styled_hover = self.style_state.hovered;
+        // Use the same animated styles for the geometry check and layout.
         let styles = self.compute_styles(viewport);
-        if paint_only_change(&self.styles, &styles) {
-            self.styles = styles;
-        } else {
+        let needs_layout = self.layout.is_none() || !paint_only_change(&self.styles, &styles);
+        self.styles = styles;
+        self.restyle_only = false;
+        if needs_layout {
             self.layout = None;
-            self.relayout(viewport);
+            self.relayout_with_current_styles(viewport);
         }
     }
 
@@ -1606,15 +1649,35 @@ impl Document {
 // containers — positioned content inside a scroller orders within it.
 // Deep negative-z descendants of in-flow subtrees stay local.
 
+// Generated text runs retain the pseudo-element's metrics and color.
+fn generated_layout_eq(
+    old: Option<&style::PseudoStyles>,
+    new: Option<&style::PseudoStyles>,
+) -> bool {
+    let same = |a: Option<&style::ComputedStyle>, b: Option<&style::ComputedStyle>| match (a, b) {
+        (Some(a), Some(b)) => a.layout_eq(b) && a.color == b.color,
+        (None, None) => true,
+        _ => false,
+    };
+    same(
+        old.and_then(|p| p.before.as_ref()),
+        new.and_then(|p| p.before.as_ref()),
+    ) && same(
+        old.and_then(|p| p.after.as_ref()),
+        new.and_then(|p| p.after.as_ref()),
+    )
+}
+
 /// Are two style maps equal except for paint-level properties?
 /// (Same nodes, and `layout_eq` on every style.) A node appearing or
 /// disappearing always counts as a layout change.
 fn paint_only_change(old: &StyleMap, new: &StyleMap) -> bool {
-    old.iter()
-        .all(|(n, o)| new.get(n).is_some_and(|s| o.layout_eq(s)))
-        && new
-            .iter()
-            .all(|(n, s)| old.get(n).is_some_and(|o| o.layout_eq(s)))
+    old.iter().all(|(n, o)| {
+        new.get(n).is_some_and(|s| o.layout_eq(s))
+            && generated_layout_eq(old.pseudo(n), new.pseudo(n))
+    }) && new
+        .iter()
+        .all(|(n, s)| old.get(n).is_some_and(|o| o.layout_eq(s)))
 }
 
 fn paint_segments(

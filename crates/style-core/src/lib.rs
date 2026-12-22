@@ -33,6 +33,7 @@ pub use values::{
 pub use decls::{apply_declarations, parse_declarations};
 
 use dom::{Document, NodeId};
+use std::collections::{HashMap, HashSet};
 
 /// `::before`/`::after` styles for one host element.
 #[derive(Clone, Debug, Default)]
@@ -43,15 +44,69 @@ pub struct PseudoStyles {
     pub backdrop: Option<ComputedStyle>,
 }
 
+/// One cascade result, including the hover states consulted while matching.
+#[derive(Default)]
+pub struct ElementStyle {
+    pub style: ComputedStyle,
+    pub pseudo: Option<PseudoStyles>,
+    pub hover_reads: HashSet<NodeId>,
+}
+
 /// Resolved style for every element in a document.
 /// Keyed by `NodeId` so lookups are O(1).
 #[derive(Clone, Debug, Default)]
 pub struct StyleMap {
     styles: Vec<Option<ComputedStyle>>,
-    pseudo: std::collections::HashMap<NodeId, PseudoStyles>,
+    pseudo: HashMap<NodeId, PseudoStyles>,
+    // Direct :hover rules need no per-element forward/reverse sets.
+    self_hover: HashSet<NodeId>,
+    hover_reads: HashMap<NodeId, HashSet<NodeId>>,
+    hover_dependents: HashMap<NodeId, HashSet<NodeId>>,
 }
 
 impl StyleMap {
+    pub fn hover_dependents(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.self_hover.get(&node).copied().into_iter().chain(
+            self.hover_dependents
+                .get(&node)
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
+    }
+
+    /// Replace the previous dependencies too, since selector matching can
+    /// short-circuit differently after a state change.
+    pub fn set_element(&mut self, node: NodeId, mut result: ElementStyle) {
+        if result.hover_reads.remove(&node) {
+            self.self_hover.insert(node);
+        } else {
+            self.self_hover.remove(&node);
+        }
+        if let Some(old) = self.hover_reads.remove(&node) {
+            for source in old {
+                if let Some(set) = self.hover_dependents.get_mut(&source) {
+                    set.remove(&node);
+                }
+            }
+        }
+        if !result.hover_reads.is_empty() {
+            for &source in &result.hover_reads {
+                self.hover_dependents
+                    .entry(source)
+                    .or_default()
+                    .insert(node);
+            }
+            self.hover_reads.insert(node, result.hover_reads);
+        }
+        if let Some(pseudo) = result.pseudo {
+            self.pseudo.insert(node, pseudo);
+        } else {
+            self.pseudo.remove(&node);
+        }
+        *self.ensure(node) = result.style;
+    }
+
     pub fn get(&self, node: NodeId) -> Option<&ComputedStyle> {
         self.styles.get(node.0 as usize).and_then(Option::as_ref)
     }
@@ -107,6 +162,19 @@ pub struct FontFaceDecl {
 pub type KeyframesMap = std::collections::HashMap<String, Vec<(f32, Vec<(String, String)>)>>;
 
 pub trait StyleEngine {
+    /// Optional incremental cascade for a hover-only change. The lookup
+    /// supplies unanimated parent styles. None requests a full cascade.
+    fn hover_updates<'a>(
+        &self,
+        _doc: &Document,
+        _state: &StyleState,
+        _old_hover: Option<NodeId>,
+        _styles: &StyleMap,
+        _base: &dyn Fn(NodeId) -> Option<&'a ComputedStyle>,
+    ) -> Option<Vec<(NodeId, ElementStyle)>> {
+        None
+    }
+
     fn compute_styles(&self, doc: &Document) -> StyleMap {
         self.compute_styles_with(doc, &StyleState::default())
     }

@@ -40,7 +40,7 @@ These tiers are drained in order per restyle cycle: `mark_dirty` first, then `ma
 
 **When it's triggered**:
 - **Style-only changes**: property values changing (color, background, border, etc.) on already-laid-out elements
-- Pseudo-class state changes: `:hover`, `:active`, `:focus`, `:focus-within`, `:checked`, `:enabled`, `:disabled`
+- Pseudo-class state changes: `:active`, `:focus`, `:focus-within`, `:checked`, `:enabled`, `:disabled`
 - CSS custom property (`var()`) changes
 - `!important` toggling
 - `background-image` gradient changes (color stops, but not structure)
@@ -48,14 +48,22 @@ These tiers are drained in order per restyle cycle: `mark_dirty` first, then `ma
 - `@media` query changes (when evaluated per restyle against live viewport)
 
 **What it does** (the critical part):
-1. **Recomputes computed styles** for the affected nodes and their descendants that have style-dependent descendants
-2. **Checks `ComputedStyle::layout_eq`** — if geometry hasn't changed, **skips relayout entirely**
-3. Only if `layout_eq` returns false does it trigger a full relayout (escalating to `mark_dirty`)
-4. After styles + optional relayout, **rebuilds the Scene** from the (possibly updated) layout
-
-**Why this matters**: Hover/focus/animation state changes typically only need `mark_restyle`. The framework can recompute colors/backgrounds/transforms without reflowing the entire box tree. This is why CSS transitions/animations of `opacity`, `color`, `font-size`, `line-height`, `margin`, `padding`, `border-width`, `border-radius`, and `transform` never touch taffy — they take the restyle tier.
+1. `Document::relayout_if_needed` computes the document's animated styles once.
+2. With a cached layout, `paint_only_change` compares the old and new maps using `ComputedStyle::layout_eq`.
+3. The document stores the new styles. Paint-only changes keep the cached layout. Geometry changes pass through `relayout_with_current_styles`, which uses the stored map without repeating the cascade or animation update.
+4. The next scene build uses the updated styles and layout.
 
 **`ComputedStyle::layout_eq`**: This method compares the old and new `ComputedStyle` for a `LayoutBox`. It returns `true` if the geometry (position, size, borders, margins, padding) is unchanged, allowing the framework to skip taffy relayout.
+
+### Hover-only invalidation
+
+`Document::set_hover` invalidates the scene. When a layout exists and no
+broader restyle is pending, the document compares the last styled target
+with the latest target. Stylo returns updates for changed hover dependencies
+and inherited values. The animator reconciles these nodes against their
+previous displayed styles. Layout runs only for geometry or generated
+text changes. Engines that omit `StyleEngine::hover_updates` use a full
+cascade. DOM and viewport invalidation always take precedence.
 
 ### 3. `mark_repaint` — Scene Rebuild Only
 
@@ -100,10 +108,11 @@ restyle_cycle():
 |---|---|---|
 | `color` / `background-color` change | `mark_restyle` | Color is pure style; no geometry change |
 | `font-size` / `line-height` change | `mark_restyle` | May affect text metrics but often layout_eq returns true |
-| `margin` / `padding` / `border-width` change | `mark_restyle` → may escalate to `mark_dirty` | These affect box geometry; `layout_eq` decides |
+| `margin` / `padding` / `border-width` change | `mark_restyle` → may require layout | These affect box geometry; `layout_eq` decides |
 | `transform` (translate/scale/rotate) | `mark_restyle` | Visual only; layout unaffected per spec, `layout_eq` usually true |
 | `border-radius` change | `mark_restyle` | Affects clip but not layout sizing |
-| `:hover` / `:active` / `:focus` | `mark_restyle` | State pseudo-classes; geometry unchanged |
+| `:hover` | `set_hover` | Incremental cascade when available |
+| `:active` / `:focus` | `mark_restyle` | Geometry checked after the cascade |
 | `width: 200px` → `width: 300px` | `mark_dirty` | Changes containing block, forces relayout |
 | `display: none` → `display: block` | `mark_dirty` | Structural change |
 | `position: static` → `position: absolute` | `mark_dirty` | Takes element out of flow |
@@ -123,8 +132,8 @@ The dirty model is **the primary mechanism** that lets Weber stay interactive in
 
 With the three-tier model:
 
-- **Color/opacity/transform animations**: ~0 cost — just restyle + scene rebuild, no taffy
-- **Hover/focus state**: cheap — restyle tier, only nodes under the cursor are re-styled
+- **Color/opacity/transform animations** sample cached base styles and rebuild the scene without selector matching or layout.
+- **Hover and focus** reuse layout for paint-only changes.
 - **Text selection / caret**: cheap — repaint tier, just highlight update
 - **Initial load / major structural changes**: expensive but rare — full relayout
 
@@ -156,7 +165,7 @@ If you're extending the dirty model (e.g., adding a fourth tier for some new cas
 
 1. **Is it a geometry-affecting property** (margin, padding, border-width, width, height, position, float)? → Likely `mark_dirty`, but verify with `layout_eq`.
 2. **Is it a visual-only property** (color, background, border-color, border-radius, transform)? → `mark_restyle`, almost certainly won't touch taffy.
-3. **Is it state-related** (:hover, :focus, :checked, component state)? → `mark_restyle`.
+3. **Is it state-related** (:focus, :checked, component state)? → `mark_restyle`.
 4. **Is it selection/caret/scroll/repaint request**? → `mark_repaint`.
 
 ### When Debugging Performance
