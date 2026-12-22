@@ -8,6 +8,20 @@ It drives the five-tier dirty model (`mark_dirty` → `mark_restyle` → `mark_l
 `mark_scroll` → `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
 
+## Document selection
+
+`Window::get_selection()` and `Document::get_selection()` borrow the same
+anchor and focus used by mouse input, highlights and clipboard extraction.
+`Range` in `src/selection.rs` stores ordered snapshots in rendered character
+coordinates. Validate against run carets because whitespace collapsing can
+move a space across a span boundary. `layout::selection_hit` permits trailing
+space inside an inline formatting context. Widget `hit_text_any` stays strict.
+A run's line number is local to its formatting context.
+
+Stationary drag scrolling uses one elapsed-time calculation shared by
+`scene()` and `pump()`. Both frame scheduling and `next_deadline()` can wake
+the embedder. Test both paths with `advance_time` in `tests/selection.rs`.
+
 ## Temporary sizing
 
 `window.layout_override(node)` exposes `width_px`, `height_px`,

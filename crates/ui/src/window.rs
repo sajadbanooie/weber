@@ -186,6 +186,8 @@ struct ScrollbarDrag {
     grab: f32,
 }
 
+const SELECTION_TICK: Duration = Duration::from_nanos(16_666_667);
+
 struct SelectionScroll {
     point: (f32, f32),
     last: Duration,
@@ -251,12 +253,8 @@ pub struct Window {
     selection_scroll: Option<SelectionScroll>,
     /// A scrollbar drag is in progress (press landed on a scrollbar).
     scrollbar_drag: Option<ScrollbarDrag>,
-    /// A left press awaiting its post-delivery double-click check
-    /// (double-click synthesis: same target within 4px and 500ms,
-    /// per platform convention).
-    pending_dblclick: Option<(NodeId, MouseData)>,
-    /// The last delivered left press, for the double-click check.
-    last_mousedown: Option<(NodeId, f32, f32, Duration)>,
+    /// Target, position, time and click count of the previous left press.
+    last_mousedown: Option<(NodeId, f32, f32, Duration, u32)>,
     event_queue: Vec<Event>,
     listeners: Vec<ListenerEntry>,
     /// Registered mutation observers.
@@ -311,7 +309,6 @@ impl Window {
             active: None,
             selecting: false,
             selection_scroll: None,
-            pending_dblclick: None,
             last_mousedown: None,
             scrollbar_drag: None,
             event_queue: Vec::new(),
@@ -531,6 +528,11 @@ impl Window {
             .iter()
             .filter(|t| t.callback.is_some())
             .map(|t| t.deadline)
+            .chain(
+                self.selection_scroll
+                    .as_ref()
+                    .map(|s| s.last + SELECTION_TICK),
+            )
             .min()?;
         Some(self.start + earliest)
     }
@@ -1194,31 +1196,41 @@ impl Window {
     /// selection, dragging extends it, release ends it; shift+click
     /// extends the existing selection; a press elsewhere clears it.
     /// Changes queue a `Select` event after the input event.
-    pub fn dispatch(&mut self, event: Event) {
-        match &event {
+    pub fn dispatch(&mut self, mut event: Event) {
+        let target = event.target();
+        match &mut event {
             Event::MouseMove(_) => {
                 // :hover follows the (retargeted) cursor owner. Not
                 // cancelable.
-                let t = event.target().map(|t| self.retargeted_target(t));
+                let t = target.map(|t| self.retargeted_target(t));
                 self.update_hover(t);
             }
             Event::MouseDown(d) if d.buttons != 0 => {
                 // :active while a button is held (any press sets it;
                 // a release clears it).
-                let t = event.target().map(|t| self.retargeted_target(t));
+                let t = target.map(|t| self.retargeted_target(t));
                 if self.active != t {
                     self.active = t;
                     self.document.mark_restyle();
                 }
-                // Double-click detection is recorded here; the
-                // DblClick event itself synthesizes AFTER the press's
-                // delivery (in the default-action stage — queued
-                // events drain mid-dispatch, and the press must reach
-                // components first, per UI Events ordering).
+                // Carry the count on each queued press, even when several
+                // input events arrive before pump().
                 if d.button == MouseButton::Left {
-                    if let Some(t) = t {
-                        self.pending_dblclick = Some((t, *d));
+                    let now = self.now();
+                    let target = t.or_else(|| self.hit_test((d.x, d.y)));
+                    d.detail = 1;
+                    if let Some((prev, x, y, when, count)) = self.last_mousedown
+                        && Some(prev) == target
+                        && !d.modifiers.shift
+                        && (d.x - x).abs() <= 4.
+                        && (d.y - y).abs() <= 4.
+                        && now.saturating_sub(when) <= Duration::from_millis(500)
+                    {
+                        d.detail = count + 1;
                     }
+                    self.last_mousedown = target
+                        .filter(|_| d.detail < 3 && !d.modifiers.shift)
+                        .map(|t| (t, d.x, d.y, now, d.detail));
                 }
             }
             Event::MouseUp(_) | Event::PointerCancel(_) => {
@@ -1327,6 +1339,24 @@ impl Window {
         }
         self.event_queue.push(event);
         if let Some(target) = select_event_at {
+            self.event_queue.push(Event::Select { target });
+        }
+    }
+
+    fn select_click_unit(&mut self, data: &MouseData, line: bool) {
+        let point = (data.x, data.y);
+        if self.focus_in_component()
+            || self.scrollbar_drag.is_some()
+            || !self.point_allows_selection(point)
+        {
+            return;
+        }
+        let unit = self.document.click_unit(line, point, self.viewport);
+        if let Some(unit) = unit
+            && self.document.selection() != Some(unit)
+        {
+            self.document.set_selection(Some(unit));
+            let target = self.select_event_target(unit.1);
             self.event_queue.push(Event::Select { target });
         }
     }
@@ -1494,45 +1524,17 @@ impl Window {
                         self.focus(t);
                     }
                 }
-                // Double-click synthesis: queued now that the press
-                // has been delivered (it lands after this press in
-                // the event stream, per UI Events ordering).
+                // Deliver after the second press and before a possible
+                // third press already waiting in this batch.
                 if data.button == MouseButton::Left {
-                    if let Some((t, d)) = self.pending_dblclick.take() {
-                        let now = self.now();
-                        let is_double = self.last_mousedown.is_some_and(|(pt, px, py, when)| {
-                            pt == t
-                                && (d.x - px).abs() <= 4.0
-                                && (d.y - py).abs() <= 4.0
-                                && now.saturating_sub(when) <= Duration::from_millis(500)
-                        });
-                        if is_double {
-                            let mut data = d;
-                            data.detail = 2;
-                            self.event_queue.push(Event::DblClick(data));
-                        }
-                        self.last_mousedown = Some((t, d.x, d.y, now));
+                    match data.detail {
+                        2 => self.propagate(&Event::DblClick(*data)),
+                        3 => self.select_click_unit(data, true),
+                        _ => {}
                     }
                 }
             }
-            Event::DblClick(data) => {
-                // Word selection — widgets with their own selection
-                // handle their own dblclick (component-level).
-                if !self.focus_in_component() {
-                    let point = (data.x, data.y);
-                    let viewport = self.viewport;
-                    if let Some(p) = self.document.hit_text(point, viewport) {
-                        if let Some(word) = self.document.word_at(viewport, p) {
-                            let prev = self.document.selection();
-                            self.document.set_selection(Some(word));
-                            if prev != Some(word) {
-                                let target = self.select_event_target(p);
-                                self.event_queue.push(Event::Select { target });
-                            }
-                        }
-                    }
-                }
-            }
+            Event::DblClick(data) => self.select_click_unit(data, false),
             // Activation behavior for submit/reset buttons: a click on
             // the button (or any descendant, including its shadow
             // chrome) submits or resets the owning form.
@@ -1863,6 +1865,14 @@ impl Window {
         self.sweep_detached();
         self.activate_scripts();
         self.upgrade_components();
+        let now = self.now();
+        if self
+            .selection_scroll
+            .as_ref()
+            .is_some_and(|s| now >= s.last + SELECTION_TICK)
+        {
+            self.tick_selection_scroll(now);
+        }
         for _ in 0..32 {
             let mut did_work = false;
             // Microtasks queued outside a task (by the embedder or a
@@ -2281,18 +2291,9 @@ impl Window {
         });
     }
 
-    /// The scene to paint this frame. Animation-frame callbacks run
-    /// first (before the scene is built — they may dirty it).
-    pub fn scene(&mut self) -> &paint::Scene {
-        self.sweep_detached();
-        self.upgrade_components();
-        self.activate_scripts();
-        self.sync_style_state();
-        self.run_animation_frame_callbacks();
-        let now = self.now();
-        self.document.advance_animations(now, self.viewport);
-        let pending = self.document.pending_events.len();
-        self.document.tick_motion(now);
+    // Frame and timer wake-ups share the last timestamp so that a
+    // pump followed by a redraw cannot apply the same interval twice.
+    fn tick_selection_scroll(&mut self, now: Duration) -> bool {
         let mut selected = false;
         if let Some(SelectionScroll {
             point,
@@ -2319,6 +2320,22 @@ impl Window {
                 selected = true;
             }
         }
+        selected
+    }
+
+    /// The scene to paint this frame. Animation-frame callbacks run
+    /// first (before the scene is built — they may dirty it).
+    pub fn scene(&mut self) -> &paint::Scene {
+        self.sweep_detached();
+        self.upgrade_components();
+        self.activate_scripts();
+        self.sync_style_state();
+        self.run_animation_frame_callbacks();
+        let now = self.now();
+        self.document.advance_animations(now, self.viewport);
+        let pending = self.document.pending_events.len();
+        self.document.tick_motion(now);
+        let selected = self.tick_selection_scroll(now);
         // A release may reach the scroll limit on the last scheduled frame.
         // Deliver its notification even if no further input arrives.
         if selected || self.document.pending_events.len() > pending {

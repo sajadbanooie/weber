@@ -330,3 +330,144 @@ fn stationary_selection_is_frame_rate_independent_and_stops() {
     assert!((a.0 - b.0).abs() < 0.01);
     assert_eq!(a.1, b.1);
 }
+
+#[test]
+fn trailing_space_and_multiclick_use_the_visual_line() {
+    let mut w = Window::from_html("<p>first<br>hello <b>world</b><br>last</p>");
+    w.advance_time(std::time::Duration::ZERO);
+    w.scene();
+    let world = text_box(&mut w, " world");
+    let point = (world.x + world.width + 90., world.y + world.height / 2.);
+    let end = ui::TextPoint {
+        node: world.text.as_ref().unwrap().node,
+        offset: 6,
+    };
+    assert_eq!(w.document().hit_text_any(point, (800., 600.)), None);
+    down(&mut w, point, false);
+    up(&mut w, point);
+    assert_eq!(selection(&mut w), Some((end, end)));
+    assert!(w.document().create_range(end, end).unwrap().collapsed());
+    down(&mut w, point, false);
+    up(&mut w, point);
+    assert_eq!(
+        w.document().selected_text((800., 600.)).as_deref(),
+        Some("world")
+    );
+    down(&mut w, point, false);
+    up(&mut w, point);
+    let text = w.document().selected_text((800., 600.)).unwrap();
+    assert_eq!(
+        text.split_whitespace().collect::<Vec<_>>(),
+        ["hello", "world"]
+    );
+}
+
+#[test]
+fn ranges_preserve_direction_and_share_the_painted_selection() {
+    let mut w = fixture();
+    let a_box = text_box(&mut w, "hello world");
+    let a = w
+        .document()
+        .hit_text(at_offset(&a_box, 2), (800., 600.))
+        .unwrap();
+    let b_box = text_box(&mut w, "second paragraph");
+    let b = w
+        .document()
+        .hit_text(at_offset(&b_box, 3), (800., 600.))
+        .unwrap();
+    let range = w.document().create_range(b, a).unwrap();
+    assert_eq!((range.start(), range.end()), (a, b));
+    assert_eq!(
+        range.text(w.document(), (800., 600.)).as_deref(),
+        Some("llo world\nsec")
+    );
+    let mut copy = range;
+    copy.collapse(true);
+    assert!(copy.collapsed());
+    assert!(copy.set_end(w.document(), b));
+    assert_eq!(copy, range);
+    assert!(copy.set_start(w.document(), b));
+    assert!(copy.collapsed());
+    {
+        let mut s = w.get_selection();
+        assert_eq!(s.range_count(), 0);
+        assert!(s.collapse(b));
+        assert!(s.is_collapsed());
+        assert!(s.extend(a));
+        assert_eq!((s.anchor(), s.focus()), (Some(b), Some(a)));
+        assert_eq!(s.get_range_at(0), Some(range));
+        assert_eq!(s.get_range_at(1), None);
+        assert!(!s.add_range(range));
+        assert!(!s.extend(ui::TextPoint {
+            offset: usize::MAX,
+            ..a
+        }));
+        assert!(s.remove_range(range));
+        assert!(s.add_range(range));
+    }
+    assert_eq!(
+        w.document().selected_text((800., 600.)).as_deref(),
+        Some("llo world\nsec")
+    );
+    assert_eq!(highlights(&mut w).len(), 2);
+    w.get_selection().remove_all_ranges();
+    assert!(highlights(&mut w).is_empty());
+}
+
+#[test]
+fn stationary_drag_ticks_without_redraw_and_stops_on_release() {
+    use std::time::Duration;
+    let mut w = Window::from_html(&format!(
+        "<div id=list style='overflow:auto;height:60px'>{}</div>",
+        "<div>text</div>".repeat(50)
+    ));
+    w.advance_time(Duration::ZERO);
+    w.scene();
+    let list = w.document().by_id("list").unwrap();
+    let first = text_box(&mut w, "text");
+    down(&mut w, at_offset(&first, 0), false);
+    drag(&mut w, (15., 80.));
+    let before = w.document().scroll_offset(list).1;
+    w.advance_time(Duration::from_millis(100));
+    w.pump();
+    let after = w.document().scroll_offset(list).1;
+    assert!(after > before);
+    w.scene();
+    assert_eq!(w.document().scroll_offset(list).1, after);
+    up(&mut w, (15., 80.));
+    w.advance_time(Duration::from_millis(100));
+    w.pump();
+    assert_eq!(w.document().scroll_offset(list).1, after);
+}
+
+#[test]
+fn queued_triple_click_selects_only_the_wrapped_row() {
+    fn runs(lb: &ui::layout::LayoutBox, out: &mut Vec<ui::layout::LayoutBox>) {
+        if lb.text.is_some() {
+            out.push(lb.clone());
+        }
+        for child in &lb.children {
+            runs(child, out);
+        }
+    }
+    let mut w = Window::from_html(
+        "<p style='width:80px'>alpha beta gamma delta epsilon zeta eta theta</p>",
+    );
+    w.advance_time(std::time::Duration::ZERO);
+    let mut rows = vec![];
+    runs(w.document().layout_tree((800., 600.)), &mut rows);
+    assert!(rows.len() >= 3);
+    let point = at_offset(&rows[1], 1);
+    for _ in 0..3 {
+        w.dispatch(mouse_event(Event::MouseDown, point, 1, false));
+        w.dispatch(mouse_event(Event::MouseUp, point, 0, false));
+    }
+    w.pump();
+    let run = rows[1].text.as_ref().unwrap();
+    let (a, b) = selection(&mut w).unwrap();
+    assert_eq!((a.offset, b.offset), ui::layout::run_range(&rows[1]));
+    assert_eq!(
+        w.document().selected_text((800., 600.)).unwrap(),
+        run.content
+    );
+}

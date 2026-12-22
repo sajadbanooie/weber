@@ -34,7 +34,9 @@ Events carry the text payload (`ClipboardData`); other MIME types are a
 documented gap. `DblClick` is synthesized by the window (same target
 within 4px and 500ms, `detail` 2) and delivered in UI-Events order
 (after the second press); its default action is word selection, and
-text widgets select the word around their caret.
+text widgets select the word around their caret. A third press selects
+the visual line in document text. Rust callers can read and modify the
+document selection through `get_selection()` and `Document::create_range`.
 
 **Missing:**
 - `stopImmediatePropagation()`.

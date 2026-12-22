@@ -110,10 +110,17 @@ text scrolled out of view stays selected. `Select` events fire on
 change. Shadow-tree text is excluded from the DOCUMENT mouse selection
 (widgets manage their own — see widget set 3). A painted caret slot
 (`Document::set_caret`) lets text widgets show a real caret bar.
-Gaps: no word/line granularity (double/triple-click), clicking past a
-line's end does not snap to it, auto-scroll is per-mousemove (no
-timer-driven continuation while holding still), the Selection API
-(`getSelection`, Ranges) does not exist.
+Double-click selects a word within the hit run. Triple-click selects the
+visual line, including adjacent styled runs. Trailing space within the
+line box snaps to its last caret. Auto-scroll continues on redraws or
+timer wake-ups while the pointer is stationary.
+
+**Partial — Selection API.** `Window::get_selection` and
+`Document::get_selection` expose a single directional selection with
+collapse, extend, set-base-and-extent, and range operations.
+`Document::create_range` orders two rendered text points. Ranges are
+snapshots with editable endpoints and text extraction. Element offsets,
+live adjustment after DOM mutations, and DOM content editing are missing.
 
 **Missing:**
 - Full inline boxes: vertical padding/border painting, inline borders,

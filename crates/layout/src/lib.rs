@@ -83,6 +83,8 @@ pub struct LayoutBox {
 
 #[derive(Clone, Debug)]
 pub struct TextRun {
+    /// Visual line number within the containing inline formatting context.
+    pub line: usize,
     /// Source node (hit-testing resolves to the parent element).
     pub node: NodeId,
     /// This run's text (a slice of the source node when wrapped).
@@ -749,7 +751,7 @@ fn apply_positioning(
 fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) -> Vec<LayoutBox> {
     let text = ifc.text.clone();
     let mut children = Vec::new();
-    for line in &text.lines {
+    for (line_index, line) in text.lines.iter().enumerate() {
         for run in &line.runs {
             // Atomic inline boxes: place the pre-laid-out template
             // with its bottom edge on the (shifted) baseline.
@@ -799,6 +801,7 @@ fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) ->
                 height: lh,
                 background: Color::TRANSPARENT,
                 text: Some(TextRun {
+                    line: line_index,
                     node,
                     content: run.content.clone(),
                     color,
@@ -2809,6 +2812,7 @@ fn extract(
             (
                 Color::TRANSPARENT,
                 doc.text(id).map(|content| TextRun {
+                    line: 0,
                     node: id,
                     content: content.to_string(),
                     color: parent_style.color,
@@ -2870,6 +2874,7 @@ fn extract(
                     height: lh,
                     background: Color::TRANSPARENT,
                     text: Some(TextRun {
+                        line: 0,
                         node: id,
                         content: marker.clone(),
                         color: st.color,
@@ -2921,6 +2926,34 @@ fn extract(
 /// respected: points outside their box never hit their (clipped-away)
 /// content.
 pub fn hit_text(lb: &LayoutBox, styles: &StyleMap, point: (f32, f32)) -> Option<(NodeId, usize)> {
+    text_hit(lb, styles, point, &[], false).map(|h| (h.run.node, h.offset))
+}
+
+/// The actual run disambiguates a caret shared by two wrapped lines.
+pub struct TextHit<'a> {
+    pub run: &'a TextRun,
+    pub offset: usize,
+    /// Character under the pointer, independent of the nearest caret.
+    pub character: usize,
+    pub siblings: &'a [LayoutBox],
+}
+
+/// Document selection also accepts the trailing space of a visual line.
+pub fn selection_hit<'a>(
+    lb: &'a LayoutBox,
+    styles: &StyleMap,
+    point: (f32, f32),
+) -> Option<TextHit<'a>> {
+    text_hit(lb, styles, point, &[], true)
+}
+
+fn text_hit<'a>(
+    lb: &'a LayoutBox,
+    styles: &StyleMap,
+    point: (f32, f32),
+    siblings: &'a [LayoutBox],
+    snap: bool,
+) -> Option<TextHit<'a>> {
     let mut point = point;
     // Into the box's local space (its CSS transform, inverted).
     if let Some(st) = lb.node.and_then(|n| styles.get(n)) {
@@ -2956,8 +2989,32 @@ pub fn hit_text(lb: &LayoutBox, styles: &StyleMap, point: (f32, f32)) -> Option<
                 }
             }
         }
-        if let Some(hit) = hit_text(child, styles, point) {
+        if let Some(hit) = text_hit(child, styles, point, &lb.children, snap) {
             return Some(hit);
+        }
+    }
+    if snap && lb.ifc.is_some() && point.0 >= lb.x && point.0 < lb.x + lb.width {
+        let line = lb.children.iter().rev().find_map(|b| {
+            let r = b.text.as_ref()?;
+            (point.1 >= b.y && point.1 < b.y + b.height && !r.carets.is_empty()).then_some(r.line)
+        })?;
+        let last = lb
+            .children
+            .iter()
+            .filter(|b| {
+                b.text
+                    .as_ref()
+                    .is_some_and(|r| r.line == line && !r.carets.is_empty())
+            })
+            .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))?;
+        if point.0 >= last.x + last.width {
+            let run = last.text.as_ref()?;
+            return Some(TextHit {
+                run,
+                offset: run.start + run.carets.len() - 1,
+                character: run.start + run.carets.len().saturating_sub(2),
+                siblings: &lb.children,
+            });
         }
     }
     let run = lb.text.as_ref()?;
@@ -2971,17 +3028,18 @@ pub fn hit_text(lb: &LayoutBox, styles: &StyleMap, point: (f32, f32)) -> Option<
     if !inside {
         return None;
     }
-    let rel = point.0 - lb.x;
-    let mut best = 0;
-    let mut best_dist = f32::MAX;
-    for (i, &cx) in run.carets.iter().enumerate() {
-        let d = (cx - rel).abs();
-        if d < best_dist {
-            best_dist = d;
-            best = i;
-        }
-    }
-    Some((run.node, run.start + best))
+    let offset = run_offset_at_x(lb, point.0);
+    let character = if offset > run.start && run_caret_x(lb, offset) > point.0 {
+        offset - 1
+    } else {
+        offset
+    };
+    Some(TextHit {
+        run,
+        offset,
+        character,
+        siblings,
+    })
 }
 
 // ---- visual-line helpers (caret navigation, selection geometry) --------------

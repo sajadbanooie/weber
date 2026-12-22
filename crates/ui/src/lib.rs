@@ -51,10 +51,12 @@ pub use window::{
     Script, TimerId, Window,
 };
 
+mod selection;
 pub use dom;
 pub use dom::NodeId;
 use layout::LayoutBox;
 use paint::{Scene, color_u8};
+pub use selection::{Range, Selection};
 use style_core::{StyleEngine, StyleMap, StyleState};
 
 /// A position in text: a text node and a char offset within its
@@ -1162,52 +1164,36 @@ impl Document {
         viewport: (f32, f32),
         point: TextPoint,
     ) -> Option<(TextPoint, TextPoint)> {
-        let layout = self.layout_tree(viewport).clone();
-        fn find_run(lb: &LayoutBox, node: NodeId, offset: usize) -> Option<(usize, usize)> {
-            if let Some(run) = &lb.text {
-                let len = run.content.chars().count();
-                if run.node == node && offset >= run.start && offset <= run.start + len {
-                    let rel = (offset - run.start).min(len);
-                    let chars: Vec<char> = run.content.chars().collect();
-                    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                    let in_word = rel < chars.len() && is_word(chars[rel])
-                        || rel > 0 && rel == chars.len() && is_word(chars[rel - 1]);
-                    let mut s = rel;
-                    let mut e = rel;
-                    if in_word {
-                        while s > 0 && is_word(chars[s - 1]) {
-                            s -= 1;
-                        }
-                        while e < chars.len() && is_word(chars[e]) {
-                            e += 1;
-                        }
-                    } else {
-                        while s > 0 && !is_word(chars[s - 1]) {
-                            s -= 1;
-                        }
-                        while e < chars.len() && !is_word(chars[e]) {
-                            e += 1;
-                        }
-                    }
-                    if s == e {
-                        return None;
-                    }
-                    return Some((run.start + s, run.start + e));
-                }
+        fn find(lb: &LayoutBox, point: TextPoint) -> Option<&layout::TextRun> {
+            if let Some(run) = &lb.text
+                && run.node == point.node
+                && (run.start..run.start + run.carets.len()).contains(&point.offset)
+            {
+                return Some(run);
             }
-            lb.children.iter().find_map(|c| find_run(c, node, offset))
+            lb.children.iter().find_map(|c| find(c, point))
         }
-        let (s, e) = find_run(&layout, point.node, point.offset)?;
-        Some((
-            TextPoint {
-                node: point.node,
-                offset: s,
-            },
-            TextPoint {
-                node: point.node,
-                offset: e,
-            },
-        ))
+        Self::run_word(find(self.layout_tree(viewport), point)?, point.offset)
+    }
+
+    fn run_word(run: &layout::TextRun, offset: usize) -> Option<(TextPoint, TextPoint)> {
+        let chars: Vec<_> = run.content.chars().collect();
+        let index = (offset - run.start).min(chars.len().checked_sub(1)?);
+        let class = |c: char| (c.is_alphanumeric() || c == '_', c.is_whitespace());
+        let category = class(chars[index]);
+        let mut start = index;
+        let mut end = index + 1;
+        while start > 0 && class(chars[start - 1]) == category {
+            start -= 1;
+        }
+        while end < chars.len() && class(chars[end]) == category {
+            end += 1;
+        }
+        let point = |i| TextPoint {
+            node: run.node,
+            offset: run.start + i,
+        };
+        Some((point(start), point(end)))
     }
 
     /// The painted text caret, if any (see the field docs).
@@ -1232,11 +1218,60 @@ impl Document {
         Some(TextPoint { node, offset })
     }
 
+    fn selection_hit(
+        &mut self,
+        point: (f32, f32),
+        viewport: (f32, f32),
+    ) -> Option<layout::TextHit<'_>> {
+        if point.0 < 0. || point.1 < 0. || point.0 >= viewport.0 || point.1 >= viewport.1 {
+            return None;
+        }
+        self.relayout_if_needed(viewport);
+        layout::selection_hit(self.layout.as_ref()?, &self.styles, point)
+    }
+
+    fn click_unit(
+        &mut self,
+        line: bool,
+        point: (f32, f32),
+        viewport: (f32, f32),
+    ) -> Option<(TextPoint, TextPoint)> {
+        let hit = self.selection_hit(point, viewport)?;
+        if !line {
+            let word = Self::run_word(hit.run, hit.character)?;
+            return style::scope_of(&self.doc, word.0.node)
+                .is_none()
+                .then_some(word);
+        }
+        let mut runs = hit
+            .siblings
+            .iter()
+            .filter_map(|b| b.text.as_ref())
+            .filter(|r| r.line == hit.run.line && !r.carets.is_empty());
+        let first = runs.next()?;
+        let last = runs.next_back().unwrap_or(first);
+        let start = TextPoint {
+            node: first.node,
+            offset: first.start,
+        };
+        let end = TextPoint {
+            node: last.node,
+            offset: last.start + last.carets.len() - 1,
+        };
+        (style::scope_of(&self.doc, start.node).is_none()
+            && style::scope_of(&self.doc, end.node).is_none())
+        .then_some((start, end))
+    }
+
     /// Resolve a point (CSS pixels) to a text position for selection.
     /// Only light-DOM text participates: shadow trees (including
     /// widget internals) manage their own selections.
     pub fn hit_text(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<TextPoint> {
-        let p = self.hit_text_any(point, viewport)?;
+        let hit = self.selection_hit(point, viewport)?;
+        let p = TextPoint {
+            node: hit.run.node,
+            offset: hit.offset,
+        };
         if style::scope_of(&self.doc, p.node).is_some() {
             return None;
         }
@@ -1252,9 +1287,17 @@ impl Document {
     /// instead; this is for document selections).
     pub fn selected_text(&mut self, viewport: (f32, f32)) -> Option<String> {
         let (ranks, s, e) = self.ordered_selection()?;
-        let layout = self.layout_tree(viewport).clone();
+        self.range_text(viewport, (ranks, s, e))
+    }
+
+    fn range_text(
+        &mut self,
+        viewport: (f32, f32),
+        (ranks, s, e): SelectionPaint,
+    ) -> Option<String> {
+        let layout = self.layout_tree(viewport);
         let mut runs = Vec::new();
-        extract_selected(&layout, &ranks, &s, &e, &mut runs);
+        extract_selected(layout, &ranks, &s, &e, &mut runs);
         if runs.is_empty() {
             return None;
         }
@@ -1275,9 +1318,10 @@ impl Document {
     /// collapsed (a caret — nothing to highlight).
     fn ordered_selection(&self) -> Option<SelectionPaint> {
         let (a, b) = self.selection?;
-        if a == b {
-            return None;
-        }
+        (a != b).then(|| self.order_points(a, b))
+    }
+
+    fn order_points(&self, a: TextPoint, b: TextPoint) -> SelectionPaint {
         let mut ranks = std::collections::HashMap::new();
         let mut i = 0u32;
         for root in self.doc.tree_roots() {
@@ -1288,7 +1332,7 @@ impl Document {
         }
         let key = |p: &TextPoint| (ranks.get(&p.node).copied().unwrap_or(u32::MAX), p.offset);
         let (s, e) = if key(&a) <= key(&b) { (a, b) } else { (b, a) };
-        Some((ranks, s, e))
+        (ranks, s, e)
     }
 
     /// The light-DOM children currently assigned to a slot.
