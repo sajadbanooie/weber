@@ -127,6 +127,22 @@ previous displayed styles. Layout runs only for geometry or generated
 text changes. Engines that omit `StyleEngine::hover_updates` use a full
 cascade. DOM and viewport invalidation always take precedence.
 
+### Viewport changes
+
+Both programmatic and platform resizes call `Document::adopt_viewport`
+before listeners run. A changed size always requires layout. Stylo can
+reuse styles when every document, scoped and keyframe media condition
+keeps its match result, including conditions that were previously false.
+Ordinary viewport lengths remain symbolic until layout. Animation samples
+can contain pixel lengths, so retained animation state, pending restyles,
+hover changes and missing layout force a full cascade. Alternate engines
+default to a full cascade unless they implement
+`StyleEngine::try_reuse_styles_for_viewport`. See `crates/ui/tests/media.rs`.
+
+A scale-only change can reuse the logical scene. The wgpu backend projects
+CSS coordinates against the logical viewport and keys glyph placements by
+scale, with physical raster sizes and scissor rectangles.
+
 ### 3. `mark_layout` — Reflow with current styles
 
 Typed sizing changes set `layout_dirty` and invalidate the scene. The

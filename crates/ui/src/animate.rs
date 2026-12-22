@@ -245,6 +245,8 @@ struct PropertyStop {
 struct ActiveAnimation {
     spec: AnimationSpec,
     tracks: BTreeMap<String, Vec<PropertyStop>>,
+    // Track values can contain viewport lengths resolved to pixels.
+    track_viewport: (f32, f32),
     start: Duration,
     paused_since: Option<Duration>,
     needs_frame: bool,
@@ -326,12 +328,19 @@ impl NodeAnims {
             let Some(stops_src) = keyframes.get(&spec.name) else {
                 continue;
             };
-            if let Some(index) = previous.iter().rposition(|a| a.spec.name == spec.name) {
-                let mut animation = previous.remove(index);
-                animation.update_spec(spec, now);
-                self.animations.push(animation);
-                continue;
-            }
+            let (start, paused_since) =
+                if let Some(index) = previous.iter().rposition(|a| a.spec.name == spec.name) {
+                    let mut animation = previous.remove(index);
+                    animation.update_spec(spec, now);
+                    if animation.track_viewport == vp {
+                        self.animations.push(animation);
+                        continue;
+                    }
+                    // Re-resolve the stops without restarting playback.
+                    (animation.start, animation.paused_since)
+                } else {
+                    (now, spec.paused.then_some(now))
+                };
             let mut tracks: BTreeMap<String, Vec<PropertyStop>> = Default::default();
             // Merge duplicate offsets before applying declarations, so the
             // last declaration of each property at that offset wins.
@@ -369,8 +378,9 @@ impl NodeAnims {
             self.animations.push(ActiveAnimation {
                 spec: spec.clone(),
                 tracks,
-                start: now,
-                paused_since: spec.paused.then_some(now),
+                track_viewport: vp,
+                start,
+                paused_since,
                 needs_frame: false,
             });
         }
@@ -496,6 +506,11 @@ pub struct Animator {
 }
 
 impl Animator {
+    /// Even paused or filled animations can retain sampled pixel lengths.
+    pub fn has_samples(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
     pub fn active(&self) -> bool {
         self.nodes.values().any(|(_, state)| state.active())
     }

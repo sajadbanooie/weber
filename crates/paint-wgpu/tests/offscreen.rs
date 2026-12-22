@@ -1359,6 +1359,34 @@ fn translated_preview_matches_css_and_clears_without_stale_pixels() {
 }
 
 #[test]
+fn resize_and_scale_changes_match_fresh_rendering() {
+    let html = "<style>body{margin:0} div{width:50%;height:50vh;background:red;overflow:hidden}
+        @media(min-width:100px){div{background:blue}}</style><div>Scale</div>";
+    let mut window = ui::Window::from_html(html);
+    let mut gpu = WgpuBackend::new_headless(96, 64);
+    for (width, scale) in [(96, 1), (96, 2), (112, 2), (128, 2), (96, 1)] {
+        let (w, h) = (width * scale, 64 * scale);
+        window.set_viewport(width as f32, 64.);
+        window.pump();
+        gpu.set_scale_factor(scale as f32);
+        gpu.set_viewport(w, h);
+        gpu.present(window.scene());
+        let pixels = gpu.read_pixels();
+
+        let mut fresh = ui::Window::from_html(html);
+        fresh.set_viewport(width as f32, 64.);
+        fresh.pump();
+        let mut reference = WgpuBackend::new_headless(w, h);
+        reference.set_scale_factor(scale as f32);
+        reference.present(fresh.scene());
+        assert!(pixels == reference.read_pixels(), "width {width}, scale {scale}");
+        let offset = ((h / 2 - 1) * w + w / 2 - 1) as usize * 4;
+        let channel = if width >= 100 { 2 } else { 0 };
+        assert_eq!(pixels[offset + channel], 255);
+    }
+}
+
+#[test]
 fn translated_panel_matches_full_rebuild() {
     let html = "<style>body{margin:0;height:300px} #panel{width:80px;height:40px;background:red}
         #over{position:absolute;z-index:2;left:40px;top:15px;width:25px;height:25px;background:blue}

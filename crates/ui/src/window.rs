@@ -386,8 +386,8 @@ impl Window {
     }
 
     /// Resize the viewport programmatically: queues `Event::Resize`
-    /// for the next pump and marks the document dirty (relayout,
-    /// restyle, media re-evaluation). A no-op when the size is
+    /// for the next pump and schedules layout, reusing styles when
+    /// the engine confirms they remain valid. A no-op when the size is
     /// unchanged — embedders can call it on every platform resize
     /// without producing echo events.
     pub fn set_viewport(&mut self, width: f32, height: f32) {

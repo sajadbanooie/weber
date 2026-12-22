@@ -506,7 +506,18 @@ impl Document {
     fn adopt_viewport(&mut self, viewport: (f32, f32)) {
         if self.last_viewport != viewport {
             self.last_viewport = viewport;
-            self.mark_dirty();
+            if self.layout.is_some()
+                && !self.restyle_only
+                && self.styled_hover == self.style_state.hovered
+                && !self.animator.has_samples()
+                && self
+                    .engine
+                    .try_reuse_styles_for_viewport(viewport.0, viewport.1)
+            {
+                self.mark_layout();
+            } else {
+                self.mark_dirty();
+            }
         }
     }
 
@@ -1656,10 +1667,8 @@ impl Document {
             self.retention.pending = false;
             if self.last_viewport == viewport && fragments.is_empty() {
                 let panel = self.retention.panel.as_ref().unwrap();
-                self.retention.assembled_items += panel.assemble(
-                    self.scene.as_mut().unwrap(),
-                    self.translations[&panel.node],
-                );
+                self.retention.assembled_items +=
+                    panel.assemble(self.scene.as_mut().unwrap(), self.translations[&panel.node]);
             } else {
                 self.mark_repaint();
             }
@@ -1673,7 +1682,9 @@ impl Document {
                     .parent(point.node)
                     .and_then(|parent| self.styles.get(parent))
                     .and_then(|style| style.caret_color)
-                    .map_or(fallback, |color| color_u8(color.r, color.g, color.b, color.a));
+                    .map_or(fallback, |color| {
+                        color_u8(color.r, color.g, color.b, color.a)
+                    });
                 (point, color)
             });
             let mut scene = Scene::new();
@@ -1859,7 +1870,18 @@ fn paint_only_change(old: &StyleMap, new: &StyleMap) -> bool {
 
 fn paint_segments(
     scene: &mut Scene,
-    sides: impl IntoIterator<Item = (style::BorderStyle, style::Color, f32, bool, f32, f32, f32, f32)>,
+    sides: impl IntoIterator<
+        Item = (
+            style::BorderStyle,
+            style::Color,
+            f32,
+            bool,
+            f32,
+            f32,
+            f32,
+            f32,
+        ),
+    >,
     clip: Option<paint::Clip>,
     xf: style::Transform2D,
     opacity: f32,

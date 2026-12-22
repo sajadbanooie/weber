@@ -531,7 +531,7 @@ pub struct WgpuBackend {
     /// Nearest-neighbor sampler for glyph coverage bitmaps; linear
     /// filtering blurs fractionally-positioned text.
     text_sampler: wgpu::Sampler,
-    /// CSS→physical pixel scale, for scissor rects.
+    /// CSS→physical pixel scale for projection, clips and rasterization.
     scale: f32,
 }
 
@@ -913,7 +913,7 @@ impl WgpuBackend {
         }
     }
 
-    /// CSS→physical pixel scale; affects clip/scissor math.
+    /// CSS→physical pixel scale. Scene geometry stays in CSS pixels.
     pub fn set_scale_factor(&mut self, scale: f32) {
         self.scale = scale.max(0.01);
     }
@@ -1364,6 +1364,7 @@ impl WgpuBackend {
         texts: &[&TextItem],
         clips: &[Option<paint::Clip>],
     ) -> Vec<(Instance, CacheKey)> {
+        let scale = self.scale;
         let mut draws: Vec<(Instance, CacheKey)> = Vec::new();
         for (item_i, item) in texts.iter().enumerate() {
             let item_clip = clips.get(item_i).copied().flatten();
@@ -1371,6 +1372,8 @@ impl WgpuBackend {
             let shape_key = {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 std::hash::Hash::hash(&item.content, &mut h);
+                // Cached placements and glyph keys are in physical pixels.
+                std::hash::Hash::hash(&scale.to_bits(), &mut h);
                 std::hash::Hash::hash(&item.size.to_bits(), &mut h);
                 std::hash::Hash::hash(&line_height.to_bits(), &mut h);
                 std::hash::Hash::hash(&item.font.weight, &mut h);
@@ -1409,7 +1412,7 @@ impl WgpuBackend {
                             // Glyph origin relative to the item's (0,0):
                             // within-run spacing preserved, the item's
                             // absolute position re-applied per frame.
-                            let physical = glyph.physical((0.0, line.line_y), 1.0);
+                            let physical = glyph.physical((0.0, line.line_y * scale), scale);
                             let placement = {
                                 text.swash_cache
                                     .get_image(&mut text.font_system, physical.cache_key)
@@ -1459,10 +1462,10 @@ impl WgpuBackend {
             // itself is drawn at a half-pixel offset.
             let snap = xf == paint::TRANSFORM_IDENTITY;
             for g in glyphs {
-                let mut pos = [item.x + g.dx, item.y + g.dy];
+                let mut pos = [item.x + g.dx / scale, item.y + g.dy / scale];
                 if snap {
-                    pos[0] = pos[0].round();
-                    pos[1] = pos[1].round();
+                    pos[0] = (pos[0] * scale).round() / scale;
+                    pos[1] = (pos[1] * scale).round() / scale;
                 }
                 let mut inst = Instance::plain(pos, [0.0, 0.0], color).with_transform(xf);
                 inst.filter_matrix = item.filter_matrix;
@@ -1479,7 +1482,7 @@ impl WgpuBackend {
             .into_iter()
             .filter_map(|(mut inst, key)| {
                 let glyph = self.glyph(key)?;
-                inst.size = [glyph.width as f32, glyph.height as f32];
+                inst.size = [glyph.width as f32 / scale, glyph.height as f32 / scale];
                 Some((inst, key))
             })
             .collect()
@@ -1558,7 +1561,10 @@ impl PaintBackend for WgpuBackend {
             &self.uniform_buffer,
             0,
             bytemuck::bytes_of(&Uniforms {
-                viewport: [self.config.width as f32, self.config.height as f32],
+                viewport: [
+                    self.config.width as f32 / self.scale,
+                    self.config.height as f32 / self.scale,
+                ],
                 _pad: [0.0; 2],
             }),
         );

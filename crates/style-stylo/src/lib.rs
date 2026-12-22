@@ -665,6 +665,29 @@ impl StyleEngine for StyloEngine {
         self.rebuild_keyframes_filter();
     }
 
+    fn try_reuse_styles_for_viewport(&mut self, width: f32, height: f32) -> bool {
+        // The cascade only reads media_size for these conditions. Weber
+        // keeps viewport lengths symbolic until layout or animation sampling.
+        let next = (width, height);
+        let unchanged = |query: &style_core::MediaQueryList| {
+            query.matches(self.media_size, self.dark_scheme)
+                == query.matches(next, self.dark_scheme)
+        };
+        let rules = self.rules.iter().chain(self.scoped.values().flatten());
+        if !rules.filter_map(|rule| rule.media.as_ref()).all(unchanged)
+            || !self
+                .keyframes_all
+                .values()
+                .filter_map(|entry| entry.media.as_ref())
+                .all(unchanged)
+        {
+            return false;
+        }
+        // The filtered keyframe map is still valid.
+        self.media_size = next;
+        true
+    }
+
     fn set_color_scheme(&mut self, dark: bool) {
         self.dark_scheme = dark;
     }
@@ -1462,6 +1485,23 @@ mod tests {
             Color::rgb(255, 0, 0),
             "no downward leak"
         );
+    }
+
+    #[test]
+    fn resize_checks_inactive_scoped_rules_and_keyframes() {
+        let mut engine = StyloEngine::new(
+            "@media (max-width: 500px) { @keyframes fade { to { opacity: 0; } } }",
+        );
+        let mut doc = Document::new();
+        let host = doc.create_element("div");
+        let scope = doc.attach_shadow(host);
+        engine.set_scoped_styles(scope, "@media (min-width: 900px) { p { color: red } }");
+        assert!(engine.try_reuse_styles_for_viewport(850.0, 600.0));
+        assert!(!engine.try_reuse_styles_for_viewport(900.0, 600.0));
+        assert!(!engine.try_reuse_styles_for_viewport(500.0, 600.0));
+        engine.set_media_size(500.0, 600.0);
+        assert!(engine.keyframes().contains_key("fade"));
+        assert!(!engine.try_reuse_styles_for_viewport(501.0, 600.0));
     }
 
     #[test]

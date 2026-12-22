@@ -454,3 +454,21 @@ fn input_turns_share_one_layout_and_scene_until_a_read() {
     assert_eq!(w.document().relayout_count(), layouts + 3);
     assert_eq!(w.document().scene_build_count(), builds + 2);
 }
+
+#[test]
+fn resize_falls_back_for_engines_without_viewport_reuse() {
+    let calls = Rc::new(Cell::new(0));
+    let mut window = Window::from_html_with_engine("<div>alternate</div>", |css| {
+        Box::new(CountingEngine {
+            inner: style_stylo::StyloEngine::new(css),
+            calls: calls.clone(),
+        })
+    });
+    window.pump();
+    window.scene();
+    let before = calls.get();
+    window.set_viewport(900., 600.);
+    window.pump();
+    window.scene();
+    assert_eq!(calls.get(), before + 1);
+}

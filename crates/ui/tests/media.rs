@@ -531,3 +531,136 @@ fn supports_end_to_end_and_nesting() {
         "unsupported nested block dropped"
     );
 }
+
+#[test]
+fn resize_reuse_matches_full_cascade_in_both_directions() {
+    let html = r#"<style>
+        body { color: red }
+        @media (min-width: 768px) { body { color: blue } }
+        div { width: 50%; height: 10vh; background: green }
+        p { width: 10vw; height: 10vmin; background: purple }
+        .changed { width: 25% }
+    </style><div id="box">inherited</div><p></p>"#;
+    for platform in [false, true] {
+        let mut fast = Window::from_html(html);
+        let mut reference = Window::from_html(html);
+        for window in [&mut fast, &mut reference] {
+            let root = window.document().root();
+            let node = window.document().by_id("box").unwrap();
+            window.add_event_listener(root, move |w, ev| {
+                if let Event::Resize { width, height } = ev.event {
+                    assert_eq!(w.viewport(), (width, height));
+                    if width == 950.0 {
+                        w.set_attribute(node, "class", "changed");
+                    }
+                }
+            });
+            window.pump();
+            window.scene();
+        }
+        for (width, cascade) in [
+            (1200.0, false),
+            (900.0, false),
+            (700.0, true),
+            (500.0, false),
+            (768.0, true),
+            (950.0, true),
+            (1000.0, false),
+        ] {
+            let passes = fast.document().style_pass_count();
+            let layouts = fast.document().relayout_count();
+            // Mutable DOM access forces the reference through a full cascade.
+            reference.document().dom_mut();
+            let height = width * 0.6;
+            for window in [&mut fast, &mut reference] {
+                if platform {
+                    window.dispatch(Event::Resize { width, height });
+                } else {
+                    window.set_viewport(width, height);
+                }
+                window.pump();
+            }
+            let actual = fast.scene();
+            let expected = reference.scene();
+            assert!(!actual.texts.is_empty());
+            assert!(actual.rects.len() >= 2);
+            assert!(
+                actual
+                    .rects
+                    .iter()
+                    .map(|r| (r.x, r.y, r.width, r.height, r.color))
+                    .eq(expected
+                        .rects
+                        .iter()
+                        .map(|r| (r.x, r.y, r.width, r.height, r.color)))
+            );
+            assert!(
+                actual
+                    .texts
+                    .iter()
+                    .map(|t| (t.x, t.y, t.color))
+                    .eq(expected.texts.iter().map(|t| (t.x, t.y, t.color)))
+            );
+            assert_eq!(
+                fast.document().style_pass_count(),
+                passes + u64::from(cascade),
+                "width {width}"
+            );
+            assert_eq!(fast.document().relayout_count(), layouts + 1);
+        }
+    }
+}
+
+#[test]
+fn resize_preserves_pending_restyle_and_unchanged_scene() {
+    let mut w = Window::from_html("<div>hello</div>");
+    w.pump();
+    w.scene();
+    let builds = w.document().scene_build_count();
+    let passes = w.document().style_pass_count();
+    let (width, height) = w.viewport();
+    w.dispatch(Event::Resize { width, height });
+    w.scene();
+    assert_eq!(w.document().scene_build_count(), builds);
+    w.document().set_color_scheme(true);
+    w.set_viewport(width + 10.0, height);
+    w.pump();
+    w.scene();
+    assert_eq!(w.document().style_pass_count(), passes + 1);
+}
+
+#[test]
+fn resize_resamples_animated_viewport_lengths() {
+    let mut w = Window::from_html(
+        "<style>@keyframes grow { from { width: 10vw } to { width: 30vw } }
+        div { height: 20px; background: red; animation: grow 1s linear }</style><div></div>",
+    );
+    w.advance_time(std::time::Duration::ZERO);
+    w.pump();
+    w.scene();
+    w.advance_time(std::time::Duration::from_millis(500));
+    w.pump();
+    let before = w
+        .scene()
+        .rects
+        .iter()
+        .find(|r| r.height == 20.)
+        .unwrap()
+        .width;
+    let passes = w.document().style_pass_count();
+    let (width, height) = w.viewport();
+    w.set_viewport(width / 2., height);
+    w.pump();
+    let after = w
+        .scene()
+        .rects
+        .iter()
+        .find(|r| r.height == 20.)
+        .unwrap()
+        .width;
+    assert!(
+        before > 0. && (after - before / 2.).abs() < 0.5,
+        "{before} -> {after}"
+    );
+    assert_eq!(w.document().style_pass_count(), passes + 1);
+}

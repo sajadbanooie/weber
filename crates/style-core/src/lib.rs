@@ -189,6 +189,13 @@ pub trait StyleEngine {
     /// restyle; engines evaluate media-conditional rules against it.
     fn set_media_size(&mut self, _width: f32, _height: f32) {}
 
+    /// Adopt a new media size only if the last cascade remains valid,
+    /// including inactive rules and values resolved during computation.
+    /// Returning false requests a full cascade with `set_media_size`.
+    fn try_reuse_styles_for_viewport(&mut self, _width: f32, _height: f32) -> bool {
+        false
+    }
+
     /// The UA's dark-mode preference for
     /// `(prefers-color-scheme: dark)`; apps set it (OS themes are
     /// embedder concerns). Default: light.
