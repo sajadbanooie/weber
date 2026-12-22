@@ -1145,12 +1145,39 @@ fn atom_layout(
     let st = styles.get(node).unwrap_or(&default);
     if is_replaced(doc, node) {
         let intrinsic = intrinsics(doc, node).unwrap_or((0.0, 0.0));
-        let w = st
-            .width
-            .resolve_viewport(avail, st.font_size, intrinsic.0, vp);
-        let h = st
-            .height
-            .resolve_viewport(avail, st.font_size, intrinsic.1, vp);
+        let (w, h) = if doc.element(node).is_some_and(|el| el.tag == "img") {
+            let height_base = containing_height(doc, styles, node, avail, vp);
+            let auto_height = matches!(st.height, Length::Auto)
+                || (matches!(st.height, Length::Percent(_)) && height_base.is_none());
+            let mut w = st
+                .width
+                .resolve_viewport(avail, st.font_size, intrinsic.0, vp);
+            let mut h = st.height.resolve_viewport(
+                height_base.unwrap_or_default(),
+                st.font_size,
+                intrinsic.1,
+                vp,
+            );
+            if auto_height {
+                h = intrinsic.1;
+            }
+            if intrinsic.0 > 0.0 && intrinsic.1 > 0.0 {
+                let ratio = intrinsic.0 / intrinsic.1;
+                if auto_height {
+                    h = w / ratio;
+                } else if matches!(st.width, Length::Auto) {
+                    w = h * ratio;
+                }
+            }
+            (w, h)
+        } else {
+            (
+                st.width
+                    .resolve_viewport(avail, st.font_size, intrinsic.0, vp),
+                st.height
+                    .resolve_viewport(avail, st.font_size, intrinsic.1, vp),
+            )
+        };
         let template = LayoutBox {
             node: Some(node),
             ifc: None,
@@ -1646,7 +1673,30 @@ fn build_node(
     // Replaced elements with no children are leaves sized by
     // intrinsic dimensions (overridden by CSS width/height).
     if !display_none && is_replaced(doc, node) {
-        let leaf = replaced_style(style, intrinsics(doc, node).unwrap_or((0.0, 0.0)), vp);
+        let image = doc.element(node).is_some_and(|el| el.tag == "img");
+        let mut leaf = taffy_style(style, vp);
+        leaf.display = taffy::Display::Block;
+        if image
+            && matches!(leaf.size.height, Dimension::Percent(_))
+            && containing_height(doc, styles, node, avail, vp).is_none()
+        {
+            leaf.size.height = Dimension::Auto;
+        }
+        set_intrinsic_size(
+            &mut leaf,
+            intrinsics(doc, node).unwrap_or((0.0, 0.0)),
+            image,
+        );
+        if leaf.aspect_ratio.is_some() {
+            // Default stretch would overwrite the transferred cross size.
+            let parent = doc.flat_parent(node).and_then(|p| styles.get(p));
+            if parent.is_none_or(|s| s.align_items.is_none()) {
+                leaf.align_self.get_or_insert(taffy::AlignSelf::Start);
+            }
+            if parent.is_none_or(|s| s.justify_items.is_none()) {
+                leaf.justify_self.get_or_insert(taffy::JustifySelf::Start);
+            }
+        }
         let taffy_node = tree.new_leaf(leaf).expect("replaced leaf");
         tree.set_node_context(taffy_node, Some(Some(node)))
             .expect("context");
@@ -1741,9 +1791,25 @@ fn build_node(
         }
     }
 
-    let taffy_node = tree
-        .new_with_children(taffy_style(style, vp), &children)
-        .expect("node");
+    let mut box_style = taffy_style(style, vp);
+    // Center the anonymous line box inside a tall control. Keep the
+    // normal block width for text-align and leave authored flex/grid alone.
+    let flex_item = doc
+        .flat_parent(node)
+        .and_then(|p| styles.get(p))
+        .is_some_and(|s| s.display == Display::Flex);
+    if children.len() == 1
+        && ifcs.contains_key(&children[0])
+        && box_style.display == taffy::Display::Block
+        && doc
+            .element(node)
+            .is_some_and(|el| el.tag == "button" || (flex_item && el.tag == "label"))
+    {
+        box_style.display = taffy::Display::Flex;
+        box_style.flex_direction = taffy::FlexDirection::Column;
+        box_style.justify_content = Some(taffy::JustifyContent::Center);
+    }
+    let taffy_node = tree.new_with_children(box_style, &children).expect("node");
     tree.set_node_context(taffy_node, Some(Some(node)))
         .expect("context");
     taffy_node
@@ -1869,39 +1935,55 @@ fn content_width(s: &ComputedStyle, avail: f32, vp: (f32, f32)) -> f32 {
         .max(0.0)
 }
 
-/// Style for a replaced leaf: intrinsic size where CSS says `auto`.
-fn replaced_style(
-    style: Option<&ComputedStyle>,
-    intrinsic: (f32, f32),
+/// Percentage heights need a definite containing block. Inline ancestors
+/// do not establish one, and an auto-height block breaks the chain.
+fn containing_height(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    avail: f32,
     vp: (f32, f32),
-) -> TaffyStyle {
-    let default = ComputedStyle::default();
-    let s = style.unwrap_or(&default);
-    let length = |l: &Length, intrinsic: f32| match l {
-        Length::Auto => Dimension::Length(intrinsic),
-        Length::Px(v) => Dimension::Length(*v),
-        Length::Percent(p) => Dimension::Percent(p / 100.0),
-        Length::Em(v) => Dimension::Length(s.font_size * v),
-        Length::Ex(v) | Length::Ch(v) => Dimension::Length(0.5 * s.font_size * v),
-        Length::Lh(v) => Dimension::Length(s.font_size * 1.2 * v),
-        Length::Rlh(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
-        Length::Rem(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * v),
-        Length::Vw(v) => Dimension::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => Dimension::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => Dimension::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => Dimension::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => Dimension::Length(Length::eval_calc(node, 0.0, s.font_size)),
-    };
-    TaffyStyle {
-        display: taffy::Display::Block,
-        size: Size {
-            width: length(&s.width, intrinsic.0),
-            height: length(&s.height, intrinsic.1),
-        },
-        min_size: min_max(&s.min_width, &s.min_height, Dimension::Length(0.0), vp),
-        max_size: min_max(&s.max_width, &s.max_height, Dimension::Auto, vp),
-        margin: margin_rect(s, vp),
-        ..Default::default()
+) -> Option<f32> {
+    let mut parent = doc.flat_parent(node)?;
+    while parent != doc.root() {
+        let s = styles.get(parent)?;
+        if s.display != Display::Inline {
+            let base = match s.height {
+                Length::Auto => return None,
+                Length::Percent(_) | Length::Calc(_) => {
+                    containing_height(doc, styles, parent, avail, vp)?
+                }
+                _ => 0.0,
+            };
+            let padding = |l: &Length| l.resolve_viewport(avail, s.font_size, 0.0, vp);
+            return Some(
+                (s.height.resolve_viewport(base, s.font_size, 0.0, vp)
+                    - padding(&s.padding.top)
+                    - padding(&s.padding.bottom)
+                    - s.border_width.top
+                    - s.border_width.bottom)
+                    .max(0.0),
+            );
+        }
+        parent = doc.flat_parent(parent)?;
+    }
+    Some(vp.1)
+}
+
+/// Keep a single auto axis unresolved so Taffy can transfer the
+/// resolved percentage through the image's natural aspect ratio.
+fn set_intrinsic_size(leaf: &mut TaffyStyle, intrinsic: (f32, f32), image: bool) {
+    let auto_w = leaf.size.width == Dimension::Auto;
+    let auto_h = leaf.size.height == Dimension::Auto;
+    if image && intrinsic.0 > 0.0 && intrinsic.1 > 0.0 && auto_w != auto_h {
+        leaf.aspect_ratio = Some(intrinsic.0 / intrinsic.1);
+    } else {
+        if auto_w {
+            leaf.size.width = Dimension::Length(intrinsic.0);
+        }
+        if auto_h {
+            leaf.size.height = Dimension::Length(intrinsic.1);
+        }
     }
 }
 

@@ -327,3 +327,75 @@ fn font_properties_inherit() {
     assert_eq!(run.font.line_height, Some(30.0), "line-height inherited");
     assert_eq!(run.font.family, "serif", "family inherited");
 }
+
+#[test]
+fn direct_control_alignment() {
+    let mut ui = Ui::from_html(
+        r#"<div style="display:flex;align-items:center;height:100px"><button>Save</button><label>Name</label></div>
+    <style>body{margin:0}button,label{height:60px}</style>"#,
+    );
+    let scene = ui.scene((500., 300.));
+    assert_eq!(scene.texts.len(), 2);
+    for text in &scene.texts {
+        assert!(
+            (text.y - 40.0).abs() <= 1.0,
+            "{} at {}",
+            text.content,
+            text.y
+        );
+    }
+}
+
+#[test]
+fn metadata_is_hidden_by_default_and_can_be_restyled() {
+    let mut ui = Ui::from_html("<head id=h><title id=t>Metadata</title></head><body>Body</body>");
+    let vp = (400., 200.);
+    let h = ui.by_id("h").unwrap();
+    let t = ui.by_id("t").unwrap();
+    assert_eq!(ui.scene(vp).texts.len(), 1);
+    ui.set_attribute(t, "style", "display:block");
+    assert_eq!(ui.scene(vp).texts.len(), 1, "head hides its subtree");
+    ui.set_attribute(t, "style", "");
+    ui.set_attribute(h, "style", "display:block");
+    assert_eq!(ui.scene(vp).texts[0].content, "Body");
+    ui.set_attribute(t, "style", "display:block");
+    assert_eq!(ui.scene(vp).texts[0].content, "Metadata");
+}
+
+#[test]
+fn percentage_image_dimensions_transfer_natural_ratio() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(20, 10)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    for parent in ["block", "flex", "grid"] {
+        for (css, expected) in [
+            ("width:50%", (100., 50.)),
+            ("height:50%", (80., 40.)),
+            ("width:50%;height:50%", (100., 40.)),
+            ("display:block;width:50%", (100., 50.)),
+            ("display:block;height:50%", (80., 40.)),
+        ] {
+            let mut ui = Ui::from_html(&format!(
+                r#"<div style="display:{parent};width:200px;height:80px"><img src="pic" style="{css}"></div>"#
+            ));
+            ui.provide_image("pic", png.get_ref().clone());
+            let scene = ui.scene((500., 300.));
+            let img = &scene.images[0];
+            assert_eq!((img.width, img.height), expected, "{parent} {css}");
+        }
+    }
+}
+
+#[test]
+fn image_percentage_height_in_auto_block_uses_natural_ratio() {
+    for display in ["inline", "block"] {
+        let mut ui = Ui::from_html(&format!(
+            r#"<div style="width:200px"><img src="pic" width="25%" height="50%" style="display:{display}"></div>"#
+        ));
+        ui.provide_image("pic", tiny_png());
+        let scene = ui.scene((500., 300.));
+        let img = &scene.images[0];
+        assert_eq!((img.width, img.height), (50., 50.), "{display}");
+    }
+}

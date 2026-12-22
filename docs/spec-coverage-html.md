@@ -23,7 +23,10 @@ stretch for `width: auto`); single-line text runs shaped and rasterized
 by cosmic-text; rounded corners and uniform borders rendered via an
 SDF rect shader (transparent borders composite fill-over-border, per
 CSS); `<img>` as a replaced element with intrinsic sizing from
-embedder-provided bytes (PNG), stretch-to-fit into its CSS box;
+embedder-provided bytes (PNG), width/height attribute hints and CSS
+percentage sizing. A single specified dimension preserves the natural
+ratio. Two definite dimensions stretch the image to its CSS box.
+The UA defaults hide `head` and `title` while retaining their DOM nodes.
 **rounded clipping:** `border-radius` masks replaced content to the
 rounded border box (`paint::ImageItem.radius`, image pipeline SDF) and
 masks an `<iframe>`'s external surface (`paint::SurfaceItem.radius`

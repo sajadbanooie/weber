@@ -193,6 +193,9 @@ pub fn inheritance_parent(doc: &dom::Document, node: dom::NodeId) -> Option<dom:
 pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
     if let Some(el) = doc.element(node) {
         match el.tag.as_str() {
+            "head" | "title" | "style" | "script" | "meta" | "link" | "base" => {
+                style.display = Display::None;
+            }
             "body" => {
                 style.margin = Sides::new(Length::px(8.0));
             }
@@ -261,7 +264,32 @@ pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
                 style.vertical_align = crate::VerticalAlign::Super;
             }
             // Replaced and inline per HTML: flows as an atom.
-            "img" | "canvas" | "svg" | "iframe" => {
+            "img" => {
+                style.display = Display::Inline;
+                // Presentational hints precede author declarations.
+                let dimension = |name| {
+                    let value = el.attr(name)?.trim();
+                    let number = value
+                        .strip_suffix('%')
+                        .unwrap_or(value)
+                        .parse::<f32>()
+                        .ok()?;
+                    (number.is_finite() && number >= 0.0).then(|| {
+                        if value.ends_with('%') {
+                            Length::Percent(number)
+                        } else {
+                            Length::Px(number)
+                        }
+                    })
+                };
+                if let Some(width) = dimension("width") {
+                    style.width = width;
+                }
+                if let Some(height) = dimension("height") {
+                    style.height = height;
+                }
+            }
+            "canvas" | "svg" | "iframe" => {
                 style.display = Display::Inline;
             }
             "b" | "strong" => {

@@ -94,6 +94,13 @@ Holds shaped paragraph data keyed to a taffy leaf.
 | IFC | `white-space` handling, `vertical-align`, `text-align`, measure-time reshaping |
 | Replaced elements | `<img>`, `<canvas>`, `<svg>`, `<iframe>` as leaves with intrinsics |
 
+Image sizing has two paths. Inline images use `atom_layout` before shaping.
+Block, flex and grid images use `set_intrinsic_size` and Taffy. Both paths
+preserve the decoded ratio when one dimension is automatic. A percentage
+height needs a definite containing height. Test both paths in
+`crates/ui/tests/pipeline.rs`.
+
+
 Flex and grid sort the generated Taffy child boxes by `order` after
 anonymous text items have been formed. Ties use their original order,
 and DOM traversal and keyboard focus continue to use DOM order.
