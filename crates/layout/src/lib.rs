@@ -327,10 +327,13 @@ fn float_pass(
         ifcs: &mut HashMap<taffy::NodeId, Ifc>,
         placed: &[Placed],
     ) {
-        for c in &mut lb.children {
-            shorten_ifcs(c, doc, styles, ifcs, placed);
-        }
-        let Some(ifc_id) = lb.ifc else { return };
+        // An atom's nested IFC ids belong to its private Taffy tree.
+        let Some(ifc_id) = lb.ifc else {
+            for c in &mut lb.children {
+                shorten_ifcs(c, doc, styles, ifcs, placed);
+            }
+            return;
+        };
         let (bx, by, bw, bh) = (lb.x, lb.y, lb.width, lb.height);
         let mut intr_l = 0.0f32;
         let mut intr_r = 0.0f32;
@@ -532,9 +535,12 @@ fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) ->
             // Atomic inline boxes: place the pre-laid-out template
             // with its bottom edge on the (shifted) baseline.
             if let Some(ai) = run.atom {
-                let mut b = ifc.atoms[ai].clone();
+                let InlineAtom::Ready(template) = &ifc.atoms[ai] else {
+                    unreachable!("inline-blocks are extracted before line placement");
+                };
+                let mut b = template.clone();
                 let dy = y + line.baseline - run.vshift - b.height;
-                shift_box(&mut b, x + run.x, dy);
+                place_atom(&mut b, styles, x + run.x, dy);
                 children.push(b);
                 continue;
             }
@@ -598,6 +604,48 @@ fn shift_box(lb: &mut LayoutBox, dx: f32, dy: f32) {
     }
 }
 
+fn establishes_containing_block(style: &ComputedStyle) -> bool {
+    style.position != Position::Static || !style.transform_ops.is_empty()
+}
+
+/// Line placement moves in-flow content. An absolute descendant anchored
+/// outside this atom already has its inset coordinates in the outer space.
+/// Only its static axes follow the line. At a local containing block all
+/// descendants move together, including when floats reshape the line.
+fn place_atom(lb: &mut LayoutBox, styles: &StyleMap, mut dx: f32, mut dy: f32) {
+    if let Some(st) = lb.node.and_then(|id| styles.get(id)) {
+        if st.position == Position::Absolute {
+            if !st.inset.left.is_auto() || !st.inset.right.is_auto() {
+                dx = 0.0;
+            }
+            if !st.inset.top.is_auto() || !st.inset.bottom.is_auto() {
+                dy = 0.0;
+            }
+        }
+        if establishes_containing_block(st) {
+            shift_box(lb, dx, dy);
+            return;
+        }
+    }
+    lb.x += dx;
+    lb.y += dy;
+    for child in &mut lb.children {
+        place_atom(child, styles, dx, dy);
+    }
+}
+
+enum InlineAtom {
+    Ready(LayoutBox),
+    Measured(Box<InlineBlock>),
+}
+
+struct InlineBlock {
+    tree: TaffyTree<Option<NodeId>>,
+    root: taffy::NodeId,
+    ifcs: HashMap<taffy::NodeId, Ifc>,
+    markers: HashMap<NodeId, String>,
+}
+
 /// An inline formatting context. The paragraph is (re)shaped at
 /// measure time — Taffy assigns the width (flex items, grid cells) —
 /// so the Ifc keeps the source entries and reshapes on demand.
@@ -605,7 +653,7 @@ struct Ifc {
     /// The current shaping and its span→node map.
     text: Rc<ShapedText>,
     nodes: Vec<NodeId>,
-    atoms: Vec<LayoutBox>,
+    atoms: Vec<InlineAtom>,
     /// The flow source (owned), for reshaping at measure time.
     entries: Vec<FlowEntry>,
     align: TextAlign,
@@ -729,7 +777,7 @@ fn build_list(
     // `::before` opens it, `::after` closes the last one.
     let prefix = host.and_then(|h| pseudo_entries(doc, styles, h, false));
     let suffix = host.and_then(|h| pseudo_entries(doc, styles, h, true));
-    let mut pending_ifc: Option<(Vec<FlowEntry>, Vec<LayoutBox>)> =
+    let mut pending_ifc: Option<(Vec<FlowEntry>, Vec<InlineAtom>)> =
         prefix.map(|p| (vec![p], Vec::new()));
     // css-flexbox-1 §4: every child of a flex or grid container is
     // a flex/grid ITEM (blockified) — contiguous text wraps into one
@@ -1085,7 +1133,7 @@ fn collect_flow(
     vp: (f32, f32),
     intrinsics: &Intrinsics<'_>,
     scroll: &mut ScrollState,
-    atoms: &mut Vec<LayoutBox>,
+    atoms: &mut Vec<InlineAtom>,
     out: &mut Vec<FlowEntry>,
 ) {
     match doc.kind(node) {
@@ -1143,10 +1191,8 @@ fn collect_flow(
     }
 }
 
-/// Size an atomic inline box and build its origin-relative box
-/// template: replaced elements from intrinsic/CSS dimensions;
-/// inline-blocks by laying out their subtree (explicit width or
-/// shrink-to-fit via max-content).
+/// Measure the atom for line shaping. Inline-blocks keep their measured
+/// tree until extraction supplies the enclosing containing block.
 fn atom_layout(
     doc: &Document,
     styles: &StyleMap,
@@ -1155,7 +1201,7 @@ fn atom_layout(
     vp: (f32, f32),
     intrinsics: &Intrinsics<'_>,
     scroll: &mut ScrollState,
-) -> (f32, f32, LayoutBox) {
+) -> (f32, f32, InlineAtom) {
     let default = ComputedStyle::default();
     let st = styles.get(node).unwrap_or(&default);
     if is_replaced(doc, node) {
@@ -1204,7 +1250,7 @@ fn atom_layout(
             text: None,
             children: Vec::new(),
         };
-        return (w, h, template);
+        return (w, h, InlineAtom::Ready(template));
     }
     // inline-block: lay out the subtree in its own tree. Auto width
     // shrink-to-fits via max-content (the IFC leaves inside shape at
@@ -1245,21 +1291,17 @@ fn atom_layout(
             height: h_avail,
         },
     );
-    let mut template = extract(
-        &mut tree,
-        doc,
-        styles,
-        &mut ifcs,
-        &markers,
-        scroll,
-        root,
-        ContainingBlock::viewport(vp, (0.0, 0.0)),
-        0.0,
-        0.0,
-    );
-    apply_positioning(&mut template, styles, vp);
-    let (w, h) = (template.width, template.height);
-    (w, h, template)
+    let size = tree.layout(root).expect("inline-block layout").size;
+    (
+        size.width,
+        size.height,
+        InlineAtom::Measured(Box::new(InlineBlock {
+            tree,
+            root,
+            ifcs,
+            markers,
+        })),
+    )
 }
 
 /// Collapse whitespace across a flow entry stream: runs of whitespace
@@ -1596,7 +1638,7 @@ fn ifc_leaf(
     styles: &StyleMap,
     parent_style: Option<&ComputedStyle>,
     entries: Vec<FlowEntry>,
-    atoms: Vec<LayoutBox>,
+    atoms: Vec<InlineAtom>,
     _avail: f32,
     vp: (f32, f32),
     ifcs: &mut HashMap<taffy::NodeId, Ifc>,
@@ -2458,8 +2500,7 @@ fn extract(
             y = cb.y + layout.location.y;
         }
     }
-    let cb = if style.is_some_and(|s| s.position != Position::Static || !s.transform_ops.is_empty())
-    {
+    let cb = if style.is_some_and(establishes_containing_block) {
         ContainingBlock {
             node: Some(taffy_node),
             x: x + layout.border.left,
@@ -2478,7 +2519,25 @@ fn extract(
     // box (line baseline − shift − ascent/leading), so mixed font
     // sizes and vertical-aligned spans sit on the shared baseline —
     // and paint's re-shape of each run lands on it exactly.
-    if let Some(ifc) = ifcs.get(&taffy_node) {
+    if let Some(ifc) = ifcs.get_mut(&taffy_node) {
+        for atom in &mut ifc.atoms {
+            if let InlineAtom::Measured(block) = atom {
+                // Node ids are local to each tree. An external containing
+                // block can never be the immediate Taffy parent here.
+                *atom = InlineAtom::Ready(extract(
+                    &mut block.tree,
+                    doc,
+                    styles,
+                    &mut block.ifcs,
+                    &block.markers,
+                    scroll,
+                    block.root,
+                    ContainingBlock { node: None, ..cb },
+                    0.0,
+                    0.0,
+                ));
+            }
+        }
         let children = ifc_children(ifc, doc, styles, x, y);
         // The IFC box itself is anonymous (it may have keyed off an
         // atom's element node — it must not take that element's

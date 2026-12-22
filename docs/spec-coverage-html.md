@@ -167,12 +167,11 @@ and positioned elements with an explicit `z-index`; clipping
 containers also barrier positioned content (a deviation that keeps
 scrolled clips sound). Absolute boxes resolve insets and percentage
 sizes against the nearest positioned or transformed ancestor's padding
-box, falling back to the initial viewport. Relative offsets apply after
+box, including through nested static inline-blocks. Without such an
+ancestor they use the initial viewport. Relative offsets apply after
 layout. Fixed boxes resolve their insets against the viewport.
 
-**Missing:** Absolute descendants inside separately laid-out static
-inline-blocks cannot use a containing block outside that subtree. Negative
-z-index descendants of in-flow subtrees order locally, not against the
+**Missing:** Negative z-index descendants of in-flow subtrees order locally, not against the
 context (deep `z-index: -1`); fixed
 inside a scrolled container scrolls with it.
 **Done — sticky:** `position: sticky` with a `top` inset (v1): the

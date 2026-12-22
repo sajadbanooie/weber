@@ -291,3 +291,67 @@ fn absolute_preserves_static_axis_and_anchors_nested_descendants() {
     assert_eq!((abs.x, abs.y), (wrapper.x, outer.y + 20.0));
     assert_eq!((inner.x, inner.y), (abs.x + 140.0, abs.y + 70.0));
 }
+
+#[test]
+fn absolute_crosses_nested_static_inline_blocks_without_moving_with_the_line() {
+    let mut window = Window::from_html(
+        r#"<div id="anchor" style="position:relative; left:11px; margin:30px; border:4px solid; width:308px; height:208px">
+             prefix <span id="atom" style="display:inline-block; width:90px; height:50px">
+               <span style="display:inline-block; width:60px; height:40px">
+                 <span id="abs" style="position:absolute; right:10%; bottom:5px; width:50%; height:25%">
+                   <span id="child" style="display:block; width:100%; height:100%"></span>
+                 </span>
+               </span>
+             </span>
+           </div>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let anchor = find(&layout, window.document().by_id("anchor").unwrap()).unwrap();
+    let atom = find(anchor, window.document().by_id("atom").unwrap()).unwrap();
+    let abs = find(atom, window.document().by_id("abs").unwrap()).unwrap();
+    let child = find(abs, window.document().by_id("child").unwrap()).unwrap();
+    assert!(atom.x > anchor.x + 4.0);
+    assert_eq!((abs.width, abs.height), (150.0, 50.0));
+    assert_eq!((abs.x, abs.y), (anchor.x + 124.0, anchor.y + 149.0));
+    assert_eq!(
+        (child.x, child.y, child.width, child.height),
+        (abs.x, abs.y, abs.width, abs.height)
+    );
+}
+
+#[test]
+fn positioned_inline_block_stops_lookup_and_applies_relative_offset_once() {
+    let mut window = Window::from_html(
+        r#"<div id="outer" style="position:relative; width:300px; height:200px">
+             <span id="anchor" style="display:inline-block; position:relative; left:15px; width:100px; height:60px">
+               <span style="display:inline-block; width:20px; height:15px">
+                 <span id="abs" style="position:absolute; left:50%; top:25%; width:10px; height:10px"></span>
+               </span>
+             </span>
+           </div>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let outer = find(&layout, window.document().by_id("outer").unwrap()).unwrap();
+    let anchor = find(outer, window.document().by_id("anchor").unwrap()).unwrap();
+    let abs = find(anchor, window.document().by_id("abs").unwrap()).unwrap();
+    assert_eq!(anchor.x, outer.x + 15.0);
+    assert_eq!((abs.x, abs.y), (anchor.x + 50.0, anchor.y + 15.0));
+}
+
+#[test]
+fn absolute_in_static_inline_block_keeps_auto_axis_and_uses_viewport() {
+    let mut window = Window::from_html(
+        r#"<div style="margin:40px">prefix
+             <span id="atom" style="display:inline-block; width:100px; height:80px">
+               <span id="abs" style="position:absolute; top:50%; width:25%; height:10px"></span>
+             </span>
+           </div>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let atom = find(&layout, window.document().by_id("atom").unwrap()).unwrap();
+    let abs = find(atom, window.document().by_id("abs").unwrap()).unwrap();
+    assert_eq!((abs.x, abs.y, abs.width), (atom.x, 300.0, 200.0));
+}
