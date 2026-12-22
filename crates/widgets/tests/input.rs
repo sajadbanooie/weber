@@ -486,3 +486,175 @@ fn ime_preedit_replaces_selection_visually_and_commits_once() {
     type_key(&mut window, "!");
     assert_eq!(value_of(&mut window, host), "日本語!bc");
 }
+
+#[test]
+fn password_masks_unicode_and_preserves_caret_across_type_changes() {
+    let (mut window, host) = fixture(r#"type="PassWord" placeholder="Password""#);
+    assert_eq!(field_text(&mut window, host), "Password");
+    window.set_attribute(host, "value", "é🔑");
+    window.pump();
+    assert_eq!(field_text(&mut window, host), "••");
+    window.focus(host);
+    window.pump();
+    type_key(&mut window, "ArrowLeft");
+    type_key(&mut window, "x");
+    assert_eq!(field_text(&mut window, host), "•••");
+    assert_eq!(value_of(&mut window, host), "éx🔑");
+
+    for (ty, display) in [("text", "éx🔑"), ("password", "•••")] {
+        window.set_attribute(host, "type", ty);
+        window.pump();
+        assert_eq!(field_text(&mut window, host), display);
+        assert_eq!(caret_offset(&mut window), Some(2));
+    }
+    type_key(&mut window, "Backspace");
+    assert_eq!(value_of(&mut window, host), "é🔑");
+    assert_eq!(field_text(&mut window, host), "••");
+}
+
+#[test]
+fn password_masks_preedit_before_commit() {
+    let (mut window, host) = fixture(r#"type="password" value="a""#);
+    window.focus(host);
+    window.pump();
+    window.dispatch(Event::CompositionUpdate(ui::CompositionData {
+        target: host,
+        data: "日本".into(),
+        cursor: Some((1, 1)),
+    }));
+    window.pump();
+    assert_eq!(field_text(&mut window, host), "•••");
+    assert_eq!(value_of(&mut window, host), "a");
+    assert_eq!(caret_offset(&mut window), Some(2));
+}
+
+#[test]
+fn typed_values_normalize_on_mount_and_external_change() {
+    for (ty, raw, expected, invalid) in [
+        ("date", "2024-02-29", "2024-02-29", "1900-02-29"),
+        ("time", "23:59:59.123", "23:59:59.123", "24:00"),
+        ("week", "2020-W53", "2020-W53", "2021-W53"),
+        ("month", "2025-11", "2025-11", "2025-13"),
+        (
+            "datetime-local",
+            "2026-12-01 12:34",
+            "2026-12-01T12:34",
+            "2025-02-29T12:34",
+        ),
+        ("number", "-1.2e3", "-1.2e3", "inf"),
+        ("color", "#00AA11", "#00aa11", "red"),
+    ] {
+        let (mut w, host) = fixture(&format!(r#"type="{ty}" value="{raw}""#));
+        assert_eq!(value_of(&mut w, host), expected, "{ty}");
+        w.set_attribute(host, "value", invalid);
+        assert_eq!(
+            value_of(&mut w, host),
+            if ty == "color" { "#000000" } else { "" },
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn date_accepts_incremental_edits_and_discards_incomplete_drafts_on_blur() {
+    let (mut w, host) = fixture("type=date");
+    w.focus(host);
+    w.pump();
+    for c in "2024-02-2".chars() {
+        type_key(&mut w, &c.to_string());
+    }
+    assert_eq!(field_text(&mut w, host), "2024-02-2");
+    assert_eq!(value_of(&mut w, host), "");
+    type_key(&mut w, "9");
+    assert_eq!(value_of(&mut w, host), "2024-02-29");
+    type_key(&mut w, "Backspace");
+    w.blur();
+    w.pump();
+    assert_eq!(field_text(&mut w, host), "YYYY-MM-DD");
+}
+
+#[test]
+fn number_and_range_step_and_clamp() {
+    for ty in ["number", "range"] {
+        let (mut w, host) = fixture(&format!("type={ty} min=0.1 max=0.3 step=0.1 value=0.2"));
+        w.focus(host);
+        w.pump();
+        type_key(&mut w, "ArrowUp");
+        assert_eq!(value_of(&mut w, host), "0.3", "{ty}");
+        type_key(&mut w, "ArrowUp");
+        assert_eq!(value_of(&mut w, host), "0.3");
+        type_key(&mut w, "ArrowDown");
+        assert_eq!(value_of(&mut w, host), "0.2");
+    }
+}
+
+#[test]
+fn search_escape_and_contact_fields() {
+    let (mut w, host) = fixture("type=search value=query");
+    w.focus(host);
+    w.pump();
+    type_key(&mut w, "Escape");
+    assert_eq!(value_of(&mut w, host), "");
+    for (ty, raw, expected) in [
+        (
+            "email multiple",
+            " a@test.org , b@test.org ",
+            "a@test.org,b@test.org",
+        ),
+        ("url", " https://test.org/ ", "https://test.org/"),
+        ("tel", "+1 (123) 4\n56", "+1 (123) 456"),
+    ] {
+        let (mut w, host) = fixture(&format!("type={ty}"));
+        w.set_attribute(host, "value", raw);
+        assert_eq!(value_of(&mut w, host), expected);
+    }
+}
+
+#[test]
+fn range_drag_uses_track_geometry() {
+    let (mut w, host) = fixture(r#"type="range" style="display:block;width:240px""#);
+    let doc = w.document();
+    let shadow = doc.dom().shadow_root(host).unwrap();
+    let track = doc.dom().children(shadow)[0];
+    fn find(b: &ui::layout::LayoutBox, track: ui::dom::NodeId) -> Option<&ui::layout::LayoutBox> {
+        if b.node == Some(track) {
+            return Some(b);
+        }
+        b.children.iter().find_map(|c| find(c, track))
+    }
+    let vp = w.viewport();
+    let b = find(w.document().layout_tree(vp), track).unwrap();
+    let (x, y, width) = (b.x, b.y + 3., b.width);
+    assert!(width > 0.);
+    for (event, fraction, expected) in [
+        (Event::MouseDown as fn(ui::MouseData) -> Event, 0.25, "25"),
+        (Event::MouseMove, 0.75, "75"),
+    ] {
+        w.dispatch(event(ui::MouseData {
+            target: Some(track),
+            x: x + fraction * width,
+            y,
+            button: ui::MouseButton::Left,
+            buttons: 1,
+            modifiers: ui::Modifiers::NONE,
+            detail: 1,
+            related_target: None,
+        }));
+        w.pump();
+        assert_eq!(value_of(&mut w, host), expected);
+    }
+}
+
+#[test]
+fn number_ignores_letters_and_keeps_partial_decimal_editable() {
+    let (mut w, host) = fixture("type=number");
+    w.focus(host);
+    w.pump();
+    for k in ["-", "2", ".", "a", "5"] {
+        type_key(&mut w, k);
+    }
+    assert_eq!(value_of(&mut w, host), "-2.5");
+    w.set_attribute(host, "readonly", "");
+    type_key(&mut w, "ArrowUp");
+    assert_eq!(value_of(&mut w, host), "-2.5");
+}

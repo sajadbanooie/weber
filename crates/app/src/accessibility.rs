@@ -115,6 +115,19 @@ fn children(
                 }
                 (_, "input", "checkbox") => Role::CheckBox,
                 (_, "input", "radio") => Role::RadioButton,
+                (_, "input", "search") => Role::SearchInput,
+                (_, "input", "email") => Role::EmailInput,
+                (_, "input", "tel") => Role::PhoneNumberInput,
+                (_, "input", "url") => Role::UrlInput,
+                (_, "input", "number") => Role::NumberInput,
+                (_, "input", "week") => Role::WeekInput,
+                (_, "input", "month") => Role::MonthInput,
+                (_, "input", "date") => Role::DateInput,
+                (_, "input", "datetime-local") => Role::DateTimeInput,
+                (_, "input", "time") => Role::TimeInput,
+                (_, "input", "file") => Role::Button,
+                (_, "input", "range") => Role::Slider,
+                (_, "input", "color") => Role::ColorWell,
                 (_, "input", "password") => Role::PasswordInput,
                 (_, "input", "hidden") => return None,
                 (_, "input", _) => Role::TextInput,
@@ -136,6 +149,8 @@ fn children(
             let clickable = matches!(
                 role,
                 Role::Button
+                    | Role::DateInput
+                    | Role::ColorWell
                     | Role::CheckBox
                     | Role::RadioButton
                     | Role::ComboBox
@@ -144,11 +159,9 @@ fn children(
                     | Role::Tab
                     | Role::ListBoxOption
             );
-            let text_field = matches!(
-                role,
-                Role::TextInput | Role::MultilineTextInput | Role::PasswordInput
-            );
-            let leaf = clickable && role != Role::ComboBox || text_field || role == Role::Image;
+            let leaf = clickable && role != Role::ComboBox
+                || is_editor(role)
+                || matches!(role, Role::Image | Role::Slider);
             if leaf && rect.is_none() {
                 return None;
             }
@@ -177,11 +190,25 @@ fn children(
             if attr("readonly").is_some() {
                 semantic.set_read_only();
             }
-            if matches!(
-                role,
-                Role::TextInput | Role::MultilineTextInput | Role::ComboBox
-            ) {
+            if (is_editor(role) && role != Role::PasswordInput) || role == Role::ComboBox {
                 semantic.set_value(attr("value").unwrap_or(""));
+            }
+            if matches!(role, Role::Slider | Role::NumberInput) {
+                let numeric = |name| {
+                    attr(name)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|n| n.is_finite())
+                };
+                if let Some(value) = numeric("value") {
+                    semantic.set_numeric_value(value);
+                }
+                let slider = role == Role::Slider;
+                if let Some(min) = numeric("min").or(slider.then_some(0.)) {
+                    semantic.set_min_numeric_value(min);
+                }
+                if let Some(max) = numeric("max").or(slider.then_some(100.)) {
+                    semantic.set_max_numeric_value(max);
+                }
             }
             if matches!(role, Role::CheckBox | Role::RadioButton) {
                 semantic.set_toggled(
@@ -220,6 +247,26 @@ fn children(
         .collect()
 }
 
+fn is_editor(role: Role) -> bool {
+    matches!(
+        role,
+        Role::TextInput
+            | Role::MultilineTextInput
+            | Role::PasswordInput
+            | Role::SearchInput
+            | Role::EmailInput
+            | Role::PhoneNumberInput
+            | Role::UrlInput
+            | Role::NumberInput
+            | Role::WeekInput
+            | Role::MonthInput
+            | Role::DateInput
+            | Role::DateTimeInput
+            | Role::TimeInput
+            | Role::ColorWell
+    )
+}
+
 fn accessible_name(document: &Document, node: DomId, role: Role, input_type: &str) -> String {
     let dom = document.dom();
     let element = dom.element(node).expect("element");
@@ -237,15 +284,13 @@ fn accessible_name(document: &Document, node: DomId, role: Role, input_type: &st
     if let Some(label) = element.attr("aria-label") {
         return label.into();
     }
-    if matches!(
-        role,
-        Role::TextInput
-            | Role::MultilineTextInput
-            | Role::PasswordInput
-            | Role::ComboBox
-            | Role::CheckBox
-            | Role::RadioButton
-    ) {
+    if is_editor(role)
+        || input_type == "file"
+        || matches!(
+            role,
+            Role::Slider | Role::ComboBox | Role::CheckBox | Role::RadioButton
+        )
+    {
         let labels = document.query_selector_all("label");
         let explicit = labels
             .iter()
@@ -267,9 +312,8 @@ fn accessible_name(document: &Document, node: DomId, role: Role, input_type: &st
     }
     let label = match role {
         Role::Image => element.attr("alt").unwrap_or(""),
-        Role::TextInput | Role::MultilineTextInput | Role::PasswordInput => {
-            element.attr("placeholder").unwrap_or("")
-        }
+        _ if is_editor(role) => element.attr("placeholder").unwrap_or(""),
+        Role::Button if element.tag == "input" && input_type == "file" => "Choose file",
         Role::Button if element.tag == "input" && input_type == "image" => element
             .attr("alt")
             .or_else(|| element.attr("value"))
@@ -293,6 +337,7 @@ mod tests {
             r#"
             <label for="editor">Notes</label><textarea id="editor" value="draft"></textarea>
             <input id="checked" type="checkbox" checked aria-label="Published">
+            <input id="slider" type="range" value="42">
             <input id="secret" type="password" value="secret">
             <button id="submit" disabled>Save</button>
             <button id="hidden" style="display: none">Hidden</button>
@@ -301,6 +346,7 @@ mod tests {
         let element = |window: &mut Window, name| window.document().by_id(name).unwrap();
         let editor = element(&mut window, "editor");
         let checkbox = element(&mut window, "checked");
+        let slider = element(&mut window, "slider");
         let password = element(&mut window, "secret");
         let submit = element(&mut window, "submit");
         let hidden = element(&mut window, "hidden");
@@ -321,6 +367,8 @@ mod tests {
         assert_eq!(editor.value(), Some("draft"));
         assert!(editor.supports_action(Action::Focus));
         assert_eq!(node(checkbox).unwrap().toggled(), Some(Toggled::True));
+        assert_eq!(node(slider).unwrap().role(), Role::Slider);
+        assert_eq!(node(slider).unwrap().numeric_value(), Some(42.0));
         assert_eq!(node(password).unwrap().role(), Role::PasswordInput);
         assert_eq!(node(password).unwrap().value(), None);
         assert!(node(submit).unwrap().is_disabled());

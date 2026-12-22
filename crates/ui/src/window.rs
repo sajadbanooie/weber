@@ -423,6 +423,25 @@ impl Window {
         None
     }
 
+    // A picker is an activation default action, so preventDefault works
+    // even when the original click came from a control's shadow tree.
+    fn request_picker(&mut self, target: NodeId, file_only: bool) {
+        let dom = self.document.dom();
+        let Some(el) = dom.element(target) else { return };
+        if el.tag != "input" || el.attr("disabled").is_some() || dom.is_inert(target) {
+            return;
+        }
+        let ty = el.attr("type").unwrap_or("");
+        if ty.eq_ignore_ascii_case("file") {
+            let old = el.attr("value").unwrap_or("").to_owned();
+            self.emit_custom(target, "file-request", Some(old), true);
+        } else if !file_only && el.attr("readonly").is_none()
+            && (ty.eq_ignore_ascii_case("date") || ty.eq_ignore_ascii_case("color"))
+        {
+            self.emit_custom(target, "show-picker", None, false);
+        }
+    }
+
     /// Plug in the platform clipboard (embedders). The default is an
     /// in-memory clipboard; with the `clipboard` feature,
     /// [`crate::os_clipboard`] adapts the OS one.
@@ -1417,6 +1436,9 @@ impl Window {
             Event::Click(data) => {
                 let Some(target) = data.target else { return };
                 let target = self.retargeted_target(target);
+                if data.button == MouseButton::Left {
+                    self.request_picker(target, false);
+                }
                 let found = {
                     let doc = self.document.dom();
                     crate::form::click_activation(doc, target).and_then(|(button, action)| {
@@ -1436,6 +1458,24 @@ impl Window {
             }
             Event::KeyDown(data) if data.key == "Tab" => {
                 self.move_focus(!data.modifiers.shift);
+            }
+            Event::KeyDown(data)
+                if !data.repeat && (data.key == "F4"
+                    || (data.modifiers.alt && data.key == "ArrowDown")) =>
+            {
+                self.request_picker(self.focused, false);
+            }
+            Event::KeyDown(data) if !data.repeat && matches!(data.key.as_str(), "Enter" | " ")
+                && self.document.dom().element(self.focused).is_some_and(|el|
+                    el.tag == "input" && el.attr("type").is_some_and(|ty| ty.eq_ignore_ascii_case("file"))) =>
+            {
+                self.request_picker(self.focused, true);
+            }
+            // Existing file-request listeners may cancel or satisfy the request.
+            Event::Custom { name, target, detail: Some(old), .. } if name == "file-request" => {
+                if self.document.dom().element(*target).is_some_and(|el| el.attr("value").unwrap_or("") == old) {
+                    self.emit_custom(*target, "show-picker", None, false);
+                }
             }
             // Implicit submission: Enter in a single-line text entry
             // activates the form's default submit button, or (with no

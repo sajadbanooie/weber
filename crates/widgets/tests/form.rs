@@ -475,3 +475,32 @@ fn submit_event_bubbles_to_the_document() {
     assert_eq!(seen.borrow().len(), 1);
     assert_eq!(seen.borrow()[0].get("x"), Some("1"));
 }
+
+#[test]
+fn file_requests_selection_and_resets_alongside_slider() {
+    let mut w = fixture(
+        r#"<form><input name="upload" type="file" value="ignored"><input id="level" name="level" type="range" min="1" max="10" step="2"></form>"#,
+    );
+    let form = w.document().query_selector("form").unwrap();
+    let file = w.document().query_selector("input").unwrap();
+    let range = w.document().query_selector("#level").unwrap();
+    assert_eq!(w.form_data(form).get("level"), Some("5"));
+    assert_eq!(w.form_data(form).get("upload"), None);
+    w.add_event_listener(file, move |w, ev| {
+        if let Event::Custom { name, .. } = &ev.event
+            && name == "file-request"
+        {
+            widgets::set_file_name(w, file, "/private/example.txt");
+        }
+    });
+    click(&mut w, file);
+    assert_eq!(w.form_data(form).get("upload"), Some("example.txt"));
+    w.focus(range);
+    w.pump();
+    key(&mut w, "End");
+    assert_eq!(w.form_data(form).get("level"), Some("9"));
+    w.request_reset(form);
+    w.pump();
+    assert_eq!(w.form_data(form).get("upload"), None);
+    assert_eq!(w.form_data(form).get("level"), Some("5"));
+}

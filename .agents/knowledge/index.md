@@ -124,7 +124,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 | `ui-svg` | SVG rendering via resvg/tiny-skia |
 | `ui-clipboard` | Clipboard trait + in-memory + OS adapters |
 | `ui-winit` | WinitMapper: winit→web-event mapping |
-| `widgets` | HTML widget suite (button, choice, text, nav, disclosure) |
+| [`widgets`](crates/widgets/index.md) | HTML widget suite (button, choice, text, nav, disclosure) and typed inputs |
 | `template` | `.component.html` parsing and template segments |
 
 Each crate subdirectory contains an `index.md` documenting that crate's purpose, key types, dependencies, patterns, and known gaps. It starts with the crate's role and is filled in as work touches that crate.

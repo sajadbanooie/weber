@@ -233,6 +233,23 @@ extraction are exact — and it blinks on a 500ms interval while the
 field is focused. `BeforeInput`/`Input` events on the host,
 plus clipboard keys: Ctrl+C/X copy/delete the selection, Ctrl+V pastes
 (newlines flattened in `<input>`, preserved in `<textarea>`).
+`<input type=password>` shows one bullet per Unicode scalar, including
+IME preedit. It allows paste and blocks copy and cut. Changing between
+`text` and `password` preserves the value and selection.
+Escape clears a `search` input. `tel` preserves phone punctuation.
+`url` and `email` trim surrounding ASCII whitespace, including each
+address in a `multiple` email list. `number` supports arrow stepping.
+`range` uses a draggable slider with arrows, Home and End. Both use
+`min`, `max` and `step` for stepping.
+
+**Partial — specialized inputs.** `date`, `month`, `week`, `time` and
+`datetime-local` use editable ISO-style strings with syntax and calendar
+checks. `color` shows a swatch and accepts `#rrggbb`. Native pickers and
+temporal stepping are pending. `file` emits a composed `file-request`
+event. The embedder opens its picker and calls
+`widgets::set_file_name(window, host, name)` for a single selection.
+The widget displays and submits the basename. The app owns file contents.
+
 `<input type=submit|reset|button|image>` render as buttons (the
 `value` attribute is the label); `type=hidden` is inert but still
 submits its value. Desktop IME displays preedit and commits into the
@@ -337,7 +354,7 @@ apps consume the event. Submit/Reset are **composed** here (a
 deviation from the spec) so a component's `on:submit`/`on:reset`
 handler and reset's default action work for forms inside shadow trees.
 Known gaps: no constraint validation, no `formdata`/`invalid` events,
-no file inputs, no fieldset-disabled propagation.
+no binary file entries, no fieldset-disabled propagation.
 
 **Done — iframe:** `<iframe>` is an inline replaced element (300×150
 intrinsic default, `width`/`height` attributes, CSS overrides,

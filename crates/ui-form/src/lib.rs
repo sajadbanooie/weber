@@ -295,9 +295,12 @@ pub fn collect_form_data(doc: &Document, form: NodeId, submitter: Option<NodeId>
                         out.append(name, el.attr("value").unwrap_or("on"));
                     }
                 }
-                // File inputs are not implemented; they contribute no
-                // entry rather than a bogus empty string.
-                "file" => {}
+                // String form data carries the selected basename only.
+                "file" => {
+                    if let Some(filename) = el.attr("value").filter(|s| !s.is_empty()) {
+                        out.append(name, filename);
+                    }
+                }
                 _ => out.append(name, el.attr("value").unwrap_or("")),
             },
             "textarea" => {
@@ -375,7 +378,8 @@ pub fn reset_updates(doc: &Document, form: NodeId) -> Vec<(NodeId, &'static str,
                         out.push((node, "checked", value.to_string()));
                     }
                 }
-                "submit" | "reset" | "button" | "image" | "file" => {}
+                "submit" | "reset" | "button" | "image" => {}
+                "file" => out.push((node, "value", String::new())),
                 _ => {
                     if let Some(default) = el.attr("data-default-value") {
                         out.push((node, "value", default.to_string()));

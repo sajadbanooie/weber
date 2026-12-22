@@ -21,14 +21,18 @@
 
 mod button;
 mod choice;
+mod controls;
 mod disclosure;
 mod group;
+mod input_types;
 mod nav;
+mod picker;
 mod tabs;
 mod text;
 
 pub use button::{Button, register_button};
 pub use choice::{Checkbox, Radio, Select, register_select};
+pub use controls::set_file_name;
 pub use disclosure::{
     Details, Dialog, Fieldset, register_details, register_dialog, register_fieldset,
 };

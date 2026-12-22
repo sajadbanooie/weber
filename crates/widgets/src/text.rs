@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use crate::input_types::{Scale, kind, sanitize};
 use dom::NodeId;
 use ui::{
     ClipboardData, Component, CompositionData, Document, Event, InputData, InputKind, KeyData,
@@ -102,6 +103,8 @@ pub struct Input {
     /// and delivered after the edit returns) consume this instead of
     /// treating the change as external.
     edit_caret: Option<usize>,
+    /// Incomplete typed values stay editable without entering form data.
+    draft: Option<String>,
 }
 
 impl Input {
@@ -129,7 +132,7 @@ impl Input {
         doc.append(field, text);
         doc.append(root, field);
 
-        let value = Self::value_of(doc.dom(), host);
+        let value = Self::normalize(doc, host);
         // Capture the mount-time value for form reset.
         if doc
             .dom()
@@ -151,6 +154,7 @@ impl Input {
             blink_timer: None,
             preedit: None,
             edit_caret: None,
+            draft: None,
         };
         input.render(window);
         input
@@ -163,7 +167,45 @@ impl Input {
             .to_string()
     }
 
+    fn normalize(doc: &mut Document, host: NodeId) -> String {
+        let el = doc.dom().element(host).unwrap();
+        let raw = el.attr("value").unwrap_or("");
+        let value = sanitize(el, raw);
+        if value != raw {
+            doc.set_attribute(host, "value", &value);
+        }
+        value
+    }
+
+    fn editing_value(&self, doc: &dom::Document) -> String {
+        self.draft
+            .clone()
+            .unwrap_or_else(|| Self::value_of(doc, self.host))
+    }
+
+    fn accepts_text(&self, doc: &dom::Document, text: &str) -> bool {
+        let ty = kind(doc.element(self.host).unwrap());
+        text.bytes().all(|b| match ty.as_str() {
+            "number" => b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E'),
+            "date" | "month" => b.is_ascii_digit() || b == b'-',
+            "week" => b.is_ascii_digit() || matches!(b, b'-' | b'W'),
+            "time" => b.is_ascii_digit() || matches!(b, b':' | b'.'),
+            "datetime-local" => b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b'T' | b' '),
+            "color" => b.is_ascii_hexdigit() || b == b'#',
+            _ => true,
+        })
+    }
+
+    fn is_password(&self, doc: &dom::Document) -> bool {
+        doc.element(self.host)
+            .and_then(|el| el.attr("type"))
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("password"))
+    }
+
     fn set_value(&mut self, window: &mut Window, value: String, kind: InputKind) {
+        let clean = sanitize(window.document().dom().element(self.host).unwrap(), &value);
+        self.draft = (clean != value).then_some(value);
+        let value = clean;
         // Notify BEFORE mutating (BeforeInput), then mutate, then
         // Input. Both carry the host as target and are delivered in
         // the same pump's fixed point.
@@ -199,7 +241,7 @@ impl Input {
     /// the committed selection stays fixed until composition ends.
     fn render(&mut self, window: &mut Window) {
         let doc = window.document();
-        let value = Self::value_of(doc.dom(), self.host);
+        let value = self.editing_value(doc.dom());
         let chars: Vec<char> = value.chars().collect();
         self.caret = self.caret.min(chars.len());
         self.anchor = self.anchor.min(chars.len());
@@ -230,20 +272,32 @@ impl Input {
             value
         };
 
+        let ty = kind(doc.dom().element(self.host).unwrap());
+        let hint = match ty.as_str() {
+            "date" => "YYYY-MM-DD",
+            "time" => "HH:MM",
+            "week" => "YYYY-Www",
+            "month" => "YYYY-MM",
+            "datetime-local" => "YYYY-MM-DDTHH:MM",
+            _ => "",
+        };
         let (display, placeholder) = if value.is_empty() && !self.focused {
             let ph = doc
                 .dom()
                 .element(self.host)
                 .and_then(|el| el.attr("placeholder"))
-                .unwrap_or("")
+                .unwrap_or(hint)
                 .to_string();
             (ph, true)
         } else if value.is_empty() {
             // Focused + empty: a space keeps the line box (and the
             // field's height) without affecting value offsets.
             (" ".to_string(), false)
+        } else if self.is_password(doc.dom()) {
+            // Mask after splicing preedit, preserving character offsets for hit testing.
+            ("•".repeat(value.chars().count()), false)
         } else {
-            (value.clone(), false)
+            (value, false)
         };
 
         doc.set_text(self.text, display);
@@ -259,13 +313,21 @@ impl Input {
             },
         );
         // Focus ring on the field box.
+        let swatch = if ty == "color" {
+            format!(
+                "border-left: 24px solid {};",
+                Self::value_of(doc.dom(), self.host)
+            )
+        } else {
+            String::new()
+        };
         let border_color = if self.focused { "#06c" } else { "#888" };
         doc.set_attribute(
             self.field,
             "style",
             &format!(
                 "display: block; padding: 6px; border: 1px solid {border_color}; \
-                 border-radius: 4px; background: white; min-height: 20px;"
+                 border-radius: 4px; background: white; min-height: 20px; {swatch}"
             ),
         );
 
@@ -308,7 +370,7 @@ impl Input {
     }
 
     fn on_key(&mut self, window: &mut Window, data: &KeyData) {
-        let value = Self::value_of(window.document().dom(), self.host);
+        let value = self.editing_value(window.document().dom());
         let mut chars: Vec<char> = value.chars().collect();
         self.caret = self.caret.min(chars.len());
         self.anchor = self.anchor.min(chars.len());
@@ -316,7 +378,39 @@ impl Input {
         let shift = data.modifiers.shift;
         let sel = self.sel_range();
 
+        let el = window.document().dom().element(self.host).unwrap();
+        if el.attr("disabled").is_some() {
+            return;
+        }
+        let readonly = el.attr("readonly").is_some();
+        let ty = kind(el);
         match data.key.as_str() {
+            _ if readonly
+                && !matches!(
+                    data.key.as_str(),
+                    "ArrowLeft" | "ArrowRight" | "Home" | "End"
+                )
+                && !(data.modifiers.ctrl && matches!(data.key.as_str(), "a" | "c")) =>
+            {
+                return;
+            }
+            "Escape" if ty == "search" && !value.is_empty() => {
+                self.anchor = 0;
+                self.caret = 0;
+                self.set_value(window, String::new(), InputKind::DeleteContentBackward);
+                self.render(window);
+            }
+            "ArrowUp" | "ArrowDown" if ty == "number" => {
+                let scale = Scale::new(el, false);
+                let direction = if data.key == "ArrowUp" { 1 } else { -1 };
+                let next = scale.adjust(value.parse().unwrap_or(0.), direction);
+                if next != value {
+                    self.anchor = next.len();
+                    self.caret = self.anchor;
+                    self.set_value(window, next, InputKind::Other("step".into()));
+                    self.render(window);
+                }
+            }
             "Backspace" => {
                 if let Some((lo, hi)) = sel {
                     chars.drain(lo..hi);
@@ -389,6 +483,8 @@ impl Input {
                 self.caret = chars.len();
                 self.render(window);
             }
+            // Never export a password through the clipboard or clipboard events.
+            "c" | "x" if data.modifiers.ctrl && self.is_password(window.document().dom()) => {}
             // Ctrl+C: copy the selection.
             "c" if data.modifiers.ctrl && !data.modifiers.meta => {
                 if let Some((lo, hi)) = sel {
@@ -422,7 +518,7 @@ impl Input {
                 if let Some(text) = window.clipboard_text() {
                     // Single-line field: newlines become spaces.
                     let text = text.replace('\n', " ");
-                    if !text.is_empty() {
+                    if !text.is_empty() && self.accepts_text(window.document().dom(), &text) {
                         if let Some((lo, hi)) = sel {
                             chars.drain(lo..hi);
                             self.caret = lo;
@@ -446,6 +542,9 @@ impl Input {
             }
             // Single printable character, no control modifiers.
             _ if data.key.chars().count() == 1 && !data.modifiers.ctrl && !data.modifiers.meta => {
+                if !self.accepts_text(window.document().dom(), &data.key) {
+                    return;
+                }
                 let c = data.key.chars().next().unwrap();
                 if let Some((lo, hi)) = sel {
                     chars.drain(lo..hi);
@@ -465,11 +564,19 @@ impl Input {
 
 impl Component for Input {
     fn observed_attributes(&self) -> &[&str] {
-        &["value", "placeholder"]
+        &["value", "placeholder", "type", "multiple"]
     }
 
-    fn on_attribute_changed(&mut self, window: &mut Window, _name: &str, _value: Option<&str>) {
-        let value = Self::value_of(window.document().dom(), self.host);
+    fn on_attribute_changed(&mut self, window: &mut Window, name: &str, _value: Option<&str>) {
+        if name != "placeholder" && self.edit_caret.is_none() {
+            self.draft = None;
+            Self::normalize(window.document(), self.host);
+        }
+        if name != "value" {
+            self.render(window);
+            return;
+        }
+        let value = self.editing_value(window.document().dom());
         if let Some(caret) = self.edit_caret.take() {
             self.caret = caret.min(value.chars().count());
         } else {
@@ -497,6 +604,7 @@ impl Component for Input {
             }
             Event::Blur(d) if d.target == self.host => {
                 self.focused = false;
+                self.draft = None;
                 self.preedit = None;
                 self.dragging = false;
                 if let Some(id) = self.blink_timer.take() {
@@ -504,7 +612,7 @@ impl Component for Input {
                 }
                 self.caret_on = true;
                 // Caret to end on blur, like browsers.
-                let value = Self::value_of(window.document().dom(), self.host);
+                let value = self.editing_value(window.document().dom());
                 self.caret = value.chars().count();
                 self.anchor = self.caret;
                 self.render(window);
@@ -523,9 +631,9 @@ impl Component for Input {
             Event::CompositionEnd(data) if data.target == self.host => {
                 self.preedit = None;
                 if !data.data.is_empty() && composition_editable(window, self.host) {
-                    let value = Self::value_of(window.document().dom(), self.host);
+                    let value = self.editing_value(window.document().dom());
                     let text = single_line(&data.data);
-                    if !text.is_empty() {
+                    if !text.is_empty() && self.accepts_text(window.document().dom(), &text) {
                         let value = replace_chars(&value, self.anchor, self.caret, &text);
                         self.caret = self.anchor.min(self.caret) + text.chars().count();
                         self.anchor = self.caret;
@@ -544,7 +652,7 @@ impl Component for Input {
                 // Double-click selects the word around the caret
                 // (set by the press that just landed).
                 let _ = d;
-                let value = Self::value_of(window.document().dom(), self.host);
+                let value = self.editing_value(window.document().dom());
                 let chars: Vec<char> = value.chars().collect();
                 if let Some((s, e)) = word_range(&chars, self.caret) {
                     self.anchor = s;
@@ -558,9 +666,7 @@ impl Component for Input {
                 // padding sends the caret to the end, like browsers.
                 self.caret_on = true;
                 let vp = window.viewport();
-                let max = Self::value_of(window.document().dom(), self.host)
-                    .chars()
-                    .count();
+                let max = self.editing_value(window.document().dom()).chars().count();
                 let text_node = window.document().dom().children(self.text).first().copied();
                 let hit = window.document().hit_text_any((d.x, d.y), vp);
                 match (hit, text_node) {
@@ -578,9 +684,7 @@ impl Component for Input {
             }
             Event::MouseMove(d) if self.dragging && self.preedit.is_none() => {
                 let vp = window.viewport();
-                let max = Self::value_of(window.document().dom(), self.host)
-                    .chars()
-                    .count();
+                let max = self.editing_value(window.document().dom()).chars().count();
                 let text_node = window.document().dom().children(self.text).first().copied();
                 if let Some(p) = window.document().hit_text_any((d.x, d.y), vp) {
                     if Some(p.node) == text_node {
@@ -605,7 +709,9 @@ impl Component for Input {
 /// `reset`, `button`, and `image` render as buttons; `hidden` is
 /// inert; anything else is the single-line text field.
 pub fn register_input(window: &mut Window) {
-    window.register_component("input", |host, window| {
+    let pickers = crate::picker::Pickers::default();
+    window.register_component("input", move |host, window| {
+        pickers.bind(window, host);
         let ty = window
             .document()
             .dom()
@@ -614,6 +720,8 @@ pub fn register_input(window: &mut Window) {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ty.as_str() {
+            "range" => Box::new(crate::controls::Range::new(host, window)) as Box<dyn Component>,
+            "file" => Box::new(crate::controls::FileInput::new(host, window)),
             "checkbox" => {
                 Box::new(crate::choice::Checkbox::new(host, window)) as Box<dyn Component>
             }

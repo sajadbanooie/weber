@@ -252,3 +252,23 @@ fn double_click_selects_a_word_in_the_field() {
         "a word was selected and copied, got {clip:?}"
     );
 }
+
+#[test]
+fn password_blocks_copy_and_cut_but_allows_paste() {
+    let mut window = Window::from_html(r#"<input type="password" value="secret">"#);
+    register_input(&mut window);
+    window.pump();
+    let host = window.document().query_selector("input").unwrap();
+    window.focus(host);
+    window.pump();
+    let log = clipboard_events(&mut window);
+    window.clipboard_set_text("replacement".into());
+    ctrl(&mut window, "a");
+    ctrl(&mut window, "c");
+    ctrl(&mut window, "x");
+    assert!(log.borrow().is_empty());
+    assert_eq!(window.clipboard_text().as_deref(), Some("replacement"));
+    assert_eq!(value(&mut window, host), "secret");
+    ctrl(&mut window, "v");
+    assert_eq!(value(&mut window, host), "replacement");
+}
