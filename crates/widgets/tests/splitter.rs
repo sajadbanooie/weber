@@ -98,17 +98,45 @@ fn mouse_drag_continues_outside_the_divider_and_ends_on_release() {
         detail: 0,
         related_target: None,
     };
+    let inputs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observed = inputs.clone();
+    window.add_event_listener(host, move |window, dispatch| {
+        if let Event::Input(input) = &dispatch.event {
+            assert_eq!(input.data.as_deref(), Some("71"));
+            assert_eq!(value(window, host), 71);
+            assert_eq!(
+                window
+                    .document()
+                    .dom()
+                    .element(divider)
+                    .unwrap()
+                    .attr("aria-valuenow"),
+                Some("71")
+            );
+            observed.set(observed.get() + 1);
+            window.set_attribute(host, "style", "display:block;width:500px;height:200px");
+        }
+    });
     window.dispatch(Event::MouseDown(mouse(divider, x, 1)));
     window.pump();
     assert_eq!(window.active_element(), divider);
+    window.scene();
+    let passes = window.document().style_pass_count();
     window.dispatch(Event::MouseMove(mouse(outside, x + 120., 1)));
     window.pump();
     assert_eq!(value(&mut window, host), 71);
-    assert!(bounds(&mut window, divider).0 > x + 100.);
+    assert_eq!(inputs.get(), 1);
+    let live = bounds(&mut window, divider);
+    assert!(live.0 > x + 160.);
+    // The observable attributes and listener's CSS change require a cascade.
+    assert_eq!(window.document().style_pass_count(), passes + 1);
     window.dispatch(Event::MouseUp(mouse(outside, x + 120., 0)));
     window.dispatch(Event::MouseMove(mouse(outside, x - 100., 1)));
     window.pump();
     assert_eq!(value(&mut window, host), 71);
+    assert_eq!(bounds(&mut window, divider), live);
+    window.set_attribute(host, "value", "30");
+    assert!(bounds(&mut window, divider).0 < x);
 }
 
 #[test]
@@ -134,8 +162,12 @@ fn primary_pointer_drag_stops_on_cancel() {
     window.dispatch(Event::PointerMove(pointer(outside, y + 100.)));
     window.pump();
     assert_eq!(value(&mut window, host), 80);
+    let live = bounds(&mut window, divider);
     window.dispatch(Event::PointerCancel(pointer(outside, y + 100.)));
     window.dispatch(Event::PointerMove(pointer(outside, y - 100.)));
     window.pump();
     assert_eq!(value(&mut window, host), 80);
+    assert_eq!(bounds(&mut window, divider), live);
+    window.set_attribute(host, "value", "40");
+    assert_eq!(bounds(&mut window, divider).1, y);
 }

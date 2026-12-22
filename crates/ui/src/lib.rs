@@ -225,6 +225,8 @@ pub struct Document {
     engine: Box<dyn StyleEngine>,
     styles: StyleMap,
     translations: HashMap<NodeId, (f32, f32)>,
+    layout_overrides: HashMap<NodeId, Sizing>,
+    layout_dirty: bool,
     layout: Option<LayoutBox>,
     /// Set when only a restyle may be needed (state pseudos) — see
     /// [`Document::mark_restyle`].
@@ -233,6 +235,7 @@ pub struct Document {
     styled_hover: Option<NodeId>,
     /// Full relayouts performed (diagnostics).
     relayout_count: u64,
+    style_pass_count: u64,
     scene: Option<Scene>,
     /// Focus/hover as of the last restyle, fed to the style engine
     /// for `:focus` / `:hover`.
@@ -313,10 +316,13 @@ impl Document {
             engine: engine(&css),
             styles: StyleMap::default(),
             translations: HashMap::new(),
+            layout_overrides: HashMap::new(),
+            layout_dirty: false,
             layout: None,
             restyle_only: false,
             styled_hover: None,
             relayout_count: 0,
+            style_pass_count: 0,
             scene: None,
             style_state: StyleState::default(),
             images: std::collections::HashMap::new(),
@@ -476,6 +482,11 @@ impl Document {
     pub(crate) fn mark_dirty(&mut self) {
         self.layout = None;
         self.scene = None;
+    }
+
+    fn mark_layout(&mut self) {
+        self.layout_dirty = true;
+        self.mark_repaint();
     }
 
     /// Restyle without relayout (state-pseudo changes: `:hover`,
@@ -1342,6 +1353,7 @@ impl Document {
     /// Compute the animated styles for the current inputs (viewport,
     /// style state, clock).
     fn compute_styles(&mut self, viewport: (f32, f32)) -> StyleMap {
+        self.style_pass_count += 1;
         self.engine.set_media_size(viewport.0, viewport.1);
         let natural = self
             .engine
@@ -1385,6 +1397,13 @@ impl Document {
         // Discard per-node resources for detached subtrees.
         let doc = &self.doc;
         self.translations.retain(|n, _| visual_connected(doc, *n));
+        self.layout_overrides
+            .retain(|n, _| visual_connected(doc, *n));
+        // Lend layout the effective sizes for all passes, including scroll
+        // clamping. Swap only the affected fields, even for large documents.
+        for (&node, sizing) in &mut self.layout_overrides {
+            sizing.swap(&mut self.styles, node);
+        }
         self.svg_cache.retain(|n, _| doc.is_connected(*n));
         let images = &self.images;
         let intrinsics = move |doc: &dom::Document, node: NodeId| {
@@ -1427,8 +1446,17 @@ impl Document {
         scroll.page_extent = page_extent_for(&layout, scroll.viewport_offset);
         clamp_scroll_state(&mut scroll, &layout, viewport);
         self.scroll = scroll;
+        for (&node, sizing) in &mut self.layout_overrides {
+            sizing.swap(&mut self.styles, node);
+        }
+        self.layout_dirty = false;
         self.layout = Some(layout);
         self.relayout_count += 1;
+    }
+
+    /// Full style computations, excluding incremental hover and animation updates.
+    pub fn style_pass_count(&self) -> u64 {
+        self.style_pass_count
     }
 
     /// How many full layout passes this document has run
@@ -1441,6 +1469,9 @@ impl Document {
     fn relayout_if_needed(&mut self, viewport: (f32, f32)) {
         if self.layout.is_some() && !self.restyle_only {
             if self.styled_hover == self.style_state.hovered {
+                if self.layout_dirty {
+                    self.relayout_with_current_styles(viewport);
+                }
                 return;
             }
             if self.last_viewport == viewport
@@ -1459,7 +1490,8 @@ impl Document {
                     self.now,
                     self.engine.keyframes(),
                     viewport,
-                ) {
+                ) || self.layout_dirty
+                {
                     self.relayout_with_current_styles(viewport);
                 }
                 return;
@@ -1469,7 +1501,8 @@ impl Document {
         self.styled_hover = self.style_state.hovered;
         // Use the same animated styles for the geometry check and layout.
         let styles = self.compute_styles(viewport);
-        let needs_layout = self.layout.is_none() || !paint_only_change(&self.styles, &styles);
+        let needs_layout =
+            self.layout_dirty || self.layout.is_none() || !paint_only_change(&self.styles, &styles);
         self.styles = styles;
         self.restyle_only = false;
         if needs_layout {
@@ -1755,6 +1788,87 @@ fn visual_connected(doc: &dom::Document, mut node: NodeId) -> bool {
         node = parent;
     }
     node == doc.root()
+}
+
+#[derive(Default, PartialEq, Clone)]
+struct Sizing {
+    width: Option<style::Length>,
+    height: Option<style::Length>,
+    basis: Option<style::Length>,
+    grow: Option<f32>,
+}
+
+impl Sizing {
+    fn swap(&mut self, styles: &mut StyleMap, node: NodeId) {
+        if styles.get(node).is_none() {
+            return;
+        }
+        let style = styles.ensure(node);
+        for (input, field) in [
+            (&mut self.width, &mut style.width),
+            (&mut self.height, &mut style.height),
+            (&mut self.basis, &mut style.flex_basis),
+        ] {
+            if let Some(value) = input {
+                std::mem::swap(value, field);
+            }
+        }
+        if let Some(value) = &mut self.grow {
+            std::mem::swap(value, &mut style.flex_grow);
+        }
+    }
+}
+
+/// Temporary sizing inputs. Negative or non-finite values are ignored.
+pub struct LayoutOverride<'a> {
+    document: &'a mut Document,
+    node: NodeId,
+}
+
+impl LayoutOverride<'_> {
+    fn set(self, value: f32, update: impl FnOnce(&mut Sizing)) {
+        let doc = self.document;
+        if !value.is_finite()
+            || value < 0.
+            || !doc.doc.is_element(self.node)
+            || !visual_connected(&doc.doc, self.node)
+        {
+            return;
+        }
+        let sizing = doc.layout_overrides.entry(self.node).or_default();
+        let old = sizing.clone();
+        update(sizing);
+        if *sizing != old {
+            doc.mark_layout();
+        }
+    }
+
+    /// Set width in CSS pixels, subject to normal box sizing and constraints.
+    pub fn width_px(self, px: f32) {
+        self.set(px, |s| s.width = Some(style::Length::Px(px)));
+    }
+
+    /// Set height in CSS pixels.
+    pub fn height_px(self, px: f32) {
+        self.set(px, |s| s.height = Some(style::Length::Px(px)));
+    }
+
+    /// Set the flex base size in CSS pixels.
+    pub fn flex_basis_px(self, px: f32) {
+        self.set(px, |s| s.basis = Some(style::Length::Px(px)));
+    }
+
+    /// Set the unitless share of positive free space.
+    pub fn flex_grow(self, factor: f32) {
+        self.set(factor, |s| s.grow = Some(factor));
+    }
+
+    /// Reveal the latest CSS sizes for this element.
+    pub fn clear(self) {
+        if self.document.layout_overrides.remove(&self.node).is_some() {
+            self.document.mark_layout();
+        }
+    }
 }
 
 /// Temporary presentation changes for one element, independent of CSS and layout.

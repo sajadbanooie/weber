@@ -4,9 +4,19 @@
 
 The engine: `Document` (DOM + styles + layout + timers + components) and
 `Window` (viewport, scene build, events, focus, selection, scrolling).
-It drives the three-tier dirty model (`mark_dirty` → `mark_restyle` →
+It drives the four-tier dirty model (`mark_dirty` → `mark_restyle` → `mark_layout` →
 `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
+
+## Temporary sizing
+
+`window.layout_override(node)` exposes `width_px`, `height_px`,
+`flex_basis_px`, and unitless `flex_grow`. The inputs coexist until
+`clear()` or a reflow while detached. Negative and non-finite inputs
+are ignored. Layout swaps only the specified fields into sampled styles
+for the duration of reflow, restoring them before paint and subsequent
+animation sampling. Compare `Document::style_pass_count()` with
+`relayout_count()` to distinguish full cascades from isolated reflows.
 
 ## Transient translations
 

@@ -295,3 +295,105 @@ fn unchanged_previews_reuse_the_scene() {
     w.scene();
     assert_eq!(paints.get(), initial + 2);
 }
+
+#[test]
+fn sizing_reflows_without_matching_and_preserves_pending_style_changes() {
+    let calls = Rc::new(Cell::new(0));
+    let mut w = Window::from_html_with_engine(
+        "<style>#pane {width:200px;height:40px} #pane:hover {color:red}</style><div id=pane></div>",
+        |css| {
+            Box::new(CountingEngine {
+                inner: style_stylo::StyloEngine::new(css),
+                calls: calls.clone(),
+            })
+        },
+    );
+    let pane = w.document().by_id("pane").unwrap();
+    w.pump();
+    w.scene();
+    let before = calls.get();
+    let layouts = w.document().relayout_count();
+    w.layout_override(pane).width_px(80.);
+    w.layout_override(pane).height_px(70.);
+    w.scene();
+    assert_eq!(calls.get(), before);
+    assert_eq!(w.document().relayout_count(), layouts + 1);
+    w.layout_override(pane).width_px(80.);
+    w.layout_override(pane).height_px(f32::NAN);
+    w.layout_override(pane).width_px(-1.);
+    w.scene();
+    assert_eq!(w.document().relayout_count(), layouts + 1);
+    w.dispatch(mouse_move(Some(pane), 10., 10.));
+    w.layout_override(pane).width_px(90.);
+    w.scene();
+    assert_eq!(w.document().relayout_count(), layouts + 2);
+    w.set_attribute(pane, "style", "width:30px");
+    w.layout_override(pane).height_px(60.);
+    w.scene();
+    assert!(calls.get() > before);
+    assert_eq!(w.hit_test((70., 30.)), Some(pane));
+    let before = calls.get();
+    w.layout_override(pane).clear();
+    assert_ne!(w.hit_test((70., 30.)), Some(pane));
+    assert_eq!(calls.get(), before);
+}
+
+#[test]
+fn sizing_matches_css_for_wrapping_constraints_and_siblings() {
+    fn snapshot(w: &mut Window) -> Vec<(f32, f32, f32, f32, Option<String>)> {
+        type Bounds = (f32, f32, f32, f32, Option<String>);
+        fn collect(b: &ui::layout::LayoutBox, out: &mut Vec<Bounds>) {
+            out.push((
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                b.text.as_ref().map(|t| t.content.clone()),
+            ));
+            for child in &b.children {
+                collect(child, out);
+            }
+        }
+        let mut out = vec![];
+        let viewport = w.viewport();
+        collect(w.document().layout_tree(viewport), &mut out);
+        out
+    }
+    for flex in [false, true] {
+        let html = format!(
+            "<div style='width:400px;display:{}'><div id=p style='box-sizing:content-box;padding:5px;min-width:80px;max-width:230px;max-height:140px'>one two three four five six seven eight</div><div style='flex:1'>sibling</div></div>",
+            if flex { "flex" } else { "block" }
+        );
+        let mut w = Window::from_html(&html);
+        let mut css = Window::from_html(&html);
+        let pane = w.document().by_id("p").unwrap();
+        let other = css.document().by_id("p").unwrap();
+        let base = css
+            .document()
+            .dom()
+            .element(other)
+            .unwrap()
+            .attr("style")
+            .unwrap()
+            .to_owned();
+        let original = snapshot(&mut w);
+        for size in [20., 120., 280.] {
+            let property = if flex {
+                w.layout_override(pane).flex_basis_px(size);
+                "flex-basis"
+            } else {
+                w.layout_override(pane).width_px(size);
+                "width"
+            };
+            w.layout_override(pane).height_px(200.);
+            css.set_attribute(
+                other,
+                "style",
+                &format!("{base};{property}:{size}px;height:200px"),
+            );
+            assert_eq!(snapshot(&mut w), snapshot(&mut css));
+        }
+        w.layout_override(pane).clear();
+        assert_eq!(snapshot(&mut w), original);
+    }
+}

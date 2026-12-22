@@ -20,11 +20,48 @@ pub struct Splitter {
 #[derive(Clone, Copy)]
 struct Drag {
     host: NodeId,
+    panes: [NodeId; 2],
     pointer: Option<i32>,
     horizontal: bool,
     start: f32,
     value: i32,
     travel: f32,
+}
+
+fn size_pane(window: &mut Window, pane: NodeId, size: i32, preview: bool) {
+    let doc = window.document();
+    let hidden = doc.dom().element(pane).unwrap().attr("inert").is_some();
+    if size == 0 {
+        if !hidden {
+            doc.set_attribute(pane, "inert", "");
+            doc.set_default_style(pane, "display:none;");
+        }
+    } else {
+        if hidden {
+            doc.remove_attribute(pane, "inert");
+        }
+        if !preview || hidden {
+            doc.set_default_style(
+                pane,
+                &format!("flex:{size} 1 0px; min-width:0; min-height:0; overflow:hidden;"),
+            );
+        }
+    }
+    if preview {
+        window.layout_override(pane).flex_grow(size as f32);
+    }
+}
+
+impl Drag {
+    fn finish(self, window: &mut Window) {
+        // Input is live, including on cancellation. Commit the latest
+        // observable value (possibly changed by a listener) before clearing.
+        let (value, _, _) = position(window, self.host);
+        for (pane, size) in self.panes.into_iter().zip([value, 100 - value]) {
+            size_pane(window, pane, size, false);
+            window.layout_override(pane).clear();
+        }
+    }
 }
 
 fn position(window: &mut Window, host: NodeId) -> (i32, i32, i32) {
@@ -104,7 +141,6 @@ impl Splitter {
 
     fn render(&self, window: &mut Window) {
         let (value, min, max) = position(window, self.host);
-        let value_text = value.to_string();
         let horizontal = self.horizontal(window);
         let (orientation, direction, cursor) = if horizontal {
             ("horizontal", "column", "row-resize")
@@ -116,12 +152,8 @@ impl Splitter {
         let label = host.attr("aria-label").unwrap_or("Resize panes").to_owned();
         let labelledby = host.attr("aria-labelledby").map(str::to_owned);
         let controls = host.attr("aria-controls").map(str::to_owned);
-        if host.attr("value") != Some(value_text.as_str()) {
-            doc.set_attribute(self.host, "value", &value_text);
-        }
         for (name, value) in [
             ("aria-orientation", orientation.to_owned()),
-            ("aria-valuenow", value_text),
             ("aria-valuemin", min.to_string()),
             ("aria-valuemax", max.to_string()),
             ("aria-label", label),
@@ -135,15 +167,19 @@ impl Splitter {
             &format!("display:flex; flex-direction:{direction}; width:100%; height:100%;"),
         );
         doc.set_default_style(self.divider, &format!("cursor:{cursor};"));
+        self.render_value(window, value);
+    }
+
+    fn render_value(&self, window: &mut Window, value: i32) {
+        let doc = window.document();
+        let text = value.to_string();
+        if doc.dom().element(self.host).unwrap().attr("value") != Some(text.as_str()) {
+            doc.set_attribute(self.host, "value", &text);
+        }
+        doc.set_attribute(self.divider, "aria-valuenow", &text);
+        let preview = self.drag.get().is_some_and(|drag| drag.host == self.host);
         for (pane, size) in [(self.primary, value), (self.secondary, 100 - value)] {
-            let style = if size == 0 {
-                doc.set_attribute(pane, "inert", "");
-                "display:none;".into()
-            } else {
-                doc.remove_attribute(pane, "inert");
-                format!("flex:{size} 1 0px; min-width:0; min-height:0; overflow:hidden;")
-            };
-            doc.set_default_style(pane, &style);
+            size_pane(window, pane, size, preview);
         }
     }
 
@@ -170,6 +206,7 @@ impl Splitter {
             let (value, _, _) = position(window, self.host);
             self.drag.set(Some(Drag {
                 host: self.host,
+                panes: [self.primary, self.secondary],
                 pointer,
                 horizontal,
                 start,
@@ -179,9 +216,10 @@ impl Splitter {
         }
     }
 
-    fn stop_drag(&self) {
-        if self.drag.get().is_some_and(|drag| drag.host == self.host) {
+    fn stop_drag(&self, window: &mut Window) {
+        if let Some(drag) = self.drag.get().filter(|drag| drag.host == self.host) {
             self.drag.set(None);
+            drag.finish(window);
         }
     }
 }
@@ -216,8 +254,12 @@ impl Component for Splitter {
     }
 
     fn on_attribute_changed(&mut self, window: &mut Window, name: &str, _: Option<&str>) {
+        if name == "value" {
+            let (value, _, _) = position(window, self.host);
+            return self.render_value(window, value);
+        }
         if name == "orientation" {
-            self.stop_drag();
+            self.stop_drag(window);
         }
         self.render(window);
     }
@@ -236,7 +278,7 @@ impl Component for Splitter {
             {
                 self.start_drag(window, d.x, d.y, Some(d.pointer_id));
             }
-            Event::FocusOut(d) if d.target == self.divider => self.stop_drag(),
+            Event::FocusOut(d) if d.target == self.divider => self.stop_drag(window),
             Event::KeyDown(d) if window.active_element() == self.divider => {
                 let horizontal = self.horizontal(window);
                 let (value, min, max) = position(window, self.host);
@@ -260,8 +302,8 @@ impl Component for Splitter {
         }
     }
 
-    fn on_disconnected(&mut self, _: &mut Window) {
-        self.stop_drag();
+    fn on_disconnected(&mut self, window: &mut Window) {
+        self.stop_drag(window);
     }
 }
 
@@ -289,16 +331,19 @@ pub fn register_splitter(window: &mut Window) {
                 Event::PointerMove(d) if drag.pointer == Some(d.pointer_id) => (d.x, d.y),
                 Event::MouseUp(d) if drag.pointer.is_none() && d.button == MouseButton::Left => {
                     active.set(None);
+                    drag.finish(window);
                     return;
                 }
                 Event::MouseMove(_) if drag.pointer.is_none() => {
                     active.set(None);
+                    drag.finish(window);
                     return;
                 }
                 Event::PointerUp(d) | Event::PointerCancel(d)
                     if drag.pointer == Some(d.pointer_id) =>
                 {
                     active.set(None);
+                    drag.finish(window);
                     return;
                 }
                 _ => return,

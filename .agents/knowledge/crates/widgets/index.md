@@ -48,6 +48,11 @@ the Switch role in the desktop accessibility tree. Click, Space,
 ```
 
 By default the vertical divider sits between side-by-side panes.
+During dragging, typed flex growth factors divide the current available space.
+Changes to `value` and `aria-valuenow` still invalidate styles. Release and
+cancellation both keep the last live value and restore proportional CSS
+defaults before removing the overrides.
+
 Use `orientation="horizontal"` and give the splitter a CSS height
 to stack the panes. `value`, `min`, and `max` are integer percentages
 of the space available to the two panes, with defaults of 50, 0,

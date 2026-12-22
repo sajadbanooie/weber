@@ -356,6 +356,14 @@ impl Window {
         &mut self.document
     }
 
+    /// Temporarily size an element without editing its CSS declarations.
+    pub fn layout_override(&mut self, node: NodeId) -> crate::LayoutOverride<'_> {
+        crate::LayoutOverride {
+            document: &mut self.document,
+            node,
+        }
+    }
+
     /// Temporarily move an element without changing its CSS or layout.
     pub fn visual(&mut self, node: NodeId) -> crate::Visual<'_> {
         crate::Visual {

@@ -2,17 +2,19 @@
 
 ## Overview
 
-The Weber framework uses a **three-tier dirty model** to minimize unnecessary work when styles, layout, or scene change. This is a key performance optimization that keeps interactive frame rates achievable, especially in debug builds.
+The Weber framework uses a **four-tier dirty model** to minimize unnecessary work when styles, layout, or scene change. This is a key performance optimization that keeps interactive frame rates achievable, especially in debug builds.
 
-The three tiers, from most to least expensive:
+The four tiers, from most to least expensive:
 
 ```
 mark_dirty    → full relayout + restyle
 mark_restyle  → recompute styles; relayout only if geometry changed
+mark_layout   → reuse styles and reflow the layout tree
 mark_repaint  → scene rebuild only (no layout, no restyle)
 ```
 
-These tiers are drained in order per restyle cycle: `mark_dirty` first, then `mark_restyle`, then `mark_repaint`. This means a full relayout + restyle only happens when truly necessary; otherwise the framework short-circuits to cheaper operations.
+Pending style and geometry changes can coexist. Each layout consumes the
+pending sizing changes, including when a restyle also changes geometry.
 
 ## Tier Details
 
@@ -65,7 +67,14 @@ previous displayed styles. Layout runs only for geometry or generated
 text changes. Engines that omit `StyleEngine::hover_updates` use a full
 cascade. DOM and viewport invalidation always take precedence.
 
-### 3. `mark_repaint` — Scene Rebuild Only
+### 3. `mark_layout` — Reflow with current styles
+
+Typed sizing changes set `layout_dirty` and invalidate the scene. The
+cached layout remains present so the engine knows it has valid styles.
+For an isolated change, `relayout_if_needed` calls
+`relayout_with_current_styles` without matching selectors.
+
+### 4. `mark_repaint` — Scene Rebuild Only
 
 **When it's triggered**:
 - Text selection changes (caret movement, drag selection)
@@ -87,20 +96,10 @@ cascade. DOM and viewport invalidation always take precedence.
 
 ## Drain Order & Interaction
 
-The three tiers are drained **in order** each restyle cycle:
-
-```
-restyle_cycle():
-  1. Drain mark_dirty  → if any, do full relayout + restyle, then stop (or continue to step 2)
-  2. Drain mark_restyle → recompute styles, check layout_eq, possibly relayout, then rebuild scene
-  3. Drain mark_repaint → rebuild scene only (no layout/restyle)
-```
-
-**Key behavior**:
-- If `mark_dirty` has any nodes, the cycle does a full relayout + restyle, **then** proceeds to drain `mark_restyle` and `mark_repaint` for any nodes still marked at those tiers.
-- If `mark_dirty` is empty but `mark_restyle` has nodes, only styles + conditional relayout happens.
-- If only `mark_repaint` has nodes, just the scene is rebuilt.
-- **Nodes can be marked at multiple tiers** simultaneously — the drain order handles the escalation correctly.
+A missing layout requires a cascade and reflow. With a cached layout,
+process pending restyles or incremental hover updates first. Reflow if
+geometry changed or `layout_dirty` is set, even for paint-only hover
+updates. A repaint alone can reuse both styles and layout.
 
 ## What Takes Which Tier (Reference)
 
@@ -130,7 +129,7 @@ The dirty model is **the primary mechanism** that lets Weber stay interactive in
 - Every hover state would cause a full relayout
 - Every animation frame would trigger a complete scene rebuild from scratch
 
-With the three-tier model:
+With the four-tier model:
 
 - **Color/opacity/transform animations** sample cached base styles and rebuild the scene without selector matching or layout.
 - **Hover and focus** reuse layout for paint-only changes.
@@ -154,7 +153,7 @@ If you're extending the dirty model (e.g., adding a fourth tier for some new cas
 - `.agents/knowledge/architecture/crate-dependencies.md` — why the dirty model fits in the `ui` crate's performance budget
 - `.agents/knowledge/architecture/paint-backend-abstraction.md` — how `mark_repaint` ties into scene rebuild without touching layout
 - `.agents/knowledge/architecture/component-authoring.md` — `Component::request_repaint()` uses `mark_repaint`
-- `docs/spec-coverage.md` — performance notes mention the three-tier dirty model explicitly (line 883-891)
+- `docs/spec-coverage.md` — performance notes mention the four-tier dirty model explicitly (line 883-891)
 - TODO.md — "Damage tracking / partial scene rebuild (L)" is listed as a must-have item (though the model already exists, it may be refined)
 
 ---
@@ -166,7 +165,8 @@ If you're extending the dirty model (e.g., adding a fourth tier for some new cas
 1. **Is it a geometry-affecting property** (margin, padding, border-width, width, height, position, float)? → Likely `mark_dirty`, but verify with `layout_eq`.
 2. **Is it a visual-only property** (color, background, border-color, border-radius, transform)? → `mark_restyle`, almost certainly won't touch taffy.
 3. **Is it state-related** (:focus, :checked, component state)? → `mark_restyle`.
-4. **Is it selection/caret/scroll/repaint request**? → `mark_repaint`.
+4. **Is it a temporary size change?** → `mark_layout`.
+5. **Is it selection/caret/scroll/repaint request**? → `mark_repaint`.
 
 ### When Debugging Performance
 
