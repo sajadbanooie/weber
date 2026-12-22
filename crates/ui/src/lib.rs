@@ -172,7 +172,7 @@ impl Scrollbar {
             SCROLLBAR_TRACK,
         );
         track.radius = [SCROLLBAR_W / 2.0; 4];
-        track.clip = xf_clip(clip, xf);
+        track.clip = clip;
         track.transform = *xf;
         scene.push_rect(track);
         let mut thumb = paint::RectItem::filled(
@@ -183,7 +183,7 @@ impl Scrollbar {
             SCROLLBAR_THUMB,
         );
         thumb.radius = [SCROLLBAR_W / 2.0; 4];
-        thumb.clip = xf_clip(clip, xf);
+        thumb.clip = clip;
         thumb.transform = *xf;
         scene.push_rect(thumb);
     }
@@ -224,6 +224,7 @@ pub struct Document {
     doc: dom::Document,
     engine: Box<dyn StyleEngine>,
     styles: StyleMap,
+    translations: HashMap<NodeId, (f32, f32)>,
     layout: Option<LayoutBox>,
     /// Set when only a restyle may be needed (state pseudos) — see
     /// [`Document::mark_restyle`].
@@ -311,6 +312,7 @@ impl Document {
             doc,
             engine: engine(&css),
             styles: StyleMap::default(),
+            translations: HashMap::new(),
             layout: None,
             restyle_only: false,
             styled_hover: None,
@@ -1380,8 +1382,9 @@ impl Document {
 
     fn relayout_with_current_styles(&mut self, viewport: (f32, f32)) {
         self.register_font_faces();
-        // Housekeeping: drop svg caches of removed nodes.
+        // Discard per-node resources for detached subtrees.
         let doc = &self.doc;
+        self.translations.retain(|n, _| visual_connected(doc, *n));
         self.svg_cache.retain(|n, _| doc.is_connected(*n));
         let images = &self.images;
         let intrinsics = move |doc: &dom::Document, node: NodeId| {
@@ -1488,7 +1491,14 @@ impl Document {
     pub fn hit_test(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<NodeId> {
         let layout: LayoutBox = self.layout_tree(viewport).clone();
         let doc: &dom::Document = &self.doc;
-        hit_node(&layout, &self.styles, point, doc)
+        hit_node(&layout, &self.visual_styles(), point, doc)
+    }
+
+    fn visual_styles(&self) -> VisualStyles<'_> {
+        VisualStyles {
+            css: &self.styles,
+            translations: &self.translations,
+        }
     }
 
     /// Is the cached scene stale (a rebuild is due)?
@@ -1537,7 +1547,10 @@ impl Document {
             };
             build_scene(
                 self.layout.as_ref().unwrap(),
-                &self.styles,
+                &VisualStyles {
+                    css: &self.styles,
+                    translations: &self.translations,
+                },
                 &self.doc,
                 &self.images,
                 &self.scroll,
@@ -1736,13 +1749,75 @@ enum Layer {
     Pos(i32),
 }
 
-fn paint_layer(lb: &LayoutBox, styles: &StyleMap) -> Layer {
+// A rendered shadow descendant is connected through its host.
+fn visual_connected(doc: &dom::Document, mut node: NodeId) -> bool {
+    while let Some(parent) = doc.flat_parent(node) {
+        node = parent;
+    }
+    node == doc.root()
+}
+
+/// Temporary presentation changes for one element, independent of CSS and layout.
+pub struct Visual<'a> {
+    document: &'a mut Document,
+    node: NodeId,
+}
+
+impl Visual<'_> {
+    /// Replace the displacement in parent CSS pixels, after the animated
+    /// CSS transform. Zero clears the preview. Ignore non-finite inputs.
+    pub fn translate(self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        if (dx, dy) == (0.0, 0.0) {
+            return self.clear();
+        }
+        let doc = self.document;
+        if doc.translations.get(&self.node) == Some(&(dx, dy))
+            || !doc.doc.is_element(self.node)
+            || !visual_connected(&doc.doc, self.node)
+        {
+            return;
+        }
+        doc.translations.insert(self.node, (dx, dy));
+        doc.mark_repaint();
+    }
+
+    /// Reveal the current CSS animation sample.
+    pub fn clear(self) {
+        if self.document.translations.remove(&self.node).is_some() {
+            self.document.mark_repaint();
+        }
+    }
+}
+
+// Borrow the sampled styles and sparse overrides together for both traversals.
+struct VisualStyles<'a> {
+    css: &'a StyleMap,
+    translations: &'a HashMap<NodeId, (f32, f32)>,
+}
+
+impl std::ops::Deref for VisualStyles<'_> {
+    type Target = StyleMap;
+    fn deref(&self) -> &StyleMap {
+        self.css
+    }
+}
+
+impl VisualStyles<'_> {
+    fn translation(&self, lb: &LayoutBox) -> Option<(f32, f32)> {
+        self.translations.get(&lb.node?).copied()
+    }
+}
+
+fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
     let Some(st) = lb.node.and_then(|n| styles.get(n)) else {
         return Layer::Flow;
     };
     // Transformed boxes stack like positioned z-auto ones (they are
     // stacking contexts per CSS Transforms §3).
-    if st.has_transform() {
+    if (st.has_transform() || styles.translation(lb).is_some()) && st.z_index.unwrap_or(0) == 0 {
         return Layer::Pos(0);
     }
     let positioned = st.position != style::Position::Static;
@@ -1758,28 +1833,37 @@ fn paint_layer(lb: &LayoutBox, styles: &StyleMap) -> Layer {
 }
 
 /// Sticky boxes establish a stacking context even with z-index: auto.
-fn is_stacking_context(lb: &LayoutBox, styles: &StyleMap) -> bool {
+fn is_stacking_context(lb: &LayoutBox, styles: &VisualStyles) -> bool {
     lb.node.and_then(|n| styles.get(n)).is_some_and(|st| {
         st.has_transform()
+            || styles.translation(lb).is_some()
             || st.position == style::Position::Sticky
             || (st.position != style::Position::Static && st.z_index.is_some())
     })
 }
 
-fn clips_overflow(lb: &LayoutBox, styles: &StyleMap) -> bool {
+fn clips_overflow(lb: &LayoutBox, styles: &VisualStyles) -> bool {
     lb.node
         .and_then(|n| styles.get(n))
         .is_some_and(|st| st.overflow.x.clips() || st.overflow.y.clips())
 }
 
+fn contains_point(lb: &LayoutBox, point: (f32, f32)) -> bool {
+    point.0 >= lb.x && point.0 < lb.x + lb.width && point.1 >= lb.y && point.1 < lb.y + lb.height
+}
+
 fn hit_node(
     lb: &LayoutBox,
-    styles: &StyleMap,
+    styles: &VisualStyles,
     point: (f32, f32),
     doc: &dom::Document,
 ) -> Option<NodeId> {
     // Into the box's local space (its CSS transform, inverted).
     let point = unxf_point(lb, styles, point)?;
+    // Check clipping after inversion, including for deferred positioned boxes.
+    if clips_overflow(lb, styles) && !contains_point(lb, point) {
+        return None;
+    }
     // Stacking-context level: the hoisted positioned layer first
     // (topmost = highest z / latest deferred), then in-flow content.
     let mut deferred: Vec<(i32, &LayoutBox)> = Vec::new();
@@ -1802,7 +1886,7 @@ fn hit_node(
 /// box's own transform first (the box's local space).
 fn hit_flow_mapped(
     lb: &LayoutBox,
-    styles: &StyleMap,
+    styles: &VisualStyles,
     point: (f32, f32),
     doc: &dom::Document,
 ) -> Option<NodeId> {
@@ -1817,7 +1901,7 @@ fn hit_flow_mapped(
 /// are barriers: their positioned content orders within them.
 fn collect_context_deferred<'a>(
     lb: &'a LayoutBox,
-    styles: &StyleMap,
+    styles: &VisualStyles,
     out: &mut Vec<(i32, &'a LayoutBox)>,
 ) {
     for child in &lb.children {
@@ -1842,22 +1926,14 @@ fn collect_context_deferred<'a>(
 /// context level handles them.
 fn hit_flow(
     lb: &LayoutBox,
-    styles: &StyleMap,
+    styles: &VisualStyles,
     point: (f32, f32),
     doc: &dom::Document,
 ) -> Option<NodeId> {
     // `point` is already in the box's local space (the caller mapped
     // it through the box's transform — each box maps exactly once).
-    let contains = |b: &LayoutBox| {
-        point.0 >= b.x && point.0 < b.x + b.width && point.1 >= b.y && point.1 < b.y + b.height
-    };
     for child in lb.children.iter().rev() {
         if !matches!(paint_layer(child, styles), Layer::Flow) {
-            continue;
-        }
-        // A clipping container's content is only hit inside its box
-        // (scrolled-out or overflowing content is not hit-testable).
-        if clips_overflow(child, styles) && !contains(child) {
             continue;
         }
         // Clipping barriers scope their positioned content.
@@ -1882,9 +1958,6 @@ fn hit_flow(
         .collect();
     negs.sort_by_key(|d| -d.0); // descending: -1 before -5
     for (_, child) in negs {
-        if clips_overflow(child, styles) && !contains(child) {
-            continue;
-        }
         let hit = if is_stacking_context(child, styles) || clips_overflow(child, styles) {
             hit_node(child, styles, point, doc)
         } else {
@@ -1894,7 +1967,7 @@ fn hit_flow(
             return hit;
         }
     }
-    if !contains(lb) {
+    if !contains_point(lb, point) {
         return None;
     }
     match lb.node {
@@ -1940,9 +2013,12 @@ pub(crate) struct SvgCx<'a> {
 
 /// A box's local transform (with origin sandwich and percentage
 /// translate resolved against the box), if it has one.
-fn box_transform(lb: &LayoutBox, styles: &StyleMap) -> Option<style::Transform2D> {
+fn box_transform(lb: &LayoutBox, styles: &VisualStyles) -> Option<style::Transform2D> {
     let st = lb.node.and_then(|n| styles.get(n))?;
-    let m = st.transform_matrix(lb.width, lb.height)?;
+    let displacement = styles.translation(lb);
+    let Some(m) = st.transform_matrix(lb.width, lb.height) else {
+        return displacement.map(|(dx, dy)| [1., 0., 0., 1., dx, dy]);
+    };
     let ox = lb.x
         + st.transform_origin
             .0
@@ -1953,13 +2029,18 @@ fn box_transform(lb: &LayoutBox, styles: &StyleMap) -> Option<style::Transform2D
             .resolve(lb.height, st.font_size, lb.height * 0.5);
     let to = [1.0, 0.0, 0.0, 1.0, ox, oy];
     let back = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
-    Some(style::transform_mul(style::transform_mul(to, m), back))
+    let mut result = style::transform_mul(style::transform_mul(to, m), back);
+    if let Some((dx, dy)) = displacement {
+        result[4] += dx;
+        result[5] += dy;
+    }
+    Some(result)
 }
 
 /// Map a point into a box's local space through its transform
 /// (inverse of the box's local transform). `None` when the transform
 /// is degenerate (det ≈ 0 — nothing inside can be hit).
-fn unxf_point(lb: &LayoutBox, styles: &StyleMap, point: (f32, f32)) -> Option<(f32, f32)> {
+fn unxf_point(lb: &LayoutBox, styles: &VisualStyles, point: (f32, f32)) -> Option<(f32, f32)> {
     let Some(m) = box_transform(lb, styles) else {
         return Some(point); // no transform: the point passes through
     };
@@ -2070,7 +2151,7 @@ fn push_gradient_box(
         radius: st.border_radius.as_array(),
         kind,
         stops,
-        clip: xf_clip(clip, &xf),
+        clip,
         transform: xf,
         opacity: 1.0,
         filter_matrix: paint::filter_matrix(&st.filter).0,
@@ -2152,7 +2233,7 @@ fn paint_selection(
     let x1 = lb.x + run.carets[hi.1 - run.start];
     if x1 > x0 {
         let mut rect = paint::RectItem::filled(x0, lb.y, x1 - x0, lb.height, SELECTION);
-        rect.clip = xf_clip(clip, xf);
+        rect.clip = clip;
         rect.transform = *xf;
         scene.push_rect(rect);
     }
@@ -2178,7 +2259,7 @@ fn paint_caret(
     }
     let x = lb.x + run.carets[cp.offset - run.start];
     let mut rect = paint::RectItem::filled(x - 0.75, lb.y, 1.5, lb.height, color);
-    rect.clip = xf_clip(clip, xf);
+    rect.clip = clip;
     rect.transform = *xf;
     scene.push_rect(rect);
     *caret = None;
@@ -2194,9 +2275,9 @@ pub fn provide_image(images: &mut ImagesMap, key: impl Into<String>, bytes: Vec<
     images.insert(key.into(), (std::sync::Arc::new(bytes), dims));
 }
 
-pub(crate) fn build_scene(
+fn build_scene(
     lb: &LayoutBox,
-    styles: &StyleMap,
+    styles: &VisualStyles,
     doc: &dom::Document,
     images: &ImagesMap,
     scroll: &layout::ScrollState,
@@ -2248,7 +2329,7 @@ type Deferred<'a> = (
 /// to this context's list.
 #[allow(clippy::too_many_arguments)]
 fn drain_deferred(
-    styles: &StyleMap,
+    styles: &VisualStyles,
     doc: &dom::Document,
     images: &ImagesMap,
     scroll: &layout::ScrollState,
@@ -2304,7 +2385,7 @@ fn drain_deferred(
 #[allow(clippy::too_many_arguments)]
 fn build_layers<'a>(
     lb: &'a LayoutBox,
-    styles: &StyleMap,
+    styles: &VisualStyles,
     doc: &dom::Document,
     images: &ImagesMap,
     scroll: &layout::ScrollState,
@@ -2333,7 +2414,8 @@ fn build_layers<'a>(
     // A clipping container establishes the clip for its DESCENDANTS
     // (the content box). Its own background/borders paint to the
     // border box and keep the incoming clip.
-    let child_clip = clip.or_else(|| {
+    // Inherited clips are already in scene coordinates. Only map the new clip.
+    let own_clip = (|| {
         let id = lb.node?;
         let st = styles.get(id)?;
         if !(st.overflow.x.clips() || st.overflow.y.clips()) {
@@ -2346,7 +2428,8 @@ fn build_layers<'a>(
             (lb.width - b.left - b.right).max(0.0),
             (lb.height - b.top - b.bottom).max(0.0),
         ])
-    });
+    })();
+    let child_clip = intersect_clip(clip, xf_clip(own_clip, &xf));
     let mut collapsed_table = false;
     if let Some(node) = lb.node {
         if let Some(el) = doc.element(node) {
@@ -2377,7 +2460,7 @@ fn build_layers<'a>(
                             opacity,
                         ),
                     );
-                    rect.clip = xf_clip(clip, &xf);
+                    rect.clip = clip;
                     rect.transform = paint::TRANSFORM_IDENTITY;
                     push_backdrop_blur(scene, rect, &bd.backdrop_filter, opacity * bd.opacity);
                     let (fm, ft) = paint::filter_matrix(&style.filter);
@@ -2389,7 +2472,7 @@ fn build_layers<'a>(
             if !style.backdrop_filter.is_empty() {
                 let mut mask = paint::RectItem::filled(lb.x, lb.y, lb.width, lb.height, [0.0; 4]);
                 mask.radius = style.border_radius.as_array();
-                mask.clip = xf_clip(clip, &xf);
+                mask.clip = clip;
                 mask.transform = xf;
                 push_backdrop_blur(scene, mask, &style.backdrop_filter, opacity);
             }
@@ -2402,7 +2485,7 @@ fn build_layers<'a>(
                         height: lb.height,
                         bytes: bytes.clone(),
                         radius: style.border_radius.as_array(),
-                        clip: xf_clip(clip, &xf),
+                        clip,
                         transform: xf,
                         opacity,
                         filter_matrix: paint::filter_matrix(&style.filter).0,
@@ -2447,7 +2530,7 @@ fn build_layers<'a>(
                         height: lb.height,
                         bytes,
                         radius: style.border_radius.as_array(),
-                        clip: xf_clip(clip, &xf),
+                        clip,
                         transform: xf,
                         opacity,
                         filter_matrix: paint::filter_matrix(&style.filter).0,
@@ -2467,7 +2550,7 @@ fn build_layers<'a>(
                         (lb.width - b.left - b.right).max(0.0),
                         (lb.height - b.top - b.bottom).max(0.0),
                     ];
-                    let cclip = xf_clip(intersect_clip(Some(own), clip), &xf);
+                    let cclip = intersect_clip(xf_clip(Some(own), &xf), clip);
                     let mut ctx = Canvas2d::new(own[2], own[3]);
                     painter(&mut ctx);
                     ctx.replay(scene, images, own, cclip, xf, opacity, &style.filter);
@@ -2500,7 +2583,7 @@ fn build_layers<'a>(
                 ];
                 shadow.blur = sh.blur;
                 shadow.inset = false;
-                shadow.clip = xf_clip(clip, &xf);
+                shadow.clip = clip;
                 shadow.transform = xf;
                 let (fm, ft) = paint::filter_matrix(&style.filter);
                 shadow.filter_matrix = fm;
@@ -2526,7 +2609,7 @@ fn build_layers<'a>(
                     fade(color_u8(bg.r, bg.g, bg.b, bg.a), opacity),
                 );
                 rect.radius = style.border_radius.as_array();
-                rect.clip = xf_clip(clip, &xf);
+                rect.clip = clip;
                 rect.transform = xf;
                 rect.blur = blur;
                 rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
@@ -2579,7 +2662,7 @@ fn build_layers<'a>(
                 shadow.inset = true;
                 // Insets clip to the box's own border-box.
                 let own = [lb.x, lb.y, lb.width, lb.height];
-                shadow.clip = xf_clip(intersect_clip(Some(own), clip), &xf);
+                shadow.clip = intersect_clip(xf_clip(Some(own), &xf), clip);
                 shadow.transform = xf;
                 let (fm, ft) = paint::filter_matrix(&style.filter);
                 shadow.filter_matrix = fm;
@@ -2604,7 +2687,7 @@ fn build_layers<'a>(
                     height: (lb.height - b.top - b.bottom - pt - pb).max(0.0),
                 };
                 let own = [content.x, content.y, content.width, content.height];
-                let cclip = xf_clip(intersect_clip(Some(own), clip), &xf);
+                let cclip = intersect_clip(xf_clip(Some(own), &xf), clip);
                 scene.push_surface(paint::SurfaceItem {
                     id: iframe::surface_id(node),
                     border: paint::SurfaceRect {
@@ -2647,7 +2730,7 @@ fn build_layers<'a>(
                 (lb.width - style.border_width.left - style.border_width.right).max(0.0),
                 (lb.height - style.border_width.top - style.border_width.bottom).max(0.0),
             ];
-            let fclip = xf_clip(intersect_clip(Some(own), clip), &xf);
+            let fclip = intersect_clip(xf_clip(Some(own), &xf), clip);
             frag.replay(scene, images, own, fclip, xf, opacity, &style.filter);
             return; // custom content replaces children and text
         }
@@ -2699,7 +2782,7 @@ fn build_layers<'a>(
         }
     }
     if collapsed_table {
-        table::paint(scene, lb, doc, styles, xf_clip(clip, &xf), xf, opacity);
+        table::paint(scene, lb, doc, styles, clip, xf, opacity);
     }
     if let Some(run) = &lb.text {
         // Inline boxes: backgrounds of inline ancestor elements paint
@@ -2727,7 +2810,7 @@ fn build_layers<'a>(
                 lb.height,
                 color_u8(bg.r, bg.g, bg.b, bg.a),
             );
-            rect.clip = xf_clip(clip, &xf);
+            rect.clip = clip;
             rect.transform = xf;
             rect.color = fade(rect.color, opacity);
             rect.filter_matrix = fm;
@@ -2757,7 +2840,7 @@ fn build_layers<'a>(
                     opacity,
                 ),
                 size: run.size,
-                clip: xf_clip(clip, &xf),
+                clip,
                 font: run.font.clone(),
                 transform: xf,
                 filter_matrix: text_fm,
@@ -2773,7 +2856,7 @@ fn build_layers<'a>(
                 opacity,
             ),
             size: run.size,
-            clip: xf_clip(clip, &xf),
+            clip,
             font: run.font.clone(),
             transform: xf,
             filter_matrix: text_fm,
@@ -2801,7 +2884,7 @@ fn build_layers<'a>(
                     continue;
                 }
                 let mut line = paint::RectItem::filled(lb.x, y, width, thickness, color);
-                line.clip = xf_clip(clip, &xf);
+                line.clip = clip;
                 line.transform = xf;
                 let (fm, ft) = text_parent
                     .map(filter_of)

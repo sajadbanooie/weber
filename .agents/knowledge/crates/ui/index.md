@@ -8,6 +8,20 @@ It drives the three-tier dirty model (`mark_dirty` → `mark_restyle` →
 `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
 
+## Transient translations
+
+`window.visual(node).translate(dx, dy)` replaces the displacement in parent
+CSS pixels. Zero or `.clear()` removes it. The document stores only active
+translations and drops disconnected entries during relayout. A changed
+preview calls `mark_repaint`, leaving pending style and layout work intact.
+
+`VisualStyles` pairs the sampled CSS with these overrides during paint and
+hit testing. Both traversals use `box_transform` and the same stacking
+rules. An overflow clip enters scene coordinates at its owner so moving
+a child cannot move the parent's clip. Rotated clips retain the existing
+axis-aligned approximation. See `tests/restyle.rs`, `tests/transforms.rs`
+and `../paint-wgpu/tests/offscreen.rs`.
+
 ## Canvas and component painting
 
 `src/canvas.rs` implements `Canvas2d` for both `Document::set_canvas_painter`

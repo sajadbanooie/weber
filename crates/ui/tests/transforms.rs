@@ -153,3 +153,51 @@ fn individual_transforms_move_hit_testing_with_paint() {
         .unwrap();
     assert_eq!(rect.transform[0], 0.5);
 }
+
+#[test]
+fn preview_moves_its_own_clip_but_respects_ancestor_clips() {
+    let mut w = Window::from_html(
+        r#"<div id="outer" style="overflow:hidden;width:80px;height:60px">
+        <div id="panel" style="overflow:hidden;width:60px;height:40px">
+        <div id="content" style="width:100px;height:40px;background:red"></div></div></div>"#,
+    );
+    w.pump();
+    let panel = w.document().by_id("panel").unwrap();
+    let content = w.document().by_id("content").unwrap();
+    let bounds = |w: &mut Window| {
+        w.scene()
+            .rects
+            .iter()
+            .find(|r| r.color == [1., 0., 0., 1.])
+            .unwrap()
+            .clip
+            .unwrap()
+    };
+    let [x, y, _, _] = bounds(&mut w);
+    w.visual(panel).translate(40., 0.);
+    assert_eq!(bounds(&mut w), [x + 40., y, 40., 40.]);
+    assert_eq!(w.hit_test((x + 70., y + 10.)), Some(content));
+    assert_ne!(w.hit_test((x + 90., y + 10.)), Some(content));
+    w.visual(panel).translate(0., 0.);
+    assert_eq!(bounds(&mut w), [x, y, 60., 40.]);
+    assert_ne!(w.hit_test((x + 70., y + 10.)), Some(content));
+}
+
+#[test]
+fn translation_temporarily_establishes_a_stacking_context() {
+    let mut w = Window::from_html(
+        r#"<div id="panel" style="width:60px;height:40px;background:red"></div>
+        <div id="cover" style="margin-top:-40px;width:60px;height:40px;background:blue"></div>"#,
+    );
+    w.pump();
+    let panel = w.document().by_id("panel").unwrap();
+    let cover = w.document().by_id("cover").unwrap();
+    let top = |w: &mut Window| w.scene().rects.last().unwrap().color;
+    assert_eq!(w.hit_test((25., 25.)), Some(cover));
+    w.visual(panel).translate(5., 0.);
+    assert_eq!(top(&mut w), [1., 0., 0., 1.]);
+    assert_eq!(w.hit_test((25., 25.)), Some(panel));
+    w.visual(panel).clear();
+    assert_eq!(top(&mut w), [0., 0., 1., 1.]);
+    assert_eq!(w.hit_test((25., 25.)), Some(cover));
+}

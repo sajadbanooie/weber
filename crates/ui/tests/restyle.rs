@@ -203,3 +203,95 @@ fn animation_ticks_reuse_base_styles_until_hover_changes_them() {
     assert!(!window.wants_frame());
     assert_eq!(calls.get(), 1);
 }
+
+#[test]
+fn dragging_an_animated_panel_only_repaints() {
+    let calls = Rc::new(Cell::new(0));
+    let mut w = Window::from_html_with_engine(
+        r#"<style>
+        @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(180deg) } }
+        #panel { width:100px; height:20px; margin:50px; background:red; animation:spin 2s linear infinite }
+        .wide { padding:10px }
+        </style><div id="host"><div id="panel"></div></div>"#,
+        |css| {
+            Box::new(CountingEngine {
+                inner: style_stylo::StyloEngine::new(css),
+                calls: calls.clone(),
+            })
+        },
+    );
+    let panel = w.document().by_id("panel").unwrap();
+    let host = w.document().by_id("host").unwrap();
+    w.pump();
+    w.scene();
+    w.advance_time(std::time::Duration::from_secs(1));
+    let red = |w: &mut Window| {
+        w.scene()
+            .rects
+            .iter()
+            .find(|r| r.color == [1., 0., 0., 1.])
+            .unwrap()
+            .clone()
+    };
+    let initial = red(&mut w);
+    assert!((initial.transform[1] - 1.).abs() < 0.01);
+    let point = (initial.x + 50., initial.y + 35.);
+    assert_eq!(w.hit_test(point), Some(panel));
+    let counts = (calls.get(), w.document().relayout_count());
+    for dx in [120., 160., 200.] {
+        w.visual(panel).translate(dx, 15.);
+        let moved = red(&mut w);
+        assert!((moved.transform[4] - initial.transform[4] - dx).abs() < 0.01);
+        assert!((moved.transform[5] - initial.transform[5] - 15.).abs() < 0.01);
+        assert_eq!(w.hit_test((point.0 + dx, point.1 + 15.)), Some(panel));
+        assert_ne!(w.hit_test(point), Some(panel));
+    }
+    assert_eq!(counts, (calls.get(), w.document().relayout_count()));
+    w.visual(panel).clear();
+    assert_eq!(w.hit_test(point), Some(panel));
+    assert_ne!(w.hit_test((point.0 + 200., point.1 + 15.)), Some(panel));
+
+    w.document().add_class(host, "wide");
+    w.visual(panel).translate(100., 0.);
+    w.advance_time(std::time::Duration::from_millis(500));
+    let preview = red(&mut w);
+    assert!(calls.get() > counts.0 && w.document().relayout_count() > counts.1);
+    w.visual(panel).clear();
+    let current = red(&mut w);
+    assert!((current.transform[0] + std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+    assert!((preview.transform[4] - current.transform[4] - 100.).abs() < 0.01);
+
+    w.visual(panel).translate(200., 0.);
+    w.document().remove(panel);
+    assert!(w.scene().rects.iter().all(|r| r.color != [1., 0., 0., 1.]));
+    w.document().append(host, panel);
+    let restored = red(&mut w);
+    assert_eq!(
+        w.hit_test((restored.x + 50., restored.y + 10.)),
+        Some(panel)
+    );
+}
+
+#[test]
+fn unchanged_previews_reuse_the_scene() {
+    let mut w = Window::from_html(r#"<canvas id="surface"></canvas>"#);
+    let surface = w.document().by_id("surface").unwrap();
+    let paints = Rc::new(Cell::new(0));
+    let count = paints.clone();
+    w.document()
+        .set_canvas_painter(surface, move |_| count.set(count.get() + 1));
+    w.pump();
+    w.scene();
+    let initial = paints.get();
+    w.visual(surface).translate(10., 20.);
+    w.scene();
+    assert_eq!(paints.get(), initial + 1);
+    w.visual(surface).translate(10., 20.);
+    w.scene();
+    assert_eq!(paints.get(), initial + 1);
+    w.visual(surface).clear();
+    w.scene();
+    w.visual(surface).clear();
+    w.scene();
+    assert_eq!(paints.get(), initial + 2);
+}

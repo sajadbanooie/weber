@@ -1328,3 +1328,32 @@ fn mixed_border_widths_and_dashes_show_background_through_gaps() {
         }
     }
 }
+
+#[test]
+fn translated_preview_matches_css_and_clears_without_stale_pixels() {
+    let render = |transform: &str| {
+        let mut window = ui::Window::from_html(&format!(
+            r#"<style>body {{margin:0}} #clip {{width:60px;height:64px;overflow:hidden}}
+            #panel {{width:40px;height:24px;background:red;transform:{transform}}}</style>
+            <div id="clip"><div id="panel"></div></div>"#
+        ));
+        window.set_viewport(96., 64.);
+        window.pump();
+        window
+    };
+    let mut gpu = WgpuBackend::new_headless(96, 64);
+    let mut window = render("rotate(90deg)");
+    let panel = window.document().by_id("panel").unwrap();
+    gpu.present(window.scene());
+    let original = gpu.read_pixels();
+    window.visual(panel).translate(36., 20.);
+    gpu.present(window.scene());
+    let preview = gpu.read_pixels();
+    assert!(preview != original);
+    let mut reference = render("translate(36px, 20px) rotate(90deg)");
+    gpu.present(reference.scene());
+    assert!(preview == gpu.read_pixels());
+    window.visual(panel).clear();
+    gpu.present(window.scene());
+    assert!(original == gpu.read_pixels());
+}
