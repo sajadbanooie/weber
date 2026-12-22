@@ -109,7 +109,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 
 | Crate | Documentation |
 |---|---|
-| `app` | build.rs platform, generated boot module, and [desktop shell shutdown](crates/app/index.md) |
+| `app` | build.rs platform, generated boot module, and [desktop window configuration and shutdown](crates/app/index.md) |
 | `compiler` | Three codegen backends (engine/code/macro) |
 | `dom` | Document tree: elements, text, shadow roots, attributes |
 | `style-core` | Shared computed-style vocabulary (colors, lengths, transforms) |

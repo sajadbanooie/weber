@@ -16,18 +16,30 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window as WinitWindow, WindowId};
+use winit::window::{Fullscreen, Window as WinitWindow, WindowAttributes, WindowId};
 
 /// How the shell presents the app window.
 pub struct RunConfig {
     /// The window title.
     pub title: String,
+    /// Initial content width and height in logical pixels. Defaults to the platform size.
+    pub initial_size: Option<(u32, u32)>,
+    /// Minimum content width and height in logical pixels. Defaults to no app limit.
+    pub min_size: Option<(u32, u32)>,
+    /// Start in borderless fullscreen. Defaults to false.
+    pub fullscreen: bool,
+    /// Allow the user to resize the window. Defaults to true.
+    pub resizable: bool,
 }
 
 impl Default for RunConfig {
     fn default() -> Self {
         RunConfig {
             title: "weber app".to_string(),
+            initial_size: None,
+            min_size: None,
+            fullscreen: false,
+            resizable: true,
         }
     }
 }
@@ -36,6 +48,47 @@ impl RunConfig {
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
         self
+    }
+
+    /// Request an initial content size in logical pixels.
+    pub fn initial_size(mut self, width: u32, height: u32) -> Self {
+        self.initial_size = Some((width, height));
+        self
+    }
+
+    /// Request a minimum content size in logical pixels.
+    pub fn min_size(mut self, width: u32, height: u32) -> Self {
+        self.min_size = Some((width, height));
+        self
+    }
+
+    /// Start in borderless fullscreen on the current monitor.
+    pub fn fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
+        self
+    }
+
+    /// Allow or prevent interactive resizing by the user.
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    fn window_attributes(&self) -> WindowAttributes {
+        let mut attributes = WinitWindow::default_attributes()
+            .with_title(&self.title)
+            .with_visible(false)
+            .with_resizable(self.resizable);
+        if let Some((width, height)) = self.initial_size {
+            attributes = attributes.with_inner_size(LogicalSize::new(width, height));
+        }
+        if let Some((width, height)) = self.min_size {
+            attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
+        }
+        if self.fullscreen {
+            attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        attributes
     }
 }
 
@@ -49,7 +102,7 @@ struct Shell {
     accessibility_active: bool,
     accessibility_tree: Option<TreeUpdate>,
     proxy: EventLoopProxy<AccessibilityEvent>,
-    title: String,
+    config: RunConfig,
 }
 
 impl Shell {
@@ -136,8 +189,11 @@ impl Shell {
         let Some(handle) = &self.window_handle else {
             return;
         };
-        let tree =
-            crate::accessibility::snapshot(&mut self.window, &self.title, handle.scale_factor());
+        let tree = crate::accessibility::snapshot(
+            &mut self.window,
+            &self.config.title,
+            handle.scale_factor(),
+        );
         if self.accessibility_tree.as_ref() != Some(&tree) {
             if let Some(adapter) = &mut self.accessibility {
                 adapter.update_if_active(|| tree.clone());
@@ -226,11 +282,7 @@ impl ApplicationHandler<AccessibilityEvent> for Shell {
         }
         let window = Arc::new(
             event_loop
-                .create_window(
-                    WinitWindow::default_attributes()
-                        .with_title(&self.title)
-                        .with_visible(false),
-                )
+                .create_window(self.config.window_attributes())
                 .expect("create window"),
         );
         let (w, h) = {
@@ -371,7 +423,45 @@ pub fn run(window: Window, config: RunConfig) {
         accessibility_active: false,
         accessibility_tree: None,
         proxy: event_loop.create_proxy(),
-        title: config.title,
+        config,
     };
     event_loop.run_app(&mut shell).expect("run");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_window_uses_platform_sizing() {
+        let attrs = RunConfig::default().window_attributes();
+        assert_eq!(attrs.title, "weber app");
+        assert!(attrs.inner_size.is_none());
+        assert!(attrs.min_inner_size.is_none());
+        assert!(attrs.fullscreen.is_none());
+        assert!(attrs.resizable);
+    }
+
+    #[test]
+    fn configured_window_uses_logical_sizes_and_requested_modes() {
+        let attrs = RunConfig::default()
+            .title("Editor")
+            .initial_size(960, 640)
+            .min_size(480, 320)
+            .fullscreen(true)
+            .resizable(false)
+            .window_attributes();
+        assert_eq!(attrs.title, "Editor");
+        assert_eq!(attrs.inner_size, Some(LogicalSize::new(960, 640).into()));
+        assert_eq!(
+            attrs.min_inner_size,
+            Some(LogicalSize::new(480, 320).into())
+        );
+        assert!(matches!(
+            attrs.fullscreen,
+            Some(Fullscreen::Borderless(None))
+        ));
+        assert!(!attrs.resizable);
+        assert!(!attrs.visible);
+    }
 }
