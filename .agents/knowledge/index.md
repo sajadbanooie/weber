@@ -117,7 +117,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 | `layout` | Box layout: taffy + cosmic-text |
 | `paint` | Scene vocabulary + PaintBackend trait (dependency-free) |
 | `paint-wgpu` | wgpu backend: sRGB color handling, SDF rects, glyph/image caches |
-| `ui` | Engine: Document + Window, events, focus, selection |
+| `ui` | Engine: Document + Window, events, focus, selection, Canvas2d |
 | `ui-event` | Event enum + typed payloads (~51 types) |
 | `ui-form` | FormData, submission, reset APIs |
 | `ui-iframe` | IframeLayout/Surface external surface |

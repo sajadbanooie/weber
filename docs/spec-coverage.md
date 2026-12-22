@@ -524,10 +524,15 @@ no colspan/rowspan, no border-collapse, no per-table border model.
 `<canvas>`: a replaced element (inline per UA) sized by its
 `width`/`height` attributes (300×150 default, CSS overrides); the app
 registers a 2D painter (`Document::set_canvas_painter`) — a
-`Canvas2d` with `fill_rect`/`stroke_rect`/`fill_text`/`draw_image`
-recorded into a scene fragment, replayed at the canvas box on scene
-builds, clipped to it. v1 gaps: no paths/arcs/curves, no transforms,
-no scaling when CSS stretches the box, fallback content never renders.
+`Canvas2d` with `fill_rect`, `stroke_rect`, `fill_text`, and `draw_image`.
+Paths support `begin_path`, `move_to`, `line_to`, `rect`, `close_path`,
+`arc`, `arc_to`, `ellipse`, `quadratic_curve_to`, and `bezier_curve_to`.
+Use `fill(color)` for nonzero winding or `stroke(color, line_width)`.
+Transforms include `translate`, `rotate` (radians), `scale`, `transform`,
+`set_transform`, `get_transform`, `reset_transform`, `save`, and `restore`.
+Commands replay in order, clipped to the canvas box. Paths rasterize at
+CSS pixel resolution. Stretching the box does not scale canvas coordinates.
+Fallback content never renders.
 
 **Done — tag groups:** one component module over several associated
 tags (`widgets::group` + `widgets::tabs`): `<ui-tabs>` with `<ui-tab>`

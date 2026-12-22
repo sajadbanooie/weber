@@ -8,6 +8,17 @@ It drives the three-tier dirty model (`mark_dirty` → `mark_restyle` →
 `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
 
+## Canvas and component painting
+
+`src/canvas.rs` implements `Canvas2d` for both `Document::set_canvas_painter`
+and `Component::paint`. Path points capture the current affine matrix when
+added. The transform stack excludes the path. Strokes use the transform
+at stroke time for the pen width and shape. Tiny-skia rasterizes fills
+and stroke outlines within the canvas bounds into PNG scene images.
+`Canvas2d::replay` resolves keyed images in drawing order and composes
+local transforms around the box origin before CSS transforms. See
+`crates/ui/tests/canvas.rs` for pixel and scene-order tests.
+
 ## CSS filters (scene building)
 
 `build_layers` is where computed style becomes scene items. Filters are
@@ -22,7 +33,7 @@ The matrix/translation are copied onto **every** emitted item type:
 `RectItem`, `ImageItem`, `GradientItem`, `TextItem`, plus shadows,
 text decorations, inline backgrounds, and component/canvas fragments.
 Composited `Canvas2d` fragments get the filter applied to each emitted
-rect/text in `frag.rects` / `frag.texts`.
+rectangle, text run, and image during replay.
 
 CSS `filter: blur(<px>)` v1 approximation:
 - solid rects are expanded by `css_blur` on each side and get

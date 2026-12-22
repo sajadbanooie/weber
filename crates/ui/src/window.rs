@@ -2148,7 +2148,7 @@ impl Window {
                 let Some(b) = find_node_box(&layout, entry.host) else {
                     continue;
                 };
-                let mut ctx = crate::Canvas2d::new();
+                let mut ctx = crate::Canvas2d::new(b.width, b.height);
                 if instance.paint(&mut ctx, b.width, b.height) {
                     fragments.insert(entry.host, ctx);
                 }

@@ -19,6 +19,7 @@ html5ever = { workspace = true }
 markup5ever_rcdom = { workspace = true }
 # Image dimensions for <img> intrinsic sizing (PNG only for now).
 image = { version = "0.25", default-features = false, features = ["png"] }
+tiny-skia = "0.12.0"
 
 template = { path = "../template" }
 

@@ -1885,78 +1885,8 @@ fn dataset_attr(key: &str) -> String {
     out
 }
 
-/// A 2D drawing context for a `<canvas>` element — the platform's
-/// CanvasRenderingContext2D in miniature: commands record into a scene
-/// fragment, replayed at the canvas box on the next scene build
-/// (clipped to it). Canvas coordinates are CSS pixels; the canvas is
-/// NOT scaled when CSS stretches the box (a documented v1 gap).
-pub struct Canvas2d {
-    scene: Scene,
-    images: Vec<(String, f32, f32, f32, f32)>,
-}
-
-impl Canvas2d {
-    fn new() -> Self {
-        Canvas2d {
-            scene: Scene::new(),
-            images: Vec::new(),
-        }
-    }
-
-    /// `fillRect`.
-    pub fn fill_rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) {
-        self.scene
-            .push_rect(paint::RectItem::filled(x, y, width, height, color));
-    }
-
-    /// `strokeRect` (solid edges; the SDF border shader draws them).
-    pub fn stroke_rect(
-        &mut self,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        color: [f32; 4],
-        line_width: f32,
-    ) {
-        let mut item = paint::RectItem::filled(x, y, width, height, [0.0, 0.0, 0.0, 0.0]);
-        item.border_width = line_width;
-        item.border_color = [color; 4];
-        self.scene.push_rect(item);
-    }
-
-    /// `fillText` (y is the line top, matching scene text items).
-    pub fn fill_text(&mut self, x: f32, y: f32, text: &str, size: f32, color: [f32; 4]) {
-        self.scene.push_text(paint::TextItem {
-            x,
-            y,
-            content: text.to_string(),
-            color,
-            size,
-            clip: None,
-            font: style::FontSpec::default(),
-            transform: paint::TRANSFORM_IDENTITY,
-            filter_matrix: paint::FILTER_MATRIX_IDENTITY,
-            filter_translation: [0.0, 0.0, 0.0, 0.0],
-        });
-    }
-
-    /// `drawImage` over an embedder-provided image key (see
-    /// [`Document::provide_image`]).
-    pub fn draw_image(&mut self, key: &str, x: f32, y: f32, width: f32, height: f32) {
-        self.images.push((key.to_string(), x, y, width, height));
-    }
-
-    fn finish(self) -> (Scene, Vec<(String, f32, f32, f32, f32)>) {
-        (self.scene, self.images)
-    }
-
-    /// The fragment contents without consuming the context (paint
-    /// hooks' fragments are stored and replayed per frame).
-    fn clone_parts(&self) -> (Scene, Vec<(String, f32, f32, f32, f32)>) {
-        (self.scene.clone(), self.images.clone())
-    }
-}
+mod canvas;
+pub use canvas::Canvas2d;
 
 /// Canvas painters, keyed by the canvas element.
 pub(crate) type CanvasPainters = HashMap<NodeId, Box<dyn FnMut(&mut Canvas2d)>>;
@@ -2228,19 +2158,6 @@ pub fn provide_image(images: &mut ImagesMap, key: impl Into<String>, bytes: Vec<
     images.insert(key.into(), (std::sync::Arc::new(bytes), dims));
 }
 
-/// Append a canvas/component fragment to the scene, preserving the
-/// fragment's internal paint order (its rects and texts interleave).
-fn append_fragment(scene: &mut Scene, frag: &Scene) {
-    for (kind, idx) in &frag.order {
-        match *kind {
-            paint::ORDER_BACKDROP => scene.push_backdrop(frag.rects[*idx as usize]),
-            paint::ORDER_RECT => scene.push_rect(frag.rects[*idx as usize].clone()),
-            paint::ORDER_TEXT => scene.push_text(frag.texts[*idx as usize].clone()),
-            _ => {}
-        }
-    }
-}
-
 pub(crate) fn build_scene(
     lb: &LayoutBox,
     styles: &StyleMap,
@@ -2499,9 +2416,6 @@ fn build_layers<'a>(
                 // Replaced element: the registered painter's fragment,
                 // offset to the box and clipped to its content box.
                 if let Some(painter) = painters.get_mut(&node) {
-                    let mut ctx = Canvas2d::new();
-                    painter(&mut ctx);
-                    let (mut frag, frag_images) = ctx.finish();
                     let b = style.border_width;
                     let own = [
                         lb.x + b.left,
@@ -2510,45 +2424,9 @@ fn build_layers<'a>(
                         (lb.height - b.top - b.bottom).max(0.0),
                     ];
                     let cclip = xf_clip(intersect_clip(Some(own), clip), &xf);
-                    for r in &mut frag.rects {
-                        r.x += lb.x;
-                        r.y += lb.y;
-                        r.clip = cclip;
-                        r.transform = xf;
-                        r.color = fade(r.color, opacity);
-                        r.filter_matrix = paint::filter_matrix(&style.filter).0;
-                        r.filter_translation = paint::filter_matrix(&style.filter).1;
-                        for bc in &mut r.border_color {
-                            *bc = fade(*bc, opacity);
-                        }
-                    }
-                    for t in &mut frag.texts {
-                        t.x += lb.x;
-                        t.y += lb.y;
-                        t.clip = cclip;
-                        t.transform = xf;
-                        t.color = fade(t.color, opacity);
-                        t.filter_matrix = paint::filter_matrix(&style.filter).0;
-                        t.filter_translation = paint::filter_matrix(&style.filter).1;
-                    }
-                    append_fragment(scene, &frag);
-                    for (key, ix, iy, iw, ih) in frag_images {
-                        if let Some((bytes, _)) = images.get(&key) {
-                            scene.push_image(paint::ImageItem {
-                                x: lb.x + ix,
-                                y: lb.y + iy,
-                                width: iw,
-                                height: ih,
-                                bytes: bytes.clone(),
-                                radius: [0.0; 4],
-                                clip: cclip,
-                                transform: xf,
-                                opacity,
-                                filter_matrix: paint::filter_matrix(&style.filter).0,
-                                filter_translation: paint::filter_matrix(&style.filter).1,
-                            });
-                        }
-                    }
+                    let mut ctx = Canvas2d::new(own[2], own[3]);
+                    painter(&mut ctx);
+                    ctx.replay(scene, images, own, cclip, xf, opacity, &style.filter);
                 }
                 return; // Replaced element: fallback content not rendered.
             }
@@ -2848,7 +2726,6 @@ fn build_layers<'a>(
     if let Some(node) = lb.node {
         if let Some(frag) = fragments.get(&node) {
             let style = styles.get(node).cloned().unwrap_or_default();
-            let (mut fscene, fimages) = frag.clone_parts();
             let ox = lb.x
                 + style.border_width.left
                 + style
@@ -2868,46 +2745,7 @@ fn build_layers<'a>(
                 (lb.height - style.border_width.top - style.border_width.bottom).max(0.0),
             ];
             let fclip = xf_clip(intersect_clip(Some(own), clip), &xf);
-            let (fm, ft) = paint::filter_matrix(&style.filter);
-            for r in &mut fscene.rects {
-                r.x += ox;
-                r.y += oy;
-                r.clip = fclip;
-                r.transform = style::transform_mul(xf, r.transform);
-                r.color = fade(r.color, opacity);
-                r.filter_matrix = fm;
-                r.filter_translation = ft;
-                for bc in &mut r.border_color {
-                    *bc = fade(*bc, opacity);
-                }
-            }
-            for t in &mut fscene.texts {
-                t.x += ox;
-                t.y += oy;
-                t.clip = fclip;
-                t.transform = style::transform_mul(xf, t.transform);
-                t.color = fade(t.color, opacity);
-                t.filter_matrix = fm;
-                t.filter_translation = ft;
-            }
-            append_fragment(scene, &fscene);
-            for (key, ix, iy, iw, ih) in fimages {
-                if let Some((bytes, _)) = images.get(&key) {
-                    scene.push_image(paint::ImageItem {
-                        x: ox + ix,
-                        y: oy + iy,
-                        width: iw,
-                        height: ih,
-                        bytes: bytes.clone(),
-                        radius: [0.0; 4],
-                        clip: fclip,
-                        transform: xf,
-                        opacity,
-                        filter_matrix: paint::filter_matrix(&style.filter).0,
-                        filter_translation: paint::filter_matrix(&style.filter).1,
-                    });
-                }
-            }
+            frag.replay(scene, images, own, fclip, xf, opacity, &style.filter);
             return; // custom content replaces children and text
         }
     }
