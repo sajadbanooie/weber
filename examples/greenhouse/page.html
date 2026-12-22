@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Greenhouse</title>
+  <style>
+    * { box-sizing: border-box; }
+    head { display: none; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 28px 24px;
+      background: #edf2eb;
+      color: #172f25;
+      font: 16px "DM Sans", sans-serif;
+    }
+    main { max-width: 1032px; margin: 0 auto; }
+    h1, h2, p { margin: 0; }
+    h1 { font: bold 44px "DM Sans", sans-serif; }
+    h2 { font-size: 19px; font-weight: bold; }
+    .hero {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      padding: 21px 26px 25px;
+      border-radius: 20px;
+      background-color: #163d30;
+      background-image: linear-gradient(115deg, #102d26, #24533e);
+      color: #f5faf2;
+    }
+    .hero p { color: #cadfd2; margin-top: 4px; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    #status { font-size: 13px; font-weight: bold; color: #d8f698; }
+    #status[data-paused="true"] { color: #ffdd9e; }
+    button {
+      font: inherit;
+      font-size: 14px;
+      font-weight: bold;
+      padding: 9px 13px;
+      color: #173a2d;
+      border: 1px solid #c5d5c9;
+      border-radius: 9px;
+      background-color: #f9fcf8;
+      transition: background-color 140ms;
+    }
+    button:hover { background-color: #e6f1e8; }
+    button:focus-visible { outline: 2px solid #5b965a; outline-offset: 3px; }
+    .metrics, .workspace { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; }
+    .card { background: #fcfdf9; border: 1px solid #d5e0d3; border-radius: 16px; }
+    .metric { flex: 1 1 155px; padding: 14px 18px; }
+    .label { font-size: 13px; color: #526a5c; }
+    .value { display: block; margin-top: 4px; font-size: 29px; font-weight: bold; }
+    .chart { flex: 3 1 390px; min-width: 0; padding: 18px; }
+    .controls { flex: 1 1 222px; padding: 18px; }
+    .caption { margin-top: 5px; font-size: 13px; color: #526a5c; }
+    #plot { display: block; width: 100%; height: 190px; margin-top: 14px; }
+    .chart-footer { display: flex; justify-content: space-between; margin: 5px 0 0 38px; }
+    .presets { display: flex; flex-direction: column; gap: 8px; margin-top: 15px; }
+    .presets button { width: 100%; text-align: left; }
+    .presets button[aria-pressed="true"] { background-color: #dcf1c8; border-color: #88a975; }
+    #target-note { margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <div>
+        <h1>Greenhouse</h1>
+        <p>Indoor climate simulator</p>
+      </div>
+      <div class="actions">
+        <span id="status" role="status">Live</span>
+        <button id="pause" type="button">Pause sampling</button>
+      </div>
+    </header>
+
+    <section class="metrics" aria-label="Current conditions">
+      <div class="card metric">
+        <div class="label">Air temperature</div>
+        <output id="temperature" class="value" aria-live="off"></output>
+      </div>
+      <div class="card metric">
+        <div class="label">Relative humidity</div>
+        <output id="humidity" class="value" aria-live="off"></output>
+      </div>
+      <div class="card metric">
+        <div class="label">Target temperature</div>
+        <output id="target" class="value"></output>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section class="card chart" aria-labelledby="chart-title">
+        <h2 id="chart-title">Temperature history</h2>
+        <p class="caption">Last 30 readings · dashed line shows the target</p>
+        <climate-chart id="plot" role="img"></climate-chart>
+        <div class="chart-footer label"><span>Oldest</span><span>Latest</span></div>
+      </section>
+
+      <section class="card controls" aria-labelledby="preset-title">
+        <h2 id="preset-title">Climate preset</h2>
+        <p class="caption">Set the conditions the room moves toward.</p>
+        <div class="presets">
+          <button id="cool" type="button" aria-pressed="false">Cool shade</button>
+          <button id="temperate" type="button" aria-pressed="true">Temperate</button>
+          <button id="warm" type="button" aria-pressed="false">Warm &amp; humid</button>
+        </div>
+        <p id="target-note" class="caption"></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

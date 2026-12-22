@@ -1,0 +1,8 @@
+[package]
+name = "ui-event"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dom = { workspace = true }
+ui-form = { path = "../ui-form" }

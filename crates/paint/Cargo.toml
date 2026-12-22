@@ -1,0 +1,10 @@
+[package]
+name = "paint"
+version = "0.1.0"
+edition = "2024"
+
+# Intentionally dependency-free. This crate defines the Scene
+# vocabulary and the PaintBackend trait; concrete renderers
+# (paint-wgpu today, paint-vello tomorrow) live in their own crates.
+[dependencies]
+style-core = { path = "../style-core" }

@@ -1,0 +1,1160 @@
+//! Text shaping and line breaking via cosmic-text (layout only — no
+//! rasterization; paint re-shapes run content per line).
+//!
+//! Supports rich (multi-span) text: a paragraph's spans (the source
+//! text nodes of an inline flow, each with its own font) shape
+//! together, so text wraps across element boundaries on shared lines.
+//! Runs record which span they came from, and offsets are span-local.
+
+use std::cell::RefCell;
+
+use cosmic_text::{Align, Attrs, Buffer as TextBuffer, Family, FontSystem, Metrics, Weight};
+use style_core::{FontSpec, TextAlign};
+
+thread_local! {
+    static FONT_SYSTEM: RefCell<Option<FontSystem>> = const { RefCell::new(None) };
+}
+
+fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+    FONT_SYSTEM.with(|fs| {
+        let mut fs = fs.borrow_mut();
+        if fs.is_none() {
+            *fs = Some(FontSystem::new());
+        }
+        f(fs.as_mut().unwrap())
+    })
+}
+
+thread_local! {
+    /// Registered (`@font-face` / embedder-provided) font bytes,
+    /// deduped by content hash. The value is the face's alias name
+    /// when it came from a descriptor (`ff-{family}-w{weight}-i{italic}`),
+    /// else the empty string.
+    static REGISTERED_FONTS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+    /// Leaked alias strings, one per unique name (bounded: the set
+    /// of @font-face aliases actually used in styles).
+    static LEAKED: RefCell<std::collections::HashSet<&'static str>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Register font bytes with the thread's fontdb (idempotent). With
+/// `alias`, the face is ALSO findable under the alias name — the
+/// `@font-face` descriptor form (`ff-Family-w700-i1`).
+pub fn provide_font(bytes: &[u8], alias: Option<&str>) {
+    let key = {
+        let mut h = DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    };
+    REGISTERED_FONTS.with(|rf| {
+        if rf.borrow().contains_key(&key) {
+            return;
+        }
+        with_font_system(|fs| {
+            let ids = fs.db_mut().load_font_source(fontdb_source(bytes));
+            // The descriptor alias becomes a family of its own
+            // (clone the face entry so the real family stays too).
+            if let Some(alias) = alias {
+                for id in ids {
+                    if let Some(info) = fs.db().face(id).cloned() {
+                        let mut aliased = info;
+                        aliased
+                            .families
+                            .push((alias.to_string(), fontdb_language()));
+                        fs.db_mut().push_face_info(aliased);
+                    }
+                }
+            }
+        });
+        rf.borrow_mut().insert(key, alias.unwrap_or("").to_string());
+    });
+}
+
+/// Is `name` a registered `@font-face` alias?
+fn registered_alias(name: &str) -> bool {
+    REGISTERED_FONTS.with(|rf| rf.borrow().values().any(|a| a == name))
+}
+
+fn fontdb_language() -> fontdb::Language {
+    fontdb::Language::English_UnitedStates
+}
+
+fn fontdb_source(bytes: &[u8]) -> fontdb::Source {
+    fontdb::Source::Binary(std::sync::Arc::new(bytes.to_vec()))
+}
+
+/// Intern a string for cosmic's borrowed `Family::Name`.
+fn leak_once(s: String) -> &'static str {
+    LEAKED.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(&existing) = l.get(s.as_str()) {
+            return existing;
+        }
+        let leaked: &'static str = Box::leak(s.into_boxed_str());
+        l.insert(leaked);
+        leaked
+    })
+}
+
+// ---- shape cache -------------------------------------------------------------
+//
+// Shaping dominates relayouts, and most relayouts (a `:hover` flip, a
+// scroll step, a caret blink) reshape the very same texts at the very
+// same widths. Cache `ShapedText` by a hash of everything that
+// determines it: span texts + fonts + sizes, the wrap width, and the
+// alignment. u64 keys: a collision is a wrong-frame risk of ~2^-64
+// per lookup, accepted (the same tradeoff as content-addressed glyph
+// caches).
+
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+thread_local! {
+    static SHAPE_CACHE: RefCell<HashMap<u64, ShapedText>> = RefCell::new(HashMap::new());
+}
+
+/// Bound memory: clear wholesale rather than tracking recency (the
+/// working set between two cache states is far below the cap).
+const SHAPE_CACHE_CAP: usize = 4096;
+
+fn cache_get(key: u64) -> Option<ShapedText> {
+    SHAPE_CACHE.with(|c| c.borrow().get(&key).cloned())
+}
+
+fn cache_put(key: u64, shaped: &ShapedText) {
+    SHAPE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= SHAPE_CACHE_CAP {
+            c.clear();
+        }
+        c.insert(key, shaped.clone());
+    });
+}
+
+/// Resolve a CSS font-family stack to the first family the fontdb
+/// actually has (generic families map directly, per css-fonts-4).
+/// Resolution is per run, cached per stack — per-glyph fallback is a
+/// documented deviation.
+pub fn resolve_family<'a>(fs: &mut FontSystem, stack: &'a str) -> Family<'a> {
+    resolve_family_styled(fs, stack, 400, false)
+}
+
+/// Resolve a CSS font-family stack for a given weight/italic,
+/// preferring registered `@font-face` aliases (descriptor-exact
+/// match, then any weight, then the plain name), then installed
+/// families, then the generic fallback.
+pub fn resolve_family_styled<'a>(
+    fs: &mut FontSystem,
+    stack: &'a str,
+    weight: u16,
+    italic: bool,
+) -> Family<'a> {
+    for part in stack.split(',') {
+        let name = part.trim().trim_matches(|c| c == '"' || c == '\'');
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let generic = match lower.as_str() {
+            "serif" => Some(Family::Serif),
+            "sans-serif" | "system-ui" => Some(Family::SansSerif),
+            "monospace" => Some(Family::Monospace),
+            "cursive" => Some(Family::Cursive),
+            "fantasy" => Some(Family::Fantasy),
+            _ => None,
+        };
+        if let Some(g) = generic {
+            return g;
+        }
+        // Registered @font-face aliases, most specific first.
+        for alias in [
+            format!("ff-{name}-w{weight}-i{}", italic as u8),
+            format!("ff-{name}-w400-i{}", italic as u8),
+            format!("ff-{name}-w{weight}-i0"),
+            format!("ff-{name}-w400-i0"),
+        ] {
+            if registered_alias(&alias) {
+                return Family::Name(leak_once(alias));
+            }
+        }
+        let found = fs.db().faces().any(|f| {
+            f.families
+                .iter()
+                .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
+        });
+        if found {
+            return Family::Name(name);
+        }
+    }
+    Family::SansSerif
+}
+
+fn hash_font(h: &mut DefaultHasher, font: &FontSpec) {
+    font.family.hash(h);
+    font.weight.hash(h);
+    font.line_height.map(f32::to_bits).hash(h);
+    font.italic.hash(h);
+    font.letter_spacing.to_bits().hash(h);
+    font.word_spacing.to_bits().hash(h);
+}
+
+fn hash_vshift(h: &mut DefaultHasher, vshift: &VShift) {
+    match vshift {
+        VShift::Fixed(v) => {
+            0u8.hash(h);
+            v.to_bits().hash(h);
+        }
+        VShift::Sub => 1u8.hash(h),
+        VShift::Super => 2u8.hash(h),
+        VShift::Middle => 3u8.hash(h),
+        VShift::TextTop => 4u8.hash(h),
+        VShift::TextBottom => 5u8.hash(h),
+        VShift::Top => 6u8.hash(h),
+        VShift::Bottom => 7u8.hash(h),
+    }
+}
+
+/// A horizontally-contiguous shaped run inside a line, from one span.
+#[derive(Clone, Debug)]
+pub struct ShapedRun {
+    pub x: f32,
+    pub width: f32,
+    pub content: String,
+    /// Which input span this run came from.
+    pub span: usize,
+    /// Char offset of the run's content within its span's text.
+    pub start: usize,
+    /// X of each char boundary, in line coordinates (the same space
+    /// as `x`). `carets.len() == content.chars().count() + 1`,
+    /// monotonic non-decreasing (LTR assumption).
+    pub carets: Vec<f32>,
+    /// The run font's ascent/descent at the run's size (for baseline
+    /// alignment and `vertical-align`).
+    pub ascent: f32,
+    pub descent: f32,
+    /// Vertical-align shift, resolved: positive = raised above the
+    /// line's baseline.
+    pub vshift: f32,
+    /// Set when this "run" is an atomic inline box (inline-block,
+    /// replaced element): the index into the paragraph's atom table.
+    /// Atoms have empty `content`/`carets`; `ascent` is their height.
+    pub atom: Option<usize>,
+}
+
+/// One line of wrapped text.
+#[derive(Clone, Debug)]
+pub struct ShapedLine {
+    /// Baseline Y relative to the text block's top.
+    pub baseline: f32,
+    /// Line box height.
+    pub height: f32,
+    pub runs: Vec<ShapedRun>,
+}
+
+/// The ascent/descent of a glyph's font at its size (positive
+/// descent = below the baseline). Falls back to an 80/20 split.
+fn font_metrics(fs: &mut FontSystem, g: &cosmic_text::LayoutGlyph) -> (f32, f32) {
+    let m = fs.get_font(g.font_id).map(|f| {
+        let face = f.rustybuzz();
+        let upem = face.units_per_em() as f32;
+        if upem <= 0.0 {
+            return (g.font_size * 0.8, g.font_size * 0.2);
+        }
+        (
+            g.font_size * face.ascender() as f32 / upem,
+            g.font_size * (-face.descender()) as f32 / upem,
+        )
+    });
+    m.unwrap_or((g.font_size * 0.8, g.font_size * 0.2))
+}
+
+/// Build one run from a contiguous, same-span glyph group:
+/// concatenated content, span-local char offset, caret positions.
+fn build_run(
+    fs: &mut FontSystem,
+    spans: &[RichSpan],
+    span_starts: &[usize],
+    glyphs: &[&cosmic_text::LayoutGlyph],
+    vshift: f32,
+    // Byte offset of the glyphs' buffer line in the concatenated
+    // text (glyph offsets are buffer-line-relative).
+    base: usize,
+) -> ShapedRun {
+    let first = glyphs[0];
+    let last = glyphs[glyphs.len() - 1];
+    let span = span_of(span_starts, first.start + base);
+    let span_text = spans[span].text;
+    let span_start = span_starts[span];
+    let mut content = String::new();
+    for g in glyphs {
+        content.push_str(&span_text[g.start + base - span_start..g.end + base - span_start]);
+    }
+    let start = span_text[..first.start + base - span_start].chars().count();
+    let mut carets = Vec::with_capacity(content.chars().count() + 1);
+    for (b, _) in content.char_indices() {
+        carets.push(boundary_x(glyphs, first.start + b));
+    }
+    carets.push(boundary_x(glyphs, first.start + content.len()));
+    let (ascent, descent) = font_metrics(fs, first);
+    ShapedRun {
+        x: first.x,
+        width: last.x + last.w - first.x,
+        content,
+        span,
+        start,
+        carets,
+        ascent,
+        descent,
+        vshift,
+        atom: None,
+    }
+}
+
+/// Which span a global byte offset falls into (empty spans can never
+/// own a glyph — a later span with the same start wins).
+fn span_of(span_starts: &[usize], byte: usize) -> usize {
+    let mut idx = 0;
+    for (i, &s) in span_starts.iter().enumerate() {
+        if s <= byte {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+/// X of the char boundary at absolute byte offset `b`: exact at glyph
+/// edges; linearly interpolated inside a multi-char glyph (cluster).
+fn boundary_x(glyphs: &[&cosmic_text::LayoutGlyph], b: usize) -> f32 {
+    for g in glyphs {
+        if b == g.start {
+            return g.x;
+        }
+        if b > g.start && b <= g.end {
+            let span = (g.end - g.start).max(1) as f32;
+            return g.x + g.w * ((b - g.start) as f32 / span);
+        }
+    }
+    glyphs.last().map_or(0.0, |g| g.x + g.w)
+}
+
+/// The result of shaping a text node.
+#[derive(Clone, Debug)]
+pub struct ShapedText {
+    /// Total block height (all lines).
+    pub height: f32,
+    pub lines: Vec<ShapedLine>,
+}
+
+/// A text span with its own font: one source text node's contribution
+/// to a paragraph (inline flow).
+pub struct RichSpan<'a> {
+    pub text: &'a str,
+    pub font: FontSpec,
+    pub size: f32,
+}
+
+/// Shape a paragraph of styled spans. When `width` is `Some`, lines
+/// wrap at that width; `None` lays out a single line. Alignment
+/// positions runs within `width` (layout-time only).
+pub fn shape_rich(spans: &[RichSpan], width: Option<f32>, align: TextAlign) -> ShapedText {
+    let mut h = DefaultHasher::new();
+    0u8.hash(&mut h);
+    for sp in spans {
+        sp.text.hash(&mut h);
+        hash_font(&mut h, &sp.font);
+        sp.size.to_bits().hash(&mut h);
+    }
+    width.map(f32::to_bits).hash(&mut h);
+    (align as u8).hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = cache_get(key) {
+        return hit;
+    }
+    let shaped = shape_rich_uncached(spans, width, align);
+    cache_put(key, &shaped);
+    shaped
+}
+
+fn shape_rich_uncached(spans: &[RichSpan], width: Option<f32>, align: TextAlign) -> ShapedText {
+    with_font_system(|fs| {
+        // Buffer metrics: the largest span's, so its line height
+        // bounds the rest; per-span metrics override per glyph.
+        let (buffer_size, buffer_lh) = spans.iter().fold((16.0f32, 19.2f32), |(s, lh), sp| {
+            (
+                s.max(sp.size),
+                lh.max(sp.font.line_height.unwrap_or(sp.size * 1.2)),
+            )
+        });
+        let mut buffer = TextBuffer::new(fs, Metrics::new(buffer_size, buffer_lh));
+        if width == Some(0.0) {
+            // At min-content width, keep unbreakable words intact.
+            buffer.set_wrap(fs, cosmic_text::Wrap::Word);
+        }
+        buffer.set_size(fs, width, None);
+        let cosmic_spans: Vec<(&str, Attrs)> = spans
+            .iter()
+            .map(|sp| {
+                let mut a = Attrs::new().weight(Weight(sp.font.weight));
+                if sp.font.italic {
+                    a = a.style(cosmic_text::Style::Italic);
+                }
+                if !sp.font.family.is_empty() {
+                    a = a.family(resolve_family_styled(
+                        fs,
+                        &sp.font.family,
+                        sp.font.weight,
+                        sp.font.italic,
+                    ));
+                }
+                a.metrics_opt = Some(
+                    Metrics::new(sp.size, sp.font.line_height.unwrap_or(sp.size * 1.2)).into(),
+                );
+                (sp.text, a)
+            })
+            .collect();
+        buffer.set_rich_text(
+            fs,
+            cosmic_spans,
+            Attrs::new(),
+            cosmic_text::Shaping::Advanced,
+        );
+        match align {
+            TextAlign::Left => {}
+            TextAlign::Center => {
+                for line in &mut buffer.lines {
+                    line.set_align(Some(Align::Center));
+                }
+            }
+            TextAlign::Right => {
+                for line in &mut buffer.lines {
+                    line.set_align(Some(Align::Right));
+                }
+            }
+            TextAlign::Justify => {
+                for line in &mut buffer.lines {
+                    line.set_align(Some(Align::Justified));
+                }
+            }
+        }
+        buffer.shape_until_scroll(fs, false);
+
+        // Span byte ranges in the concatenated text.
+        let mut span_starts = Vec::with_capacity(spans.len());
+        {
+            let mut byte = 0;
+            for sp in spans {
+                span_starts.push(byte);
+                byte += sp.text.len();
+            }
+        }
+
+        let mut lines = Vec::new();
+        // Glyph offsets are relative to their BUFFER LINE (hard
+        // segments split at newlines); iterate the buffer lines so
+        // each layout line's runs map back to the concatenated text
+        // through the running `base` offset. Baselines replicate
+        // cosmic's LayoutRunIterator: line_top accumulates line
+        // heights, the baseline centers the glyphs in the line.
+        let mut base = 0usize;
+        let mut line_top = 0.0f32;
+        for buffer_line in &buffer.lines {
+            let layouts: &[cosmic_text::LayoutLine] =
+                buffer_line.layout_opt().as_deref().unwrap_or(&[]);
+            for line in layouts {
+                let line_height = line.line_height_opt.unwrap_or(buffer_lh);
+                let glyph_height = line.max_ascent + line.max_descent;
+                let baseline = line_top + (line_height - glyph_height) / 2.0 + line.max_ascent;
+                line_top += line_height;
+                let mut runs: Vec<ShapedRun> = Vec::new();
+                // Group consecutive same-span glyphs into runs; glyph
+                // start/end are byte offsets into the concatenated text.
+                let mut group: Vec<&cosmic_text::LayoutGlyph> = Vec::new();
+                for glyph in &line.glyphs {
+                    let contiguous = group.last().is_some_and(|g| {
+                        (g.x + g.w - glyph.x).abs() < 0.5
+                            && span_of(&span_starts, g.start + base)
+                                == span_of(&span_starts, glyph.start + base)
+                    });
+                    if !contiguous && !group.is_empty() {
+                        runs.push(build_run(fs, spans, &span_starts, &group, 0.0, base));
+                        group.clear();
+                    }
+                    group.push(glyph);
+                }
+                if !group.is_empty() {
+                    runs.push(build_run(fs, spans, &span_starts, &group, 0.0, base));
+                }
+                lines.push(ShapedLine {
+                    baseline,
+                    height: line_height,
+                    runs,
+                });
+            }
+            base += buffer_line.text().len() + buffer_line.ending().as_str().len();
+        }
+        if lines.is_empty() {
+            lines.push(ShapedLine {
+                baseline: buffer_size,
+                height: buffer_lh,
+                runs: Vec::new(),
+            });
+        }
+        let height = lines.iter().map(|l| l.height).sum();
+        ShapedText { height, lines }
+    })
+}
+
+/// Shape `text` per `font` — the single-span case of [`shape_rich`].
+pub fn shape_text(
+    text: &str,
+    font_size: f32,
+    width: Option<f32>,
+    font: &FontSpec,
+    align: TextAlign,
+) -> ShapedText {
+    shape_rich(
+        &[RichSpan {
+            text,
+            font: font.clone(),
+            size: font_size,
+        }],
+        width,
+        align,
+    )
+}
+
+// ---- flow shaping: mixed text + atomic inline boxes --------------------------
+//
+// `shape_flow` lays out an inline flow containing more than plain
+// text: atomic inline boxes (inline-block, replaced elements) and
+// zero-content glue (the horizontal padding/border/margin of inline
+// elements), with per-item vertical-align. Unlike `shape_rich` it
+// breaks lines itself (greedy, at whitespace break opportunities), so
+// atomics and glue participate in wrapping.
+//
+// Model per line: every item sits on the line's shared baseline,
+// shifted up by its resolved vertical shift. The line's baseline is
+// the maximum over items of (baseline offset + shift); its height
+// grows to fit the deepest descent below it.
+
+/// A vertical-align value that needs only the item's own metrics (or
+/// the line) — resolved to a shift (up positive) inside `shape_flow`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VShift {
+    /// `baseline` (0) or a resolved length.
+    Fixed(f32),
+    Sub,
+    Super,
+    Middle,
+    TextTop,
+    TextBottom,
+    /// Align with the line box's top / bottom edge.
+    Top,
+    Bottom,
+}
+
+/// One item of an inline flow.
+pub enum FlowItem<'a> {
+    /// A text span (one source text node's contribution), breakable
+    /// at whitespace.
+    Text {
+        span: usize,
+        text: &'a str,
+        font: FontSpec,
+        size: f32,
+        vshift: VShift,
+    },
+    /// Unbreakable zero-content spacing (inline box horizontal
+    /// padding/border/margin). No runs are emitted for glue.
+    Glue { width: f32 },
+    /// An atomic inline box (inline-block, replaced element). Its
+    /// horizontal margins are separate glue items (layout emits
+    /// them). Baseline = the bottom edge (the inline-block
+    /// last-line-box baseline is a TODO).
+    Atom {
+        width: f32,
+        height: f32,
+        atom: usize,
+        vshift: VShift,
+    },
+}
+
+/// A breakable piece of one item (a word with its trailing spaces),
+/// or a whole glue/atom item.
+struct Piece {
+    /// Width as laid out; text pieces include trailing whitespace.
+    width: f32,
+    /// Trailing / leading whitespace width (text pieces).
+    trailing_ws: f32,
+    leading_ws: f32,
+    /// First-glyph x within the piece's own buffer (text only).
+    origin_x: f32,
+    /// None for glue (spacing only).
+    run: Option<PieceRun>,
+}
+
+struct PieceRun {
+    span: usize,
+    content: String,
+    /// Char offset of `content` within the span's text.
+    start: usize,
+    /// Caret x's in the piece buffer's coordinates.
+    carets: Vec<f32>,
+    /// Font size in px (sub/super shifts scale with it).
+    size: f32,
+    ascent: f32,
+    descent: f32,
+    /// The span's leaded line height (font's `line-height` or 1.2×).
+    line_height: f32,
+    /// Distance from the piece's leaded-box top to its baseline.
+    baseline: f32,
+    /// Box height for the line-height math (atoms: box height).
+    height: f32,
+    vshift: VShift,
+    /// Atom index when the piece is an atomic box.
+    atom: Option<usize>,
+}
+
+/// Split a shaped text item's glyphs into pieces at whitespace break
+/// opportunities (a piece ends after its trailing whitespace).
+fn text_pieces(
+    fs: &mut FontSystem,
+    span: usize,
+    text: &str,
+    font: &FontSpec,
+    size: f32,
+    vshift: VShift,
+) -> Vec<Piece> {
+    let line_height = font.line_height.unwrap_or(size * 1.2);
+    let mut attrs = Attrs::new().weight(Weight(font.weight));
+    if !font.family.is_empty() {
+        attrs = attrs.family(Family::Name(&font.family));
+    }
+    attrs.metrics_opt = Some(Metrics::new(size, line_height).into());
+    let mut buffer = TextBuffer::new(fs, Metrics::new(size, line_height));
+    buffer.set_size(fs, None, None);
+    buffer.set_rich_text(
+        fs,
+        [(text, attrs)],
+        Attrs::new(),
+        cosmic_text::Shaping::Advanced,
+    );
+    buffer.shape_until_scroll(fs, false);
+    let glyphs: Vec<&cosmic_text::LayoutGlyph> =
+        buffer.layout_runs().flat_map(|l| l.glyphs.iter()).collect();
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+
+    let is_space =
+        |g: &cosmic_text::LayoutGlyph| text[g.start..g.end].chars().all(char::is_whitespace);
+    let mut pieces = Vec::new();
+    let mut chunk: Vec<&cosmic_text::LayoutGlyph> = Vec::new();
+    let flush = |fs: &mut FontSystem,
+                 chunk: &mut Vec<&cosmic_text::LayoutGlyph>,
+                 pieces: &mut Vec<Piece>| {
+        if chunk.is_empty() {
+            return;
+        }
+        let first = chunk[0];
+        let last = chunk[chunk.len() - 1];
+        let mut content = String::new();
+        for g in chunk.iter() {
+            content.push_str(&text[g.start..g.end]);
+        }
+        let start = text[..first.start].chars().count();
+        let mut carets = Vec::with_capacity(content.chars().count() + 1);
+        for (b, _) in content.char_indices() {
+            carets.push(boundary_x(chunk, first.start + b));
+        }
+        carets.push(boundary_x(chunk, first.start + content.len()));
+        // letter-spacing advances every char; word-spacing advances
+        // whitespace. Carets shift by everything before them.
+        let ls = font.letter_spacing;
+        let ws = font.word_spacing;
+        let mut extra = 0.0;
+        if ls != 0.0 || ws != 0.0 {
+            let mut ws_before = 0usize;
+            for (i, c) in content.chars().enumerate() {
+                carets[i] += i as f32 * ls + ws_before as f32 * ws;
+                if c.is_whitespace() {
+                    ws_before += 1;
+                }
+            }
+            let n = content.chars().count();
+            carets[n] += n as f32 * ls + ws_before as f32 * ws;
+            extra = n as f32 * ls + ws_before as f32 * ws;
+        }
+        let (ascent, descent) = font_metrics(fs, first);
+        // Leading/trailing whitespace widths (with their spacing).
+        let per_ws = font.letter_spacing + font.word_spacing;
+        let n_lead = chunk.iter().take_while(|g| is_space(g)).count();
+        let n_trail = chunk.iter().rev().take_while(|g| is_space(g)).count();
+        let leading_ws: f32 = chunk
+            .iter()
+            .take_while(|g| is_space(g))
+            .map(|g| g.w)
+            .sum::<f32>()
+            + n_lead as f32 * per_ws;
+        let trailing_ws: f32 = chunk
+            .iter()
+            .rev()
+            .take_while(|g| is_space(g))
+            .map(|g| g.w)
+            .sum::<f32>()
+            + n_trail as f32 * per_ws;
+        let baseline = (line_height - (ascent + descent)) / 2.0 + ascent;
+        pieces.push(Piece {
+            width: last.x + last.w - first.x + extra,
+            trailing_ws,
+            leading_ws,
+            origin_x: first.x,
+            run: Some(PieceRun {
+                span,
+                content,
+                start,
+                carets,
+                size,
+                ascent,
+                descent,
+                line_height,
+                baseline,
+                height: line_height,
+                vshift,
+                atom: None,
+            }),
+        });
+        chunk.clear();
+    };
+    for g in glyphs {
+        chunk.push(g);
+        if is_space(g) {
+            // A break opportunity follows whitespace.
+            flush(fs, &mut chunk, &mut pieces);
+        }
+    }
+    flush(fs, &mut chunk, &mut pieces);
+    pieces
+}
+
+/// Resolve the shift for values computable from the item's own
+/// metrics plus the line's base font. `Top`/`Bottom` stay unresolved
+/// (they need the final line box). Returns `None` for those.
+fn resolve_vshift(v: VShift, run: &PieceRun, base: (f32, f32, f32)) -> Option<f32> {
+    let (base_size, base_asc, base_desc) = base;
+    match v {
+        VShift::Fixed(v) => Some(v),
+        VShift::Sub => Some(-0.2 * run.size),
+        VShift::Super => Some(0.33 * run.size),
+        VShift::Middle => {
+            // Midpoint of the item's extent at the base font's
+            // x-height center (≈ 0.25em above the baseline).
+            Some(0.25 * base_size - (run.ascent - run.descent) / 2.0)
+        }
+        VShift::TextTop => Some(base_asc - run.ascent),
+        VShift::TextBottom => Some(run.descent - base_desc),
+        VShift::Top | VShift::Bottom => None,
+    }
+}
+
+/// Lay out an inline flow of text, glue, and atomic boxes into lines.
+/// `width: None` lays out a single unwrapped line (max-content).
+pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> ShapedText {
+    let mut h = DefaultHasher::new();
+    1u8.hash(&mut h);
+    for item in items {
+        match item {
+            FlowItem::Text {
+                span,
+                text,
+                font,
+                size,
+                vshift,
+            } => {
+                0u8.hash(&mut h);
+                span.hash(&mut h);
+                text.hash(&mut h);
+                hash_font(&mut h, font);
+                size.to_bits().hash(&mut h);
+                hash_vshift(&mut h, vshift);
+            }
+            FlowItem::Glue { width } => {
+                1u8.hash(&mut h);
+                width.to_bits().hash(&mut h);
+            }
+            FlowItem::Atom {
+                width,
+                height,
+                atom,
+                vshift,
+            } => {
+                2u8.hash(&mut h);
+                width.to_bits().hash(&mut h);
+                height.to_bits().hash(&mut h);
+                atom.hash(&mut h);
+                hash_vshift(&mut h, vshift);
+            }
+        }
+    }
+    width.map(f32::to_bits).hash(&mut h);
+    (align as u8).hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = cache_get(key) {
+        return hit;
+    }
+    let shaped = shape_flow_uncached(items, width, align);
+    cache_put(key, &shaped);
+    shaped
+}
+
+fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> ShapedText {
+    with_font_system(|fs| {
+        // Flatten items into pieces.
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut base: Option<(f32, f32, f32)> = None; // paragraph's first text metrics
+        for item in items {
+            match item {
+                FlowItem::Text {
+                    span,
+                    text,
+                    font,
+                    size,
+                    vshift,
+                } => {
+                    if base.is_none() && !text.is_empty() {
+                        // Approximation for middle/text-top/text-bottom:
+                        // the paragraph's base font metrics.
+                        let lh = font.line_height.unwrap_or(size * 1.2);
+                        base = Some((*size, lh * 0.4, lh * 0.2));
+                    }
+                    pieces.extend(text_pieces(fs, *span, text, font, *size, *vshift));
+                }
+                FlowItem::Glue { width } => {
+                    pieces.push(Piece {
+                        width: *width,
+                        trailing_ws: 0.0,
+                        leading_ws: 0.0,
+                        origin_x: 0.0,
+                        run: None,
+                    });
+                }
+                FlowItem::Atom {
+                    width,
+                    height,
+                    atom,
+                    vshift,
+                } => {
+                    pieces.push(Piece {
+                        width: *width,
+                        trailing_ws: 0.0,
+                        leading_ws: 0.0,
+                        origin_x: 0.0,
+                        run: Some(PieceRun {
+                            span: usize::MAX, // atoms don't map to text spans
+                            content: String::new(),
+                            start: 0,
+                            carets: Vec::new(),
+                            size: *height,
+                            ascent: *height,
+                            descent: 0.0,
+                            line_height: *height,
+                            baseline: *height, // bottom edge
+                            height: *height,
+                            vshift: *vshift,
+                            atom: Some(*atom),
+                        }),
+                    });
+                }
+            }
+        }
+        let base = base.unwrap_or((16.0, 12.8, 3.2));
+
+        // Greedy line breaking at whitespace opportunities: a break
+        // before a piece is allowed iff the previous piece ended in
+        // whitespace or the piece itself starts with it.
+        let avail = width.unwrap_or(f32::MAX);
+        let mut lines: Vec<Vec<Piece>> = Vec::new();
+        let mut line: Vec<Piece> = Vec::new();
+        let mut x = 0.0f32;
+        let mut prev_trailing_ws = 0.0f32;
+        for piece in pieces {
+            let break_allowed = prev_trailing_ws > 0.0 || piece.leading_ws > 0.0;
+            // Skip pure-whitespace pieces at a line start (the
+            // whitespace trims away; the break opportunity remains).
+            let blank = piece
+                .run
+                .as_ref()
+                .is_some_and(|r| r.atom.is_none() && r.content.trim().is_empty());
+            if line.is_empty() && blank {
+                prev_trailing_ws = piece.trailing_ws.max(piece.width);
+                continue;
+            }
+            let fits = x + piece.width <= avail + 0.01
+                || x + piece.width - piece.trailing_ws <= avail + 0.01;
+            if !line.is_empty() && !fits && break_allowed {
+                lines.push(std::mem::take(&mut line));
+                x = 0.0;
+                if piece
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.atom.is_none() && r.content.trim().is_empty())
+                {
+                    prev_trailing_ws = piece.trailing_ws.max(piece.width);
+                    continue;
+                }
+            }
+            prev_trailing_ws = piece.trailing_ws;
+            x += piece.width;
+            line.push(piece);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+
+        // Compose each line: baseline, height, alignment, runs.
+        let mut shaped_lines = Vec::new();
+        let mut line_top = 0.0f32;
+        for line in lines {
+            // First pass: baseline and depth from the items whose
+            // shift resolves now; top/bottom-aligned items join after.
+            let mut baseline_rel = 0.0f32;
+            let mut below_rel = 0.0f32;
+            let mut resolved: Vec<Option<f32>> = Vec::with_capacity(line.len());
+            for piece in &line {
+                let v = piece
+                    .run
+                    .as_ref()
+                    .and_then(|r| resolve_vshift(r.vshift, r, base));
+                resolved.push(v);
+                if let (Some(r), Some(v)) = (&piece.run, v) {
+                    baseline_rel = baseline_rel.max(r.baseline + v);
+                    below_rel = below_rel.max((r.height - r.baseline) - v);
+                }
+            }
+            let mut line_height = baseline_rel + below_rel;
+            // Second pass: top/bottom align against the line box.
+            for (piece, v) in line.iter().zip(resolved.iter_mut()) {
+                if v.is_some() {
+                    continue;
+                }
+                let Some(r) = &piece.run else { continue };
+                let shift = match r.vshift {
+                    VShift::Top => baseline_rel - r.baseline,
+                    VShift::Bottom => baseline_rel - r.baseline + r.height - line_height,
+                    _ => 0.0,
+                };
+                *v = Some(shift);
+            }
+            if line_height <= 0.0 {
+                line_height = base.0 * 1.2;
+            }
+
+            // Alignment offset (measured without the trailing
+            // whitespace hang).
+            let used = line
+                .iter()
+                .scan(0.0f32, |cx, p| {
+                    *cx += p.width;
+                    Some(*cx - p.trailing_ws)
+                })
+                .last()
+                .unwrap_or(0.0);
+            let offset = match (align, width) {
+                (TextAlign::Center, Some(w)) => ((w - used) / 2.0).max(0.0),
+                (TextAlign::Right, Some(w)) => (w - used).max(0.0),
+                _ => 0.0,
+            };
+
+            let mut x = offset;
+            let mut runs = Vec::new();
+            let mut first = true;
+            for (mut piece, v) in line.into_iter().zip(resolved) {
+                // The first piece of a line trims its leading
+                // whitespace (the glyphs shift left; the space still
+                // exists in the content for offsets).
+                let trim = if first { piece.leading_ws } else { 0.0 };
+                first = false;
+                let placed = x - trim;
+                x += piece.width - trim;
+                let Some(r) = piece.run.take() else { continue };
+                let shift = |c: f32| c - piece.origin_x + placed;
+                runs.push(ShapedRun {
+                    x: placed,
+                    width: piece.width - trim,
+                    content: r.content,
+                    span: r.span,
+                    start: r.start,
+                    carets: r.carets.iter().map(|&c| shift(c)).collect(),
+                    ascent: r.ascent,
+                    descent: r.descent,
+                    vshift: v.unwrap_or(0.0),
+                    atom: r.atom,
+                });
+            }
+            shaped_lines.push(ShapedLine {
+                baseline: line_top + baseline_rel,
+                height: line_height,
+                runs,
+            });
+            line_top += line_height;
+        }
+        if shaped_lines.is_empty() {
+            shaped_lines.push(ShapedLine {
+                baseline: base.0,
+                height: base.0 * 1.2,
+                runs: Vec::new(),
+            });
+        }
+        let height = shaped_lines.iter().map(|l| l.height).sum();
+        ShapedText {
+            height,
+            lines: shaped_lines,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_long_text_into_lines() {
+        let text = "word ".repeat(50);
+        let shaped = shape_text(
+            &text,
+            16.0,
+            Some(200.0),
+            &FontSpec::default(),
+            TextAlign::Left,
+        );
+        assert!(
+            shaped.lines.len() > 3,
+            "wrapped into lines: {}",
+            shaped.lines.len()
+        );
+        assert!(shaped.height > 16.0 * 1.2);
+        // Runs sit at increasing x within a line and lines stack.
+        let first = &shaped.lines[0];
+        assert!(!first.runs.is_empty());
+        for (a, b) in first.runs.iter().zip(first.runs.iter().skip(1)) {
+            assert!(b.x >= a.x, "runs ordered left to right");
+        }
+    }
+
+    #[test]
+    fn no_wrap_when_width_unbounded() {
+        let shaped = shape_text(
+            "hello world",
+            16.0,
+            None,
+            &FontSpec::default(),
+            TextAlign::Left,
+        );
+        assert_eq!(shaped.lines.len(), 1);
+        let w: f32 = shaped.lines[0].runs.iter().map(|r| r.width).sum();
+        assert!(w > 40.0, "measured width: {w}");
+    }
+
+    #[test]
+    fn run_contents_reassemble_the_text() {
+        let text = "The quick brown fox";
+        let shaped = shape_text(text, 16.0, None, &FontSpec::default(), TextAlign::Left);
+        let joined: String = shaped.lines[0]
+            .runs
+            .iter()
+            .map(|r| r.content.as_str())
+            .collect();
+        assert_eq!(joined, text, "runs cover the text contiguously");
+    }
+
+    #[test]
+    fn caret_positions_cover_every_char_boundary() {
+        let text = "hello world";
+        let shaped = shape_text(text, 16.0, None, &FontSpec::default(), TextAlign::Left);
+        let run = &shaped.lines[0].runs[0];
+        assert_eq!(run.carets.len(), text.chars().count() + 1);
+        assert!(run.carets.windows(2).all(|w| w[1] >= w[0]), "monotonic");
+        assert_eq!(run.carets[0], run.x, "first boundary at the run start");
+        assert!(
+            (run.carets[run.carets.len() - 1] - (run.x + run.width)).abs() < 0.5,
+            "last boundary at the run end"
+        );
+        assert_eq!(run.start, 0);
+        // 'w' starts at char 6; its caret x must be past the midpoint
+        // of the run ("hello " is narrower than "hello world").
+        assert!(run.carets[6] > run.x + run.width / 3.0);
+    }
+
+    #[test]
+    fn rich_spans_share_a_line_and_keep_sources() {
+        let spans = [
+            RichSpan {
+                text: "hello ",
+                font: FontSpec::default(),
+                size: 16.0,
+            },
+            RichSpan {
+                text: "bold",
+                font: FontSpec {
+                    weight: 700,
+                    ..FontSpec::default()
+                },
+                size: 16.0,
+            },
+            RichSpan {
+                text: " again",
+                font: FontSpec::default(),
+                size: 16.0,
+            },
+        ];
+        let shaped = shape_rich(&spans, None, TextAlign::Left);
+        assert_eq!(shaped.lines.len(), 1);
+        let joined: String = shaped.lines[0]
+            .runs
+            .iter()
+            .map(|r| r.content.as_str())
+            .collect();
+        assert_eq!(joined, "hello bold again", "spans share one line");
+        // Each run knows its span and span-local offset.
+        for run in &shaped.lines[0].runs {
+            assert_eq!(
+                run.content,
+                spans[run.span].text[run.start..run.start + run.content.len()]
+            );
+        }
+        // The bold run is present and ordered after "hello ".
+        let bold = shaped.lines[0].runs.iter().find(|r| r.span == 1).unwrap();
+        assert_eq!(bold.content, "bold");
+        let hello = shaped.lines[0].runs.iter().find(|r| r.span == 0).unwrap();
+        assert!(bold.x >= hello.x + hello.width - 0.5);
+    }
+
+    #[test]
+    fn rich_spans_wrap_as_one_stream() {
+        let long = "word ".repeat(30);
+        let spans = [
+            RichSpan {
+                text: &long,
+                font: FontSpec::default(),
+                size: 16.0,
+            },
+            RichSpan {
+                text: "tail words here",
+                font: FontSpec::default(),
+                size: 16.0,
+            },
+        ];
+        let shaped = shape_rich(&spans, Some(200.0), TextAlign::Left);
+        assert!(shaped.lines.len() > 3, "wraps as one stream");
+        // The tail span starts on the last line (it never reaches it
+        // if the stream were shaped separately).
+        let last = shaped.lines.last().unwrap();
+        assert!(
+            last.runs.iter().any(|r| r.span == 1),
+            "tail on the last line"
+        );
+    }
+}

@@ -1,0 +1,9 @@
+<style>button { padding: 2px 8px; border-radius: 4px; }</style>
+<script>
+fn click(&mut self, window: &mut Window) {
+    let key = window.document().dom().element(self.__host).and_then(|e| e.attr("key").map(|s| s.to_string())).unwrap_or_default();
+    // emit a composed custom event upward; the parent's `on:remove` runs
+    window.emit_custom(self.__host, "remove", Some(key), true);
+}
+</script>
+<button on:click={click}>×</button>

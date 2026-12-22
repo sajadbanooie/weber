@@ -1,0 +1,10 @@
+<script>
+clicks: u32 = 0;
+fn greet(&mut self, window: &mut Window) {
+    self.clicks += 1;
+    println!("[hello] rust handler fired: click #{}", self.clicks);
+    // Record on the host so tests (and devtools) can observe it.
+    window.set_attribute(self.__host, "data-clicks", &self.clicks.to_string());
+}
+</script>
+<button on:click={greet}>click me — compiled component</button>

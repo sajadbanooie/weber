@@ -1,0 +1,31 @@
+[package]
+name = "ui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dom = { workspace = true }
+style-core = { workspace = true }
+style-stylo = { path = "../style-stylo" }
+ui-event = { path = "../ui-event" }
+ui-form = { path = "../ui-form" }
+ui-iframe = { path = "../ui-iframe" }
+ui-svg = { path = "../ui-svg" }
+ui-clipboard = { path = "../ui-clipboard" }
+layout = { workspace = true }
+paint = { workspace = true }
+
+html5ever = { workspace = true }
+markup5ever_rcdom = { workspace = true }
+# Image dimensions for <img> intrinsic sizing (PNG only for now).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+template = { path = "../template" }
+
+# Optional: spec-correct winit → web-event mapping for embedders.
+ui-winit = { path = "../ui-winit", optional = true }
+
+[features]
+winit = ["dep:ui-winit"]
+clipboard = ["ui-clipboard/clipboard"]
+# `ui-clipboard` is always available; only its OS backend is gated.

@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dom",
+    "crates/style-core",
+    "crates/style-stylo",
+    "crates/template",
+    "crates/compiler",
+    "crates/macros",
+    "crates/layout",
+    "crates/paint",
+    "crates/paint-wgpu",
+    "crates/ui",
+    "crates/ui-event",
+    "crates/ui-form",
+    "crates/ui-iframe",
+    "crates/ui-svg",
+    "crates/ui-clipboard",
+    "crates/ui-winit",
+    "crates/widgets",
+    "crates/app",
+    "examples/demo",
+    "examples/notes",
+    "examples/features",
+    "examples/starter",
+    "examples/greenhouse",
+]
+
+[workspace.dependencies]
+# Parsing / style / layout — the "Servo component" layer.
+# These are abstractions too: the style crate only sees the
+# `StyleEngine` trait, the layout crate only sees taffy.
+html5ever = "0.40"
+markup5ever_rcdom = "0.40.1+unofficial"
+cssparser = "0.35"
+taffy = "0.7"
+
+# Windowing / rendering. `paint` depends on NONE of these;
+# only the demo and the paint-wgpu backend do.
+winit = "0.30"
+wgpu = "25"
+pollster = "0.4"
+
+paint-wgpu = { path = "crates/paint-wgpu" }
+style-stylo = { path = "crates/style-stylo" }
+dom = { path = "crates/dom" }
+style-core = { path = "crates/style-core" }
+layout = { path = "crates/layout" }
+paint = { path = "crates/paint" }
+ui = { path = "crates/ui" }
+ui-event = { path = "crates/ui-event" }
+ui-form = { path = "crates/ui-form" }
+ui-iframe = { path = "crates/ui-iframe" }
+ui-svg = { path = "crates/ui-svg" }
+ui-clipboard = { path = "crates/ui-clipboard" }
+ui-winit = { path = "crates/ui-winit" }
+widgets = { path = "crates/widgets" }

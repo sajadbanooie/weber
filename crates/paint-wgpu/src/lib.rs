@@ -1,0 +1,1821 @@
+//! A [`PaintBackend`] built on wgpu: instanced SDF rects (rounded
+//! corners, borders), bitmap images from a decode cache, and text
+//! drawn from a glyph cache (cosmic-text shapes and rasterizes, we
+//! blit coverage bitmaps as textured quads).
+//!
+//! This crate is the *only* place wgpu appears, and the only place
+//! shaping/rasterization appears. To switch the framework to vello,
+//! write `paint-vello` implementing the same trait; vello does its
+//! own text and the caches stay behind with this backend.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use cosmic_text::{
+    Attrs, Buffer as TextBuffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+};
+use paint::{PaintBackend, Scene, TextItem};
+
+const MAX_INSTANCES: u64 = 4096;
+
+/// One instanced quad: rects, images, and text glyphs all use it;
+/// shaders read the fields they care about.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Instance {
+    pos: [f32; 2],
+    size: [f32; 2],
+    color: [f32; 4],
+    border_width: f32,
+    _pad: f32,
+    /// top, right, bottom, left
+    border_color: [[f32; 4]; 4],
+    /// top_left, top_right, bottom_right, bottom_left
+    radius: [f32; 4],
+    /// The item's affine transform: [a, b, c, d] and [e, f]
+    /// (x' = a·x + c·y + e, y' = b·x + d·y + f). Identity = none.
+    /// NOTE: the vertex-attribute order must match the field order —
+    /// the transform fields come before the clip fields.
+    xf0: [f32; 4],
+    xf1: [f32; 2],
+    _pad3: [f32; 2],
+    /// Edge softness (box-shadow blur band / CSS `filter: blur()`).
+    blur: f32,
+    /// 1.0 for inset shadows (band inside the edge).
+    inset: f32,
+    /// CSS filter color matrix (row-major 4x4). Identity = no filter.
+    filter_matrix: [[f32; 4]; 4],
+    /// CSS filter translation vector (added after the matrix).
+    filter_translation: [f32; 4],
+    /// Clip rect carried per-instance so per-glyph scissor works.
+    /// (Not a vertex attribute; scissor is applied CPU-side.)
+    clip: [f32; 4],
+    _clip_on: f32,
+    _pad2: [f32; 3],
+}
+
+impl Instance {
+    fn plain(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Self {
+        Instance {
+            pos,
+            size,
+            color,
+            border_width: 0.0,
+            _pad: 0.0,
+            border_color: [[0.0; 4]; 4],
+            radius: [0.0; 4],
+            xf0: [1.0, 0.0, 0.0, 1.0],
+            xf1: [0.0, 0.0],
+            _pad3: [0.0; 2],
+            blur: 0.0,
+            inset: 0.0,
+            clip: [0.0; 4],
+            _clip_on: 0.0,
+            _pad2: [0.0; 3],
+            filter_matrix: paint::FILTER_MATRIX_IDENTITY,
+            filter_translation: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    fn with_transform(mut self, xf: paint::Transform) -> Self {
+        self.xf0 = [xf[0], xf[1], xf[2], xf[3]];
+        self.xf1 = [xf[4], xf[5]];
+        self
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    viewport: [f32; 2],
+    _pad: [f32; 2],
+}
+
+const SHADER: &str = r#"
+struct Uniforms {
+    viewport: vec2f,
+    _pad: vec2f,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct Instance {
+    @location(0) pos: vec2f,
+    @location(1) size: vec2f,
+    @location(2) color: vec4f,
+    @location(3) border_width: f32,
+    @location(4) _pad: f32,
+    @location(5) border_top: vec4f,
+    @location(6) border_right: vec4f,
+    @location(7) border_bottom: vec4f,
+    @location(8) border_left: vec4f,
+    @location(9) radius: vec4f,  // tl, tr, br, bl
+    @location(10) xf0: vec4f,    // transform a, b, c, d
+    @location(11) xf1: vec2f,    // transform e, f
+    @location(12) _pad3: vec2f,  // keeps offsets aligned with the struct
+    @location(13) blur: f32,     // edge softness (shadow blur band)
+    @location(14) inset: f32,    // 1.0 = band falls inside the edge
+    @location(15) filter_m0: vec4f,
+    @location(16) filter_m1: vec4f,
+    @location(17) filter_m2: vec4f,
+    @location(18) filter_m3: vec4f,
+    @location(19) filter_t: vec4f,
+};
+
+struct VOut {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+    @location(1) local: vec2f,   // pixel position within the quad
+    @location(2) size: vec2f,
+    @location(3) border_width: f32,
+    @location(4) border_top: vec4f,
+    @location(5) border_right: vec4f,
+    @location(6) border_bottom: vec4f,
+    @location(7) border_left: vec4f,
+    @location(8) radius: vec4f,
+    @location(9) blur: f32,
+    @location(10) inset: f32,
+    @location(11) filter_m0: vec4f,
+    @location(12) filter_m1: vec4f,
+    @location(13) filter_m2: vec4f,
+    @location(14) filter_m3: vec4f,
+    @location(15) filter_t: vec4f,
+};
+
+fn clip_space(pixel: vec2f) -> vec2f {
+    return vec2f(
+        pixel.x / uniforms.viewport.x * 2.0 - 1.0,
+        1.0 - pixel.y / uniforms.viewport.y * 2.0,
+    );
+}
+
+fn quad_corner(vi: u32) -> vec2f {
+    var corners = array<vec2f, 6>(
+        vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0),
+    );
+    return corners[vi];
+}
+
+// ---- rect pipeline (SDF rounded box + border ring) -----------------------
+
+@vertex
+fn vs_rect(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
+    let corner = quad_corner(vi);
+    var out: VOut;
+    // The item's affine transform (CSS transform), identity by default.
+    let p = inst.pos + corner * inst.size;
+    let tp = vec2f(
+        inst.xf0.x * p.x + inst.xf0.z * p.y + inst.xf1.x,
+        inst.xf0.y * p.x + inst.xf0.w * p.y + inst.xf1.y,
+    );
+    out.position = vec4f(clip_space(tp), 0.0, 1.0);
+    out.color = inst.color;
+    out.local = corner * inst.size;
+    out.size = inst.size;
+    out.border_width = inst.border_width;
+    out.border_top = inst.border_top;
+    out.border_right = inst.border_right;
+    out.border_bottom = inst.border_bottom;
+    out.border_left = inst.border_left;
+    out.radius = inst.radius;
+    out.blur = inst.blur;
+    out.inset = inst.inset;
+    out.filter_m0 = inst.filter_m0;
+    out.filter_m1 = inst.filter_m1;
+    out.filter_m2 = inst.filter_m2;
+    out.filter_m3 = inst.filter_m3;
+    out.filter_t = inst.filter_t;
+    return out;
+}
+
+fn sd_rounded_box(p: vec2f, half_size: vec2f, r: f32) -> f32 {
+    let q = abs(p) - half_size + vec2f(r);
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn coverage_blur(d: f32, blur: f32) -> f32 {
+    let w = max(fwidth(d), blur);
+    return 1.0 - smoothstep(-w, w, d);
+}
+
+// Radius for the quadrant p falls into (tl, tr, br, bl).
+fn corner_radius(p: vec2f, r: vec4f) -> f32 {
+    if (p.x < 0.0 && p.y < 0.0) { return r.x; }
+    if (p.x >= 0.0 && p.y < 0.0) { return r.y; }
+    if (p.x >= 0.0 && p.y >= 0.0) { return r.z; }
+    return r.w;
+}
+
+// Border color for a ring point: the side whose inner edge the point
+// has overshot most; corners blend the adjacent sides.
+fn border_color_at(p: vec2f, half: vec2f, bw: f32, top: vec4f, right: vec4f,
+                   bottom: vec4f, left: vec4f) -> vec4f {
+    let inner = half - vec2f(bw);
+    let top_over = max(-p.y - inner.y, 0.0);
+    let right_over = max(p.x - inner.x, 0.0);
+    let bottom_over = max(p.y - inner.y, 0.0);
+    let left_over = max(-p.x - inner.x, 0.0);
+    let m = max(max(top_over, right_over), max(bottom_over, left_over));
+    if (m <= 0.0) {
+        return top; // degenerate; caller's coverage handles it
+    }
+    var c = vec4f(0.0);
+    var n = 0.0;
+    let overs = array<f32, 4>(top_over, right_over, bottom_over, left_over);
+    let colors = array<vec4f, 4>(top, right, bottom, left);
+    for (var i = 0; i < 4; i = i + 1) {
+        if (overs[i] > 0.0 && overs[i] >= m - 0.001) {
+            c += colors[i];
+            n += 1.0;
+        }
+    }
+    return c / n;
+}
+
+@fragment
+fn fs_rect(in: VOut) -> @location(0) vec4f {
+    // Apply CSS filter color matrix to the item's color.
+    let c = apply_filter_matrix(in.color, in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t);
+    // The quad is pre-expanded by the blur band; the SDF target is
+    // the box inset by it.
+    let half = in.size * 0.5 - vec2f(in.blur);
+    let p = in.local - in.size * 0.5;
+    let clamp_max = min(half.x, half.y);
+    let r = min(corner_radius(p, in.radius), clamp_max);
+
+    if in.inset > 0.5 {
+        // Inset shadow: band from the TRUE box edge inward over the
+        // blur (unlike outer shadows, nothing is pre-expanded),
+        // clipped to the box interior.
+        let half_in = in.size * 0.5;
+        let r_in = min(corner_radius(p, in.radius), min(half_in.x, half_in.y));
+        let d_in = sd_rounded_box(p, half_in, r_in);
+        let band = smoothstep(-in.blur, 0.0, d_in);
+        let inside = 1.0 - smoothstep(-0.5, 0.5, d_in);
+        return vec4f(c.rgb, c.a * band * inside);
+    }
+
+    let d = sd_rounded_box(p, half, r);
+    let cov = coverage_blur(d, in.blur);
+
+    if in.border_width <= 0.0 {
+        return vec4f(c.rgb, c.a * cov);
+    }
+
+    // Border ring: fill inside, border color in the ring. Composited
+    // "fill over border" so transparent borders show the background.
+    let inner_r = max(corner_radius(p, in.radius) - in.border_width, 0.0);
+    let inner_d = sd_rounded_box(
+        p,
+        half - vec2f(in.border_width),
+        min(inner_r, clamp_max),
+    );
+    let inner_cov = coverage_blur(inner_d, in.blur);
+    let ring_cov = max(cov - inner_cov, 0.0);
+    let border_c = apply_filter_matrix(
+        border_color_at(
+            p, half, in.border_width,
+            in.border_top, in.border_right, in.border_bottom, in.border_left,
+        ),
+        in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t,
+    );
+
+    let fa = c.a * inner_cov;
+    let ba = border_c.a * ring_cov;
+    let a = fa + ba * (1.0 - fa);
+    if a <= 0.0 {
+        return vec4f(0.0);
+    }
+    let rgb = (c.rgb * fa + border_c.rgb * ba * (1.0 - fa)) / a;
+    return vec4f(rgb, a);
+}
+
+/// Apply a 4x4 color matrix + translation to an RGBA color.
+fn apply_filter_matrix(
+    c: vec4f,
+    m0: vec4f,
+    m1: vec4f,
+    m2: vec4f,
+    m3: vec4f,
+    t: vec4f,
+) -> vec4f {
+    return vec4f(
+        dot(c, m0) + t.x,
+        dot(c, m1) + t.y,
+        dot(c, m2) + t.z,
+        dot(c, m3) + t.w,
+    );
+}
+
+// ---- textured pipeline (text glyphs + bitmap images) ---------------------
+
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_sampler: sampler;
+
+@fragment
+fn fs_text(in: VOut) -> @location(0) vec4f {
+    // Glyph bitmaps are single-channel coverage in .r.
+    let coverage_val = textureSample(src_tex, src_sampler, in.local / in.size).r;
+    // Apply CSS filter color matrix to the text color.
+    let c = apply_filter_matrix(
+        in.color, in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t,
+    );
+    return vec4f(c.rgb, c.a * coverage_val);
+}
+
+@fragment
+fn fs_image(in: VOut) -> @location(0) vec4f {
+    let c = textureSample(src_tex, src_sampler, in.local / in.size);
+    // Rounded-rectangle mask (border-radius) + element opacity.
+    let half = in.size * 0.5;
+    let p = in.local - half;
+    let r = min(corner_radius(p, in.radius), min(half.x, half.y));
+    let d = sd_rounded_box(p, half, r);
+    let cov = 1.0 - smoothstep(-0.5, 0.5, d);
+    // Apply CSS filter color matrix to the image color.
+    let f = apply_filter_matrix(
+        vec4f(c.rgb * in.color.rgb, c.a * in.color.a),
+        in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t,
+    );
+    return vec4f(f.rgb * cov, f.a * cov);
+}
+"#;
+
+/// A rasterized glyph: texture + its prebuilt bind group.
+struct GlyphTexture {
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+/// Shaping state and glyph cache, kept across frames so glyphs are
+/// rasterized once per (font, size, glyph) rather than per frame.
+struct TextRenderer {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    glyphs: HashMap<CacheKey, Option<GlyphTexture>>,
+    /// Shaped glyph runs per text content: most frames redraw the
+    /// same strings (hover repaints, caret blinks), so shaping is
+    /// cached too — keyed by (content, font, size, line height).
+    shapes: HashMap<u64, Vec<RelGlyph>>,
+    /// Registered @font-face byte hashes (idempotent registration).
+    registered_fonts: std::collections::HashSet<u64>,
+    pipeline: wgpu::RenderPipeline,
+}
+
+/// A shaped glyph's draw data, relative to its `TextItem`'s origin
+/// (placement baked in; whitespace glyphs absent).
+#[derive(Clone, Copy)]
+struct RelGlyph {
+    dx: f32,
+    dy: f32,
+    key: CacheKey,
+}
+
+/// Bound the shape cache: clear wholesale rather than tracking
+/// recency.
+const SHAPE_CACHE_CAP: usize = 4096;
+
+/// A decoded bitmap: texture + its prebuilt bind group.
+struct ImageTexture {
+    bind_group: wgpu::BindGroup,
+}
+
+struct ImageRenderer {
+    pipeline: wgpu::RenderPipeline,
+    cache: HashMap<u64, Option<ImageTexture>>,
+}
+
+enum Target {
+    Surface(wgpu::Surface<'static>),
+    Headless {
+        texture: wgpu::Texture,
+        width: u32,
+        height: u32,
+    },
+}
+
+pub struct WgpuBackend {
+    target: Target,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    rect_pipeline: wgpu::RenderPipeline,
+    rect_bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    rect_instance_buffer: wgpu::Buffer,
+    /// Shared by textured quads (images first, then text glyphs).
+    textured_instance_buffer: wgpu::Buffer,
+    text: Option<TextRenderer>,
+    images: Option<ImageRenderer>,
+    /// Gradient textures (CPU-rasterized, drawn through the image
+    /// pipeline). Keyed by gradient geometry + stops.
+    gradients: Option<ImageRenderer>,
+    sampler: wgpu::Sampler,
+    /// Nearest-neighbor sampler for glyph coverage bitmaps; linear
+    /// filtering blurs fractionally-positioned text.
+    text_sampler: wgpu::Sampler,
+    /// CSS→physical pixel scale, for scissor rects.
+    scale: f32,
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn texture_entries(start: u32) -> [wgpu::BindGroupLayoutEntry; 3] {
+    [
+        uniform_entry(start),
+        wgpu::BindGroupLayoutEntry {
+            binding: start + 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: start + 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ]
+}
+
+fn instance_attrs() -> [wgpu::VertexAttribute; 20] {
+    wgpu::vertex_attr_array![
+        0 => Float32x2,
+        1 => Float32x2,
+        2 => Float32x4,
+        3 => Float32,
+        4 => Float32,
+        5 => Float32x4,
+        6 => Float32x4,
+        7 => Float32x4,
+        8 => Float32x4,
+        9 => Float32x4,
+        10 => Float32x4,
+        11 => Float32x2,
+        12 => Float32x2,
+        13 => Float32,
+        14 => Float32,
+        15 => Float32x4,
+        16 => Float32x4,
+        17 => Float32x4,
+        18 => Float32x4,
+        19 => Float32x4,
+    ]
+}
+
+fn instance_layout(attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Instance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: attrs,
+    }
+}
+
+fn target_state(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// Cache key for a CPU-rasterized gradient (geometry + stops).
+fn gradient_key(g: &paint::GradientItem) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    g.width.to_bits().hash(&mut h);
+    g.height.to_bits().hash(&mut h);
+    match g.kind {
+        paint::GradientKind::Linear { angle_deg } => {
+            0u8.hash(&mut h);
+            angle_deg.to_bits().hash(&mut h);
+        }
+        paint::GradientKind::Radial { center } => {
+            1u8.hash(&mut h);
+            center[0].to_bits().hash(&mut h);
+            center[1].to_bits().hash(&mut h);
+        }
+    }
+    g.stops.len().hash(&mut h);
+    for s in &g.stops {
+        s.offset.to_bits().hash(&mut h);
+        for c in s.color {
+            c.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Sample a gradient stop list at `t` (premultiplied interpolation).
+fn sample_stops(stops: &[paint::GradientStop], t: f32) -> [f32; 4] {
+    if t <= stops[0].offset {
+        return stops[0].color;
+    }
+    let last = stops.len() - 1;
+    if t >= stops[last].offset {
+        return stops[last].color;
+    }
+    let mut i = 0;
+    while i + 1 < stops.len() && stops[i + 1].offset < t {
+        i += 1;
+    }
+    let (a, b) = (stops[i], stops[i + 1]);
+    let span = (b.offset - a.offset).max(0.0001);
+    let f = ((t - a.offset) / span).clamp(0.0, 1.0);
+    let alpha = a.color[3] + (b.color[3] - a.color[3]) * f;
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    let mut out = [0.0f32; 4];
+    for k in 0..3 {
+        out[k] = (a.color[k] * a.color[3] * (1.0 - f) + b.color[k] * b.color[3] * f) / alpha;
+    }
+    out[3] = alpha;
+    out
+}
+
+/// Rasterize a gradient into tightly-packed RGBA8 pixels. Linear
+/// gradients use the box's aspect for the CSS angle; radial gradients
+/// reach the farthest corner.
+fn render_gradient_texture(g: &paint::GradientItem) -> Option<(u32, u32, Vec<u8>)> {
+    if g.width <= 0.0 || g.height <= 0.0 || g.stops.len() < 2 {
+        return None;
+    }
+    // CSS pixels, capped so a huge box doesn't allocate a huge texture.
+    let scale = (512.0 / g.width.max(g.height)).min(1.0);
+    let w = ((g.width * scale).round() as u32).max(1);
+    let h = ((g.height * scale).round() as u32).max(1);
+    let (radial, angle, center) = match g.kind {
+        paint::GradientKind::Linear { angle_deg } => (false, angle_deg.to_radians(), [0.5f32, 0.5]),
+        paint::GradientKind::Radial { center } => (true, 0.0, center),
+    };
+    let (sin_a, cos_a) = angle.sin_cos();
+    let len = (g.width * sin_a.abs() + g.height * cos_a.abs()).max(0.0001);
+    let radius = {
+        let mut r = 0.0f32;
+        for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let dx = (cx - center[0]) * g.width;
+            let dy = (cy - center[1]) * g.height;
+            r = r.max((dx * dx + dy * dy).sqrt());
+        }
+        r.max(0.0001)
+    };
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let py = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let px = (x as f32 + 0.5) / w as f32;
+            let t = if radial {
+                let dx = (px - center[0]) * g.width;
+                let dy = (py - center[1]) * g.height;
+                (dx * dx + dy * dy).sqrt() / radius
+            } else {
+                let dx = (px - 0.5) * g.width;
+                let dy = (py - 0.5) * g.height;
+                0.5 + (dx * sin_a - dy * cos_a) / len
+            };
+            let c = sample_stops(&g.stops, t.clamp(0.0, 1.0));
+            data.push((c[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+            data.push((c[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+            data.push((c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+            data.push((c[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+    Some((w, h, data))
+}
+
+impl WgpuBackend {
+    fn device_and_queue() -> (wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .expect("no suitable GPU adapter");
+        let (device, queue) = {
+            // Request the adapter's full supported limits: the per-instance
+            // filter matrix pushes vertex-attribute count past wgpu's default
+            // cap of 16 (most GPUs support 32). Falls back to defaults where
+            // the adapter is more limited.
+            let limits = adapter.limits();
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: limits,
+                ..Default::default()
+            }))
+            .expect("request device")
+        };
+        // Surface wgpu validation problems instead of silently
+        // dropping the poisoned frame (a blank window otherwise).
+        device.on_uncaptured_error(Box::new(|e| {
+            eprintln!("[wgpu validation] {e}");
+        }));
+        (instance, adapter, device, queue)
+    }
+
+    fn base_config(
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        }
+    }
+
+    /// Create a backend rendering into `target` (anything winit gives you).
+    pub fn new(target: impl Into<wgpu::SurfaceTarget<'static>>, width: u32, height: u32) -> Self {
+        let (instance, _, device, queue) = Self::device_and_queue();
+        let surface = instance.create_surface(target).expect("create surface");
+        // Re-request with the surface for compatibility.
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("no suitable GPU adapter");
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let config = Self::base_config(format, width, height);
+        surface.configure(&device, &config);
+
+        Self::assemble(Target::Surface(surface), device, queue, config, format)
+    }
+
+    fn assemble(
+        target: Target,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        config: wgpu::SurfaceConfiguration,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SHADER)),
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        // Glyphs are coverage bitmaps; nearest sampling keeps crisp
+        // edges, including transformed or fractionally-positioned
+        // text. Images keep `sampler`.
+        let text_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let rect_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect-instances"),
+            size: std::mem::size_of::<Instance>() as u64 * MAX_INSTANCES,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rect-layout"),
+            bind_group_layouts: &[&device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("rect-uniforms-layout"),
+                    entries: &[uniform_entry(0)],
+                },
+            )],
+            push_constant_ranges: &[],
+        });
+
+        let attrs = instance_attrs();
+        let rect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rect-pipeline"),
+            layout: Some(&rect_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_rect"),
+                compilation_options: Default::default(),
+                buffers: &[instance_layout(&attrs)],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_rect"),
+                compilation_options: Default::default(),
+                targets: &[Some(target_state(format))],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let rect_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rect-uniforms-group"),
+            layout: &rect_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let textured_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("textured-instances"),
+            size: std::mem::size_of::<Instance>() as u64 * MAX_INSTANCES,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        WgpuBackend {
+            target,
+            device,
+            queue,
+            config,
+            rect_pipeline,
+            rect_bind_group,
+            uniform_buffer,
+            rect_instance_buffer,
+            textured_instance_buffer,
+            text: None,
+            images: None,
+            gradients: None,
+            sampler,
+            text_sampler,
+            scale: 1.0,
+        }
+    }
+
+    /// CSS→physical pixel scale; affects clip/scissor math.
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        self.scale = scale.max(0.01);
+    }
+
+    /// A backend that renders into an offscreen texture — for tests
+    /// and screenshots. Read pixels with [`WgpuBackend::read_pixels`].
+    pub fn new_headless(width: u32, height: u32) -> Self {
+        let (_, adapter, device, queue) = Self::device_and_queue();
+        let _ = adapter;
+        let config = Self::base_config(wgpu::TextureFormat::Rgba8Unorm, width, height);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless-target"),
+            size: wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self::assemble(
+            Target::Headless {
+                texture,
+                width: config.width,
+                height: config.height,
+            },
+            device,
+            queue,
+            config,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    /// Read the headless target back as RGBA8 pixels (row pitch is
+    /// `width * 4`, tightly packed).
+    pub fn read_pixels(&self) -> Vec<u8> {
+        let Target::Headless {
+            texture,
+            width,
+            height,
+        } = &self.target
+        else {
+            panic!("read_pixels is only valid on headless backends");
+        };
+        let pitch = ((*width * 4) + 255) & !255;
+        let out = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (pitch * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &out,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: *width,
+                height: *height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = out.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::Wait);
+        let data = slice.get_mapped_range().to_vec();
+        // Unpack to tight rows.
+        let mut packed = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..*height {
+            let start = (row * pitch) as usize;
+            packed.extend_from_slice(&data[start..start + (*width * 4) as usize]);
+        }
+        packed
+    }
+
+    fn shader(&self) -> wgpu::ShaderModule {
+        self.device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("textured-shader"),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SHADER)),
+            })
+    }
+
+    fn textured_pipeline(&self, fs_entry: &str) -> wgpu::RenderPipeline {
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("textured-layout"),
+                bind_group_layouts: &[&self.device.create_bind_group_layout(
+                    &wgpu::BindGroupLayoutDescriptor {
+                        label: Some("textured-bindings-layout"),
+                        entries: &texture_entries(0),
+                    },
+                )],
+                push_constant_ranges: &[],
+            });
+        let module = self.shader();
+        let attrs = instance_attrs();
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("textured-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_rect"),
+                    compilation_options: Default::default(),
+                    buffers: &[instance_layout(&attrs)],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(target_state(self.config.format))],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+    }
+
+    /// Lazily spin up text rendering (loads system fonts).
+    fn text_renderer(&mut self) -> &mut TextRenderer {
+        if self.text.is_none() {
+            let pipeline = self.textured_pipeline("fs_text");
+            self.text = Some(TextRenderer {
+                font_system: FontSystem::new(),
+                swash_cache: SwashCache::new(),
+                glyphs: HashMap::new(),
+                shapes: HashMap::new(),
+                registered_fonts: std::collections::HashSet::new(),
+                pipeline,
+            });
+        }
+        self.text.as_mut().unwrap()
+    }
+
+    fn image_renderer(&mut self) -> &mut ImageRenderer {
+        if self.images.is_none() {
+            let pipeline = self.textured_pipeline("fs_image");
+            self.images = Some(ImageRenderer {
+                pipeline,
+                cache: HashMap::new(),
+            });
+        }
+        self.images.as_mut().unwrap()
+    }
+
+    fn gradient_renderer(&mut self) -> &mut ImageRenderer {
+        if self.gradients.is_none() {
+            let pipeline = self.textured_pipeline("fs_image");
+            self.gradients = Some(ImageRenderer {
+                pipeline,
+                cache: HashMap::new(),
+            });
+        }
+        self.gradients.as_mut().unwrap()
+    }
+
+    /// Rasterize one gradient into an RGBA texture if needed.
+    fn gradient(&mut self, g: &paint::GradientItem) -> Option<&ImageTexture> {
+        let key = gradient_key(g);
+        if !self.gradient_renderer().cache.contains_key(&key) {
+            let entry = render_gradient_texture(g).map(|(w, h, data)| {
+                let (_texture, view) = self.rgba_texture(w, h, &data);
+                let bind_group = self.textured_bind_group(&view, &self.textured_layout());
+                ImageTexture { bind_group }
+            });
+            let cache = &mut self.gradients.as_mut().unwrap().cache;
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, entry);
+        }
+        self.gradients.as_ref().unwrap().cache[&key].as_ref()
+    }
+
+    /// Bind group layout shared by glyph/image bind groups (uniform +
+    /// texture + sampler at bindings 0/1/2).
+    fn textured_layout(&self) -> wgpu::BindGroupLayout {
+        self.device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("textured-group-layout"),
+                entries: &texture_entries(0),
+            })
+    }
+
+    /// Rasterize one glyph if needed; returns cached texture + size.
+    fn glyph(&mut self, key: CacheKey) -> Option<&GlyphTexture> {
+        if !self.text_renderer().glyphs.contains_key(&key) {
+            let image = {
+                let text = self.text.as_mut().unwrap();
+                text.swash_cache
+                    .get_image(&mut text.font_system, key)
+                    .clone()
+            };
+            let entry = image
+                .filter(|img| img.placement.width > 0 && img.placement.height > 0)
+                .map(|img| {
+                    let w = img.placement.width;
+                    let h = img.placement.height;
+                    let (_texture, view) = self.r8_texture(w, h, &img.data);
+                    let bind_group = self.textured_bind_group(&view, &self.textured_layout());
+                    GlyphTexture {
+                        bind_group,
+                        width: w,
+                        height: h,
+                    }
+                });
+            self.text.as_mut().unwrap().glyphs.insert(key, entry);
+        }
+        self.text.as_ref().unwrap().glyphs[&key].as_ref()
+    }
+
+    /// Decode + upload one image if needed; returns cached entry.
+    fn image(&mut self, bytes: &Arc<Vec<u8>>) -> Option<&ImageTexture> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let key = hasher.finish();
+
+        if !self.image_renderer().cache.contains_key(&key) {
+            let decoded = image::load_from_memory(bytes)
+                .ok()
+                .map(|img| img.to_rgba8());
+            let entry = decoded
+                .filter(|img| img.width() > 0 && img.height() > 0)
+                .map(|img| {
+                    let (w, h) = (img.width(), img.height());
+                    let (_texture, view) = self.rgba_texture(w, h, img.as_raw());
+                    let bind_group = self.textured_bind_group(&view, &self.textured_layout());
+                    ImageTexture { bind_group }
+                });
+            self.images.as_mut().unwrap().cache.insert(key, entry);
+        }
+        self.images.as_ref().unwrap().cache[&key].as_ref()
+    }
+
+    /// Bind a glyph coverage texture with nearest sampling.
+    fn glyph_bind_group(
+        &self,
+        view: &wgpu::TextureView,
+        layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glyph-group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.text_sampler),
+                },
+            ],
+        })
+    }
+
+    /// Single-channel coverage texture (glyphs).
+    fn r8_texture(&self, w: u32, h: u32, data: &[u8]) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("r8-texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let pitch = (w + 255) & !255;
+        let mut padded = vec![0u8; (pitch * h) as usize];
+        for row in 0..h as usize {
+            padded[row * pitch as usize..row * pitch as usize + w as usize]
+                .copy_from_slice(&data[row * w as usize..(row + 1) * w as usize]);
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    /// RGBA texture (images). Row pitch padded to 256 bytes.
+    fn rgba_texture(&self, w: u32, h: u32, data: &[u8]) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rgba-texture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let row_bytes = w * 4;
+        let pitch = (row_bytes + 255) & !255;
+        let mut padded = vec![0u8; (pitch * h) as usize];
+        for row in 0..h as usize {
+            padded[row * pitch as usize..row * pitch as usize + row_bytes as usize]
+                .copy_from_slice(&data[row * row_bytes as usize..(row + 1) * row_bytes as usize]);
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    fn textured_bind_group(
+        &self,
+        view: &wgpu::TextureView,
+        layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("textured-group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Shape every TextItem into glyph quads with bitmap placement.
+    /// Returns (instance, cache key) per visible glyph.
+    fn shape_texts(
+        &mut self,
+        texts: &[&TextItem],
+        clips: &[Option<paint::Clip>],
+    ) -> Vec<(Instance, CacheKey)> {
+        let mut draws: Vec<(Instance, CacheKey)> = Vec::new();
+        for (item_i, item) in texts.iter().enumerate() {
+            let item_clip = clips.get(item_i).copied().flatten();
+            let line_height = item.font.line_height.unwrap_or(item.size * 1.2);
+            let shape_key = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&item.content, &mut h);
+                std::hash::Hash::hash(&item.size.to_bits(), &mut h);
+                std::hash::Hash::hash(&line_height.to_bits(), &mut h);
+                std::hash::Hash::hash(&item.font.weight, &mut h);
+                std::hash::Hash::hash(&item.font.family, &mut h);
+                std::hash::Hasher::finish(&h)
+            };
+            // Shape once per distinct content; reuse across frames.
+            let glyphs: Vec<RelGlyph> = {
+                let text = match self.text.as_mut() {
+                    Some(t) => t,
+                    None => self.text_renderer(),
+                };
+                if !text.shapes.contains_key(&shape_key) {
+                    let metrics = Metrics::new(item.size, line_height);
+                    let mut attrs = Attrs::new().weight(Weight(item.font.weight));
+                    if !item.font.family.is_empty() {
+                        attrs = attrs.family(resolve_family(
+                            &mut text.font_system,
+                            &item.font.family,
+                            item.font.weight,
+                            item.font.italic,
+                        ));
+                    }
+                    let mut buffer = TextBuffer::new(&mut text.font_system, metrics);
+                    buffer.set_size(&mut text.font_system, None, None);
+                    buffer.set_text(
+                        &mut text.font_system,
+                        &item.content,
+                        attrs,
+                        Shaping::Advanced,
+                    );
+                    buffer.shape_until_scroll(&mut text.font_system, false);
+                    let mut shaped = Vec::new();
+                    for line in buffer.layout_runs() {
+                        for glyph in line.glyphs {
+                            // Glyph origin relative to the item's (0,0):
+                            // within-run spacing preserved, the item's
+                            // absolute position re-applied per frame.
+                            let physical = glyph.physical((0.0, line.line_y), 1.0);
+                            let placement = {
+                                text.swash_cache
+                                    .get_image(&mut text.font_system, physical.cache_key)
+                                    .as_ref()
+                                    .and_then(|img| {
+                                        (img.placement.width > 0 && img.placement.height > 0)
+                                            .then_some(img.placement)
+                                    })
+                            };
+                            let Some(placement) = placement else { continue };
+                            shaped.push(RelGlyph {
+                                dx: physical.x as f32 + placement.left as f32,
+                                dy: physical.y as f32 - placement.top as f32,
+                                key: physical.cache_key,
+                            });
+                        }
+                    }
+                    if text.shapes.len() >= SHAPE_CACHE_CAP {
+                        text.shapes.clear();
+                    }
+                    text.shapes.insert(shape_key, shaped);
+                }
+                text.shapes[&shape_key].clone()
+            };
+            let color = item.color;
+            // Synthetic oblique: shear the glyph quads by tan(12°)
+            // when the style asks for italic and no real italic face
+            // was found (composes after the item's CSS transform).
+            let xf = if item.font.italic {
+                const SHEAR: f32 = 0.2126;
+                let t = item.transform;
+                [
+                    t[0],
+                    t[1],
+                    t[0] * SHEAR + t[2],
+                    t[1] * SHEAR + t[3],
+                    t[4],
+                    t[5],
+                ]
+            } else {
+                item.transform
+            };
+            // Snap crisp (untransformed, unsheared) glyphs to whole
+            // pixels. Fractional line/run positions sampled with
+            // linear filtering are what makes individual lines look
+            // blurred; subpixel rasterization can't help if the quad
+            // itself is drawn at a half-pixel offset.
+            let snap = xf == paint::TRANSFORM_IDENTITY;
+            for g in glyphs {
+                let mut pos = [item.x + g.dx, item.y + g.dy];
+                if snap {
+                    pos[0] = pos[0].round();
+                    pos[1] = pos[1].round();
+                }
+                let mut inst = Instance::plain(pos, [0.0, 0.0], color).with_transform(xf);
+                inst.filter_matrix = item.filter_matrix;
+                inst.filter_translation = item.filter_translation;
+                if let Some(c) = item_clip {
+                    inst.clip = c;
+                    inst._clip_on = 1.0;
+                }
+                draws.push((inst, g.key));
+            }
+        }
+        // Wrap bitmaps in textures (cached) and resolve quad sizes.
+        draws
+            .into_iter()
+            .filter_map(|(mut inst, key)| {
+                let glyph = self.glyph(key)?;
+                inst.size = [glyph.width as f32, glyph.height as f32];
+                Some((inst, key))
+            })
+            .collect()
+    }
+}
+
+impl PaintBackend for WgpuBackend {
+    fn set_viewport(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        match &mut self.target {
+            Target::Surface(surface) => surface.configure(&self.device, &self.config),
+            Target::Headless {
+                texture,
+                width: w,
+                height: h,
+            } => {
+                *texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("headless-target"),
+                    size: wgpu::Extent3d {
+                        width: self.config.width,
+                        height: self.config.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                *w = self.config.width;
+                *h = self.config.height;
+            }
+        }
+    }
+
+    fn present(&mut self, scene: &Scene) {
+        // Register any new @font-face bytes shipped with the scene.
+        if !scene.fonts.is_empty() {
+            let text = self.text_renderer();
+            for (alias, bytes) in &scene.fonts {
+                let key = {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(bytes, &mut h);
+                    std::hash::Hasher::finish(&h)
+                };
+                if text.registered_fonts.insert(key) {
+                    let ids = text
+                        .font_system
+                        .db_mut()
+                        .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(
+                            bytes.as_ref().clone(),
+                        )));
+                    // The descriptor alias becomes a family of its
+                    // own (clone of the real face).
+                    for id in ids {
+                        if let Some(info) = text.font_system.db().face(id).cloned() {
+                            let mut aliased = info;
+                            aliased
+                                .families
+                                .push((alias.clone(), fontdb::Language::English_UnitedStates));
+                            text.font_system.db_mut().push_face_info(aliased);
+                        }
+                    }
+                }
+            }
+        }
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                viewport: [self.config.width as f32, self.config.height as f32],
+                _pad: [0.0; 2],
+            }),
+        );
+
+        enum Frame {
+            Surface(wgpu::SurfaceTexture),
+            Headless,
+        }
+        let (view, frame) = match &self.target {
+            Target::Surface(surface) => match surface.get_current_texture() {
+                Ok(f) => {
+                    let view = f.texture.create_view(&Default::default());
+                    (view, Frame::Surface(f))
+                }
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    surface.configure(&self.device, &self.config);
+                    return;
+                }
+                Err(e) => panic!("surface error: {e}"),
+            },
+            Target::Headless { texture, .. } => {
+                (texture.create_view(&Default::default()), Frame::Headless)
+            }
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // Draw in the scene's GLOBAL paint order: CSS layering
+        // interleaves rects, images, and text (a z-indexed box's
+        // background covers text emitted before it). Runs of
+        // consecutive same-kind items share a pipeline. All
+        // instance data is built and written BEFORE the pass —
+        // queue writes land before the encoder executes, so a
+        // per-run write would be overwritten by the next run's.
+        let mut rect_instances: Vec<Instance> = Vec::new();
+        let mut textured_instances: Vec<Instance> = Vec::new();
+        enum DrawOp {
+            /// A rect run: instance range + rect indices (clips).
+            Rects { start: u32, rects: Vec<u32> },
+            /// One image: instance offset + image index.
+            Image { offset: u32, image: u32 },
+            /// One gradient: instance offset + gradient index.
+            Gradient { offset: u32, gradient: u32 },
+            /// A text run: shaped glyphs starting at `start`.
+            Text {
+                start: u32,
+                glyphs: Vec<(Instance, CacheKey)>,
+            },
+        }
+        let mut ops = Vec::new();
+        let mut k = 0;
+        while k < scene.order.len() {
+            let kind = scene.order[k].0;
+            let mut e = k + 1;
+            while e < scene.order.len() && scene.order[e].0 == kind {
+                e += 1;
+            }
+            let run = &scene.order[k..e];
+            match kind {
+                paint::ORDER_RECT => {
+                    let start = rect_instances.len() as u32;
+                    let mut idxs = Vec::with_capacity(run.len());
+                    for &(_, i) in run {
+                        if rect_instances.len() >= MAX_INSTANCES as usize {
+                            break;
+                        }
+                        let r = &scene.rects[i as usize];
+                        idxs.push(i);
+                        rect_instances.push(Instance {
+                            pos: [r.x, r.y],
+                            size: [r.width, r.height],
+                            color: r.color,
+                            border_width: r.border_width,
+                            _pad: 0.0,
+                            border_color: r.border_color,
+                            radius: [
+                                r.radius[0].min(r.width * 0.5).min(r.height * 0.5),
+                                r.radius[1].min(r.width * 0.5).min(r.height * 0.5),
+                                r.radius[2].min(r.width * 0.5).min(r.height * 0.5),
+                                r.radius[3].min(r.width * 0.5).min(r.height * 0.5),
+                            ],
+                            xf0: [
+                                r.transform[0],
+                                r.transform[1],
+                                r.transform[2],
+                                r.transform[3],
+                            ],
+                            xf1: [r.transform[4], r.transform[5]],
+                            _pad3: [0.0; 2],
+                            blur: r.blur,
+                            inset: if r.inset { 1.0 } else { 0.0 },
+                            clip: r.clip.unwrap_or([0.0; 4]),
+                            _clip_on: if r.clip.is_some() { 1.0 } else { 0.0 },
+                            _pad2: [0.0; 3],
+                            filter_matrix: r.filter_matrix,
+                            filter_translation: r.filter_translation,
+                        });
+                    }
+                    ops.push(DrawOp::Rects { start, rects: idxs });
+                }
+                paint::ORDER_IMAGE => {
+                    for &(_, i) in run {
+                        let img = &scene.images[i as usize];
+                        if self.image(&img.bytes).is_none()
+                            || textured_instances.len() >= MAX_INSTANCES as usize
+                        {
+                            continue;
+                        }
+                        let offset = textured_instances.len() as u32;
+                        let mut inst = Instance::plain(
+                            [img.x, img.y],
+                            [img.width, img.height],
+                            [1.0, 1.0, 1.0, img.opacity],
+                        )
+                        .with_transform(img.transform);
+                        inst.radius = img.radius;
+                        inst.filter_matrix = img.filter_matrix;
+                        inst.filter_translation = img.filter_translation;
+                        textured_instances.push(inst);
+                        ops.push(DrawOp::Image { offset, image: i });
+                    }
+                }
+                paint::ORDER_GRADIENT => {
+                    for &(_, i) in run {
+                        let g = &scene.gradients[i as usize];
+                        if self.gradient(g).is_none()
+                            || textured_instances.len() >= MAX_INSTANCES as usize
+                        {
+                            continue;
+                        }
+                        let offset = textured_instances.len() as u32;
+                        let mut inst = Instance::plain(
+                            [g.x, g.y],
+                            [g.width, g.height],
+                            [1.0, 1.0, 1.0, g.opacity],
+                        )
+                        .with_transform(g.transform);
+                        inst.radius = g.radius;
+                        inst.filter_matrix = g.filter_matrix;
+                        inst.filter_translation = g.filter_translation;
+                        textured_instances.push(inst);
+                        ops.push(DrawOp::Gradient {
+                            offset,
+                            gradient: i,
+                        });
+                    }
+                }
+                paint::ORDER_TEXT => {
+                    let items: Vec<&TextItem> =
+                        run.iter().map(|&(_, i)| &scene.texts[i as usize]).collect();
+                    let clips: Vec<Option<paint::Clip>> = items.iter().map(|t| t.clip).collect();
+                    let glyphs = self.shape_texts(&items, &clips);
+                    let start = textured_instances.len() as u32;
+                    for (inst, ..) in &glyphs {
+                        if textured_instances.len() >= MAX_INSTANCES as usize {
+                            break;
+                        }
+                        textured_instances.push(*inst);
+                    }
+                    ops.push(DrawOp::Text { start, glyphs });
+                }
+                _ => {}
+            }
+            k = e;
+        }
+        if !rect_instances.is_empty() {
+            self.queue.write_buffer(
+                &self.rect_instance_buffer,
+                0,
+                bytemuck::cast_slice(&rect_instances),
+            );
+        }
+        if !textured_instances.is_empty() {
+            self.queue.write_buffer(
+                &self.textured_instance_buffer,
+                0,
+                bytemuck::cast_slice(&textured_instances),
+            );
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            for op in &ops {
+                match op {
+                    DrawOp::Rects { start, rects } => {
+                        if rects.is_empty() {
+                            continue;
+                        }
+                        pass.set_pipeline(&self.rect_pipeline);
+                        pass.set_bind_group(0, &self.rect_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
+                        // Clip groups: consecutive equal clips draw
+                        // together (scissor is per-draw).
+                        let mut i = 0;
+                        while i < rects.len() {
+                            let clip = scene.rects[rects[i] as usize].clip;
+                            let mut j = i + 1;
+                            while j < rects.len() && scene.rects[rects[j] as usize].clip == clip {
+                                j += 1;
+                            }
+                            if apply_scissor(
+                                &mut pass,
+                                clip,
+                                self.scale,
+                                self.config.width,
+                                self.config.height,
+                            ) {
+                                pass.draw(0..6, start + i as u32..start + j as u32);
+                            }
+                            i = j;
+                        }
+                    }
+                    DrawOp::Image { offset, image } => {
+                        let img = &scene.images[*image as usize];
+                        let images = self.images.as_ref().unwrap();
+                        let Some(entry) = self.lookup_image(images, img) else {
+                            continue;
+                        };
+                        if !apply_scissor(
+                            &mut pass,
+                            img.clip,
+                            self.scale,
+                            self.config.width,
+                            self.config.height,
+                        ) {
+                            continue;
+                        }
+                        pass.set_pipeline(&images.pipeline);
+                        pass.set_bind_group(0, &entry.bind_group, &[]);
+                        let byte_offset =
+                            (*offset as usize * std::mem::size_of::<Instance>()) as u64;
+                        pass.set_vertex_buffer(
+                            0,
+                            self.textured_instance_buffer.slice(byte_offset..),
+                        );
+                        pass.draw(0..6, 0..1);
+                    }
+                    DrawOp::Gradient { offset, gradient } => {
+                        let g = &scene.gradients[*gradient as usize];
+                        let gradients = self.gradients.as_ref().unwrap();
+                        let Some(entry) = gradients
+                            .cache
+                            .get(&gradient_key(g))
+                            .and_then(|e| e.as_ref())
+                        else {
+                            continue;
+                        };
+                        if !apply_scissor(
+                            &mut pass,
+                            g.clip,
+                            self.scale,
+                            self.config.width,
+                            self.config.height,
+                        ) {
+                            continue;
+                        }
+                        pass.set_pipeline(&gradients.pipeline);
+                        pass.set_bind_group(0, &entry.bind_group, &[]);
+                        let byte_offset =
+                            (*offset as usize * std::mem::size_of::<Instance>()) as u64;
+                        pass.set_vertex_buffer(
+                            0,
+                            self.textured_instance_buffer.slice(byte_offset..),
+                        );
+                        pass.draw(0..6, 0..1);
+                    }
+                    DrawOp::Text { start, glyphs } => {
+                        if glyphs.is_empty() {
+                            continue;
+                        }
+                        let Some(text) = &self.text else { continue };
+                        pass.set_pipeline(&text.pipeline);
+                        for (j, (inst, key)) in glyphs.iter().enumerate() {
+                            let Some(entry) = &text.glyphs[key] else {
+                                continue;
+                            };
+                            if !apply_scissor(
+                                &mut pass,
+                                if inst._clip_on > 0.5 {
+                                    Some(inst.clip)
+                                } else {
+                                    None
+                                },
+                                self.scale,
+                                self.config.width,
+                                self.config.height,
+                            ) {
+                                continue;
+                            }
+                            pass.set_bind_group(0, &entry.bind_group, &[]);
+                            let byte_offset =
+                                ((*start as usize + j) * std::mem::size_of::<Instance>()) as u64;
+                            pass.set_vertex_buffer(
+                                0,
+                                self.textured_instance_buffer.slice(byte_offset..),
+                            );
+                            pass.draw(0..6, 0..1);
+                        }
+                    }
+                }
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        if let Frame::Surface(f) = frame {
+            f.present();
+        }
+    }
+}
+
+/// Resolve a CSS font-family stack to the first family the fontdb
+/// actually has (generic families map directly). Same logic as the
+/// layout shaper's resolver, duplicated over its own FontSystem.
+fn resolve_family<'a>(
+    fs: &mut FontSystem,
+    stack: &'a str,
+    weight: u16,
+    italic: bool,
+) -> Family<'a> {
+    for part in stack.split(',') {
+        let name = part.trim().trim_matches(|c| c == '"' || c == '\'');
+        if name.is_empty() {
+            continue;
+        }
+        let generic = match name.to_ascii_lowercase().as_str() {
+            "serif" => Some(Family::Serif),
+            "sans-serif" | "system-ui" => Some(Family::SansSerif),
+            "monospace" => Some(Family::Monospace),
+            "cursive" => Some(Family::Cursive),
+            "fantasy" => Some(Family::Fantasy),
+            _ => None,
+        };
+        if let Some(g) = generic {
+            return g;
+        }
+        // Registered @font-face aliases, most specific first.
+        for alias in [
+            format!("ff-{name}-w{weight}-i{}", italic as u8),
+            format!("ff-{name}-w400-i{}", italic as u8),
+            format!("ff-{name}-w{weight}-i0"),
+            format!("ff-{name}-w400-i0"),
+        ] {
+            let has = fs
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(fam, _)| fam == &alias));
+            if has {
+                return Family::Name(leak_once(alias));
+            }
+        }
+        let found = fs.db().faces().any(|f| {
+            f.families
+                .iter()
+                .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
+        });
+        if found {
+            return Family::Name(name);
+        }
+    }
+    Family::SansSerif
+}
+
+/// Intern a string for cosmic's borrowed `Family::Name` (one leak
+/// per unique alias name, a bounded set).
+fn leak_once(s: String) -> &'static str {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    thread_local! {
+        static LEAKED: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+    }
+    LEAKED.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(&existing) = l.get(s.as_str()) {
+            return existing;
+        }
+        let leaked: &'static str = Box::leak(s.into_boxed_str());
+        l.insert(leaked);
+        leaked
+    })
+}
+
+/// Set the scissor for a clip rect (physical pixels via `scale`),
+/// intersected with the render target — wgpu validates that scissor
+/// rects are contained in it. Returns false when the clip lies
+/// entirely outside the target: the draw must be skipped (clamping
+/// to a 1×1 corner would both fail validation and leak pixels).
+fn apply_scissor(
+    pass: &mut wgpu::RenderPass<'_>,
+    clip: Option<paint::Clip>,
+    scale: f32,
+    surface_w: u32,
+    surface_h: u32,
+) -> bool {
+    match clip {
+        Some([x, y, w, h]) => {
+            let sx = (x * scale).max(0.0) as u32;
+            let sy = (y * scale).max(0.0) as u32;
+            // Right/bottom edges clamped into the target. When the
+            // intersection is empty (fully outside), sx >= ex or
+            // sy >= ey and we skip; otherwise sx < ex <= surface_w,
+            // so the rect is contained.
+            let ex = ((x + w) * scale).max(0.0).min(surface_w as f32) as u32;
+            let ey = ((y + h) * scale).max(0.0).min(surface_h as f32) as u32;
+            let (sw, sh) = (ex.saturating_sub(sx), ey.saturating_sub(sy));
+            if sw == 0 || sh == 0 {
+                return false;
+            }
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            true
+        }
+        None => {
+            pass.set_scissor_rect(0, 0, surface_w, surface_h);
+            true
+        }
+    }
+}
+
+impl WgpuBackend {
+    /// Cache lookup for a scene image's decoded texture.
+    fn lookup_image<'a>(
+        &self,
+        images: &'a ImageRenderer,
+        img: &paint::ImageItem,
+    ) -> Option<&'a ImageTexture> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        img.bytes.hash(&mut hasher);
+        images.cache.get(&hasher.finish())?.as_ref()
+    }
+}

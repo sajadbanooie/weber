@@ -1,0 +1,9 @@
+[package]
+name = "ui-winit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dom = { workspace = true }
+winit = { workspace = true }
+ui-event = { path = "../ui-event" }

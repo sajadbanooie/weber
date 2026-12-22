@@ -1,0 +1,51 @@
+<style>
+  :host { display: block; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; margin: 12px 0; }
+  .card { display: block; }
+  .title { font-weight: 700; display: block; margin-bottom: 6px; }
+  .list { margin: 6px 0; padding-left: 18px; }
+  .list li { margin: 2px 0; }
+  input { padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+  button { padding: 4px 10px; border-radius: 6px; }
+  /* recently added: `::slotted` styles direct light-DOM children
+     assigned to a slot (shadow-side rule). */
+  ::slotted(.highlight) { background: #fef9c3; border-radius: 4px; padding: 2px 6px; }
+</style>
+<script>
+title: String = "Card".to_string();
+items: Vec<String> = vec![];
+draft: String = String::new();
+fn add(&mut self, _window: &mut Window) {
+    if !self.draft.trim().is_empty() {
+        self.items.push(self.draft.clone());
+        self.draft.clear();
+    }
+}
+fn remove(&mut self, _window: &mut Window) {
+    self.items.pop();
+}
+</script>
+<div class="card">
+  <!-- recently added: `<slot name=...>` + `::slotted`, `::part`, `part=` -->
+  <slot name="title"><span class="title" part="title">{=self.title}</span></slot>
+  <span class="title" part="title" style="display:block">{=self.title}</span>
+
+  <!-- recently added: two-way `bind:value`, keyed `{#each}` -->
+  <input bind:value={self.draft} placeholder="new item" />
+  <button on:click={add}>add</button>
+  <ul class="list">
+    {#each self.items.clone() as item (item)}
+      <li>
+        {item}
+        <!-- `<OtherComponent/>` composition -->
+        <remove-button on:remove={remove} key={item}></remove-button>
+      </li>
+    {/each}
+  </ul>
+
+  <!-- recently added: `{#await}` (`Result`, `{:then}`, `{:catch}`) -->
+  {#await Result::<u32, String>::Ok(self.items.len() as u32)}
+    loading…
+  {:then count}<p class="title">{count} items</p>{:catch error}<p>{error}</p>{/await}
+
+  <slot>fallback default slot</slot>
+</div>

@@ -1,0 +1,27 @@
+<style>
+.todo { background: #fafafa; border: 1px solid #ddd; border-radius: 6px; padding: 8px; margin: 8px; }
+.todo p { margin: 4px 0; font-weight: 700; }
+.todo ul { margin: 4px 0; padding-left: 20px; }
+.todo li { margin: 2px 0; }
+.todo button { background: #06c; color: white; border: none; border-radius: 4px; padding: 4px 12px; }
+</style>
+<script>
+items: Vec<String> = vec!["learn weber".to_string(), "write a component".to_string()];
+draft: String = String::new();
+fn add(&mut self, window: &mut Window) {
+  println!("add");
+    if !self.draft.is_empty() {
+        self.items.push(self.draft.clone());
+        self.draft.clear();
+    }
+}
+</script>
+<div class="todo">
+  <p>{=self.items.len()} things to do</p>
+  <ul>
+    {#each self.items.clone() as item}
+      <li>{item}</li>
+    {/each}
+  </ul>
+  <button on:click={add}>add</button>
+</div>

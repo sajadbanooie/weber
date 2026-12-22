@@ -1,0 +1,613 @@
+//! Transitions and keyframe animations (CSS Transitions /
+//! css-animations, in Rust shape).
+//!
+//! The model: on every restyle the engine computes the *natural*
+//! styles; this module keeps per-node animation state and rewrites the
+//! style map to the *displayed* values. A transition starts when a
+//! property's natural value changes while a matching `transition-*`
+//! spec exists (the start value is the currently displayed one — so
+//! retargeting mid-flight is smooth); a keyframe animation starts when
+//! its `animation-name` appears on the node and stops when it
+//! disappears. Animating keeps the document dirty (every frame
+//! restyles while anything runs).
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use dom::{Document as Dom, NodeId};
+use style_core::{
+    AnimationDirection, AnimationSpec, Color, ComputedStyle, KeyframesMap, StyleMap, TimingFn,
+    TransformOp, transform_compose,
+};
+
+/// An interpolatable property value (px-resolved numbers, colors,
+/// transform op lists).
+#[derive(Clone, Debug)]
+pub enum AnimValue {
+    Number(f32),
+    Color(Color),
+    Transform(Vec<TransformOp>),
+}
+
+impl AnimValue {
+    fn lerp(a: &AnimValue, b: &AnimValue, t: f32) -> AnimValue {
+        match (a, b) {
+            (AnimValue::Number(a), AnimValue::Number(b)) => AnimValue::Number(a + (b - a) * t),
+            (AnimValue::Color(a), AnimValue::Color(b)) => {
+                let l = |x: u8, y: u8| {
+                    (x as f32 + (y as f32 - x as f32) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                AnimValue::Color(Color {
+                    r: l(a.r, b.r),
+                    g: l(a.g, b.g),
+                    b: l(a.b, b.b),
+                    a: l(a.a, b.a),
+                })
+            }
+            (AnimValue::Transform(a), AnimValue::Transform(b)) => {
+                // Function-matched lists interpolate per function;
+                // anything else degrades to a matrix lerp.
+                let matched = a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y));
+                if matched {
+                    let ops = a
+                        .iter()
+                        .zip(b)
+                        .map(|(x, y)| match (*x, *y) {
+                            (TransformOp::Translate(p, q), TransformOp::Translate(r, s)) => {
+                                TransformOp::Translate(p + (r - p) * t, q + (s - q) * t)
+                            }
+                            (TransformOp::TranslatePct(p, q), TransformOp::TranslatePct(r, s)) => {
+                                TransformOp::TranslatePct(p + (r - p) * t, q + (s - q) * t)
+                            }
+                            (TransformOp::Scale(p, q), TransformOp::Scale(r, s)) => {
+                                TransformOp::Scale(p + (r - p) * t, q + (s - q) * t)
+                            }
+                            (TransformOp::Rotate(p), TransformOp::Rotate(r)) => {
+                                TransformOp::Rotate(p + (r - p) * t)
+                            }
+                            (TransformOp::Skew(p, q), TransformOp::Skew(r, s)) => {
+                                TransformOp::Skew(p + (r - p) * t, q + (s - q) * t)
+                            }
+                            (TransformOp::Matrix(p), TransformOp::Matrix(r)) => {
+                                TransformOp::Matrix(std::array::from_fn(|i| {
+                                    p[i] + (r[i] - p[i]) * t
+                                }))
+                            }
+                            _ => *x,
+                        })
+                        .collect();
+                    AnimValue::Transform(ops)
+                } else {
+                    let ma = transform_compose(a, 0.0, 0.0);
+                    let mb = transform_compose(b, 0.0, 0.0);
+                    AnimValue::Transform(vec![TransformOp::Matrix(std::array::from_fn(|i| {
+                        ma[i] + (mb[i] - ma[i]) * t
+                    }))])
+                }
+            }
+            _ => b.clone(), // kind mismatch: snap to the target
+        }
+    }
+
+    fn approx_eq(&self, other: &AnimValue) -> bool {
+        match (self, other) {
+            (AnimValue::Number(a), AnimValue::Number(b)) => (a - b).abs() < 1e-3,
+            (AnimValue::Color(a), AnimValue::Color(b)) => a == b,
+            (AnimValue::Transform(a), AnimValue::Transform(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A length as px for animation: em against the element's font size,
+/// rem against the root, viewport units against the viewport. Percent
+/// (containing-block-relative) can't resolve here — it snaps.
+fn length_px(l: &style_core::Length, font: f32, vp: (f32, f32)) -> Option<f32> {
+    use style_core::Length as L;
+    match l {
+        L::Px(v) => Some(*v),
+        L::Em(v) => Some(v * font),
+        L::Ex(v) | L::Ch(v) => Some(v * 0.5 * font),
+        L::Lh(v) => Some(v * font * 1.2),
+        L::Rlh(v) => Some(v * style_core::ROOT_FONT_SIZE * 1.2),
+        L::Rem(v) => Some(v * style_core::ROOT_FONT_SIZE),
+        L::Vw(v) => Some(vp.0 * v / 100.0),
+        L::Vh(v) => Some(vp.1 * v / 100.0),
+        L::Vmin(v) => Some(vp.0.min(vp.1) * v / 100.0),
+        L::Vmax(v) => Some(vp.0.max(vp.1) * v / 100.0),
+        L::Calc(_) | L::Percent(_) | L::Auto => None,
+    }
+}
+
+/// The animatable property get: a value in animation space (px
+/// numbers, colors, transform ops). `None` = not animatable (snaps).
+pub fn anim_get(style: &ComputedStyle, prop: &str, vp: (f32, f32)) -> Option<AnimValue> {
+    let f = style.font_size;
+    let len = |l: &style_core::Length| length_px(l, f, vp).map(AnimValue::Number);
+    Some(match prop {
+        "opacity" => AnimValue::Number(style.opacity),
+        "font-size" => AnimValue::Number(f),
+        "line-height" => AnimValue::Number(style.line_height.unwrap_or(f * 1.2)),
+        "width" => len(&style.width)?,
+        "height" => len(&style.height)?,
+        "min-width" => len(&style.min_width)?,
+        "max-width" => len(&style.max_width)?,
+        "min-height" => len(&style.min_height)?,
+        "max-height" => len(&style.max_height)?,
+        "margin-top" => len(&style.margin.top)?,
+        "margin-right" => len(&style.margin.right)?,
+        "margin-bottom" => len(&style.margin.bottom)?,
+        "margin-left" => len(&style.margin.left)?,
+        "padding-top" => len(&style.padding.top)?,
+        "padding-right" => len(&style.padding.right)?,
+        "padding-bottom" => len(&style.padding.bottom)?,
+        "padding-left" => len(&style.padding.left)?,
+        "border-width" | "border-top-width" => AnimValue::Number(style.border_width.top),
+        "border-right-width" => AnimValue::Number(style.border_width.right),
+        "border-bottom-width" => AnimValue::Number(style.border_width.bottom),
+        "border-left-width" => AnimValue::Number(style.border_width.left),
+        "border-radius" | "border-top-left-radius" => {
+            AnimValue::Number(style.border_radius.top_left)
+        }
+        "border-top-right-radius" => AnimValue::Number(style.border_radius.top_right),
+        "border-bottom-right-radius" => AnimValue::Number(style.border_radius.bottom_right),
+        "border-bottom-left-radius" => AnimValue::Number(style.border_radius.bottom_left),
+        "background" | "background-color" => AnimValue::Color(style.background),
+        "color" => AnimValue::Color(style.color),
+        "border-color" | "border-top-color" => AnimValue::Color(style.border_color.top),
+        "border-right-color" => AnimValue::Color(style.border_color.right),
+        "border-bottom-color" => AnimValue::Color(style.border_color.bottom),
+        "border-left-color" => AnimValue::Color(style.border_color.left),
+        "transform" => AnimValue::Transform(style.transform_ops.clone()),
+        _ => return None,
+    })
+}
+
+/// The animatable property set (the inverse of [`anim_get`]). Number
+/// values land as px.
+pub fn anim_set(style: &mut ComputedStyle, prop: &str, v: &AnimValue) {
+    let px = |v: &AnimValue| match v {
+        AnimValue::Number(n) => style_core::Length::Px(*n),
+        _ => style_core::Length::Auto,
+    };
+    let num = |v: &AnimValue| match v {
+        AnimValue::Number(n) => *n,
+        _ => 0.0,
+    };
+    let color = |v: &AnimValue| match v {
+        AnimValue::Color(c) => *c,
+        _ => Color::TRANSPARENT,
+    };
+    match prop {
+        "opacity" => style.opacity = num(v).clamp(0.0, 1.0),
+        "font-size" => style.font_size = num(v),
+        "line-height" => style.line_height = Some(num(v)),
+        "width" => style.width = px(v),
+        "height" => style.height = px(v),
+        "min-width" => style.min_width = px(v),
+        "max-width" => style.max_width = px(v),
+        "min-height" => style.min_height = px(v),
+        "max-height" => style.max_height = px(v),
+        "margin-top" => style.margin.top = px(v),
+        "margin-right" => style.margin.right = px(v),
+        "margin-bottom" => style.margin.bottom = px(v),
+        "margin-left" => style.margin.left = px(v),
+        "padding-top" => style.padding.top = px(v),
+        "padding-right" => style.padding.right = px(v),
+        "padding-bottom" => style.padding.bottom = px(v),
+        "padding-left" => style.padding.left = px(v),
+        "border-width" | "border-top-width" => style.border_width.top = num(v),
+        "border-right-width" => style.border_width.right = num(v),
+        "border-bottom-width" => style.border_width.bottom = num(v),
+        "border-left-width" => style.border_width.left = num(v),
+        "border-radius" | "border-top-left-radius" => style.border_radius.top_left = num(v),
+        "border-top-right-radius" => style.border_radius.top_right = num(v),
+        "border-bottom-right-radius" => style.border_radius.bottom_right = num(v),
+        "border-bottom-left-radius" => style.border_radius.bottom_left = num(v),
+        "background" | "background-color" => style.background = color(v),
+        "color" => style.color = color(v),
+        "border-color" | "border-top-color" => style.border_color.top = color(v),
+        "border-right-color" => style.border_color.right = color(v),
+        "border-bottom-color" => style.border_color.bottom = color(v),
+        "border-left-color" => style.border_color.left = color(v),
+        "transform" => {
+            if let AnimValue::Transform(ops) = v {
+                style.transform_ops = ops.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A running transition on one property.
+struct ActiveTransition {
+    property: String,
+    from: AnimValue,
+    to: AnimValue,
+    start: Duration,
+    duration: f32,
+    delay: f32,
+    timing: TimingFn,
+}
+
+struct PropertyStop {
+    offset: f32,
+    value: AnimValue,
+    timing: Option<TimingFn>,
+}
+
+/// A running keyframe animation.
+struct ActiveAnimation {
+    spec: AnimationSpec,
+    tracks: BTreeMap<String, Vec<PropertyStop>>,
+    start: Duration,
+    paused_since: Option<Duration>,
+    needs_frame: bool,
+}
+
+impl ActiveAnimation {
+    fn update_spec(&mut self, spec: &AnimationSpec, now: Duration) {
+        if spec.paused {
+            self.paused_since.get_or_insert(now);
+        } else if let Some(paused_since) = self.paused_since.take() {
+            self.start += now - paused_since;
+        }
+        self.spec.clone_from(spec);
+    }
+
+    fn sample(&mut self, now: Duration) -> Option<f32> {
+        let elapsed = (self.paused_since.unwrap_or(now) - self.start).as_secs_f32();
+        let local = elapsed - self.spec.delay;
+        // Handle zero duration before multiplying by an infinite iteration count.
+        let active_duration = if self.spec.duration == 0.0 {
+            0.0
+        } else {
+            self.spec.duration * self.spec.iterations
+        };
+        let before = local < 0.0;
+        let after = !before && local >= active_duration;
+        self.needs_frame = !self.spec.paused && !after;
+        if (before && !self.spec.fill_backwards) || (after && !self.spec.fill_forwards) {
+            return None;
+        }
+
+        let position = if before || (after && !self.spec.iterations.is_finite()) {
+            0.0
+        } else if after {
+            self.spec.iterations
+        } else {
+            local / self.spec.duration
+        };
+        let (iteration, phase) = if after && position > 0.0 && position.fract() == 0.0 {
+            (position - 1.0, 1.0)
+        } else {
+            (position.floor(), position.fract())
+        };
+        let odd = iteration % 2.0 == 1.0;
+        let reverse = match self.spec.direction {
+            AnimationDirection::Normal => false,
+            AnimationDirection::Reverse => true,
+            AnimationDirection::Alternate => odd,
+            AnimationDirection::AlternateReverse => !odd,
+        };
+        Some(if reverse { 1.0 - phase } else { phase })
+    }
+}
+
+/// Per-node animation state.
+#[derive(Default)]
+struct NodeAnims {
+    transitions: Vec<ActiveTransition>,
+    animations: Vec<ActiveAnimation>,
+}
+
+/// The animation engine: per-node transition/animation state.
+#[derive(Default)]
+pub struct Animator {
+    nodes: HashMap<NodeId, NodeAnims>,
+    /// The styles as last DISPLAYED (with overrides) — transition
+    /// start values read from here.
+    displayed: StyleMap,
+}
+
+impl Animator {
+    /// Whether anything is mid-flight (drives per-frame restyle).
+    pub fn active(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|n| !n.transitions.is_empty() || n.animations.iter().any(|a| a.needs_frame))
+    }
+
+    /// Reconcile the natural styles with the running state and produce
+    /// the displayed styles for time `now`.
+    pub fn animate(
+        &mut self,
+        doc: &Dom,
+        natural: &StyleMap,
+        now: Duration,
+        keyframes: &KeyframesMap,
+        vp: (f32, f32),
+    ) -> StyleMap {
+        let mut out = StyleMap::default();
+        for (node, natural_style) in natural.iter() {
+            let entry = self.nodes.entry(node).or_default();
+
+            // Match animation names against the previous list from the end.
+            // A name can occur more than once, and later entries paint on top.
+            let mut previous = std::mem::take(&mut entry.animations);
+            for spec in natural_style.animations.iter().rev() {
+                let Some(stops_src) = keyframes.get(&spec.name) else {
+                    continue;
+                };
+                if let Some(index) = previous.iter().rposition(|a| a.spec.name == spec.name) {
+                    let mut animation = previous.remove(index);
+                    animation.update_spec(spec, now);
+                    entry.animations.push(animation);
+                    continue;
+                }
+                let mut tracks: BTreeMap<String, Vec<PropertyStop>> = Default::default();
+                // Merge duplicate offsets before applying declarations, so the
+                // last declaration of each property at that offset wins.
+                let mut ordered: Vec<_> = stops_src.iter().collect();
+                ordered.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+                let mut remaining = ordered.as_slice();
+                while let Some((offset, _)) = remaining.first() {
+                    let end =
+                        remaining.partition_point(|(other, _)| other.total_cmp(offset).is_eq());
+                    let decls: Vec<_> = remaining[..end]
+                        .iter()
+                        .flat_map(|(_, decls)| decls.iter().cloned())
+                        .collect();
+                    remaining = &remaining[end..];
+                    let timing = decls
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == "animation-timing-function")
+                        .map(|(_, value)| style_core::decls::parse_timing(value));
+                    let mut style = natural_style.clone();
+                    style_core::apply_declarations(&mut style, &decls);
+                    for (name, _) in decls {
+                        let Some(value) = anim_get(&style, &name, vp) else {
+                            continue;
+                        };
+                        let track = tracks.entry(name).or_default();
+                        if track.last().is_none_or(|stop| stop.offset != *offset) {
+                            track.push(PropertyStop {
+                                offset: *offset,
+                                value,
+                                timing,
+                            });
+                        }
+                    }
+                }
+                entry.animations.push(ActiveAnimation {
+                    spec: spec.clone(),
+                    tracks,
+                    start: now,
+                    paused_since: spec.paused.then_some(now),
+                    needs_frame: false,
+                });
+            }
+            entry.animations.reverse();
+
+            // --- transitions: (re)start on natural-value changes.
+            let mut displayed = natural_style.clone();
+            // Current displayed values for transition start points.
+            let prev = self.displayed.get(node);
+            // Finished transitions settle at their target: drop them
+            // and do NOT restart from the mid-flight value this frame.
+            let mut just_finished: Vec<String> = Vec::new();
+            let mut keep = Vec::new();
+            for tr in entry.transitions.drain(..) {
+                let natural_now = anim_get(natural_style, &tr.property, vp);
+                let alive = match natural_now {
+                    Some(nv) => nv.approx_eq(&tr.to),
+                    None => false,
+                };
+                if !alive {
+                    continue; // retargeted away: may restart below
+                }
+                if tr.finished(now) {
+                    just_finished.push(tr.property.clone());
+                    continue;
+                }
+                keep.push(tr);
+            }
+            entry.transitions = keep;
+            for spec in &natural_style.transitions {
+                if spec.duration <= 0.0 {
+                    continue;
+                }
+                let props: Vec<String> = if spec.property == "all" {
+                    ANIMATABLE.iter().map(|s| s.to_string()).collect()
+                } else {
+                    expand_shorthand(&spec.property)
+                };
+                for prop in props {
+                    let Some(nv) = anim_get(natural_style, &prop, vp) else {
+                        continue;
+                    };
+                    // Already animating toward this value: keep it;
+                    // just-finished: settled at the target.
+                    if entry.transitions.iter().any(|t| t.property == prop)
+                        || just_finished.contains(&prop)
+                    {
+                        continue;
+                    }
+                    let current = prev
+                        .and_then(|p| anim_get(p, &prop, vp))
+                        .unwrap_or_else(|| nv.clone());
+                    if current.approx_eq(&nv) {
+                        continue; // no change — nothing to animate
+                    }
+                    entry.transitions.push(ActiveTransition {
+                        property: prop,
+                        from: current,
+                        to: nv,
+                        start: now,
+                        duration: spec.duration,
+                        delay: spec.delay,
+                        timing: spec.timing,
+                    });
+                }
+            }
+
+            // --- apply running transitions, then animations on top.
+            for tr in &entry.transitions {
+                let t = ((now - tr.start).as_secs_f32() - tr.delay) / tr.duration;
+                let t = t.clamp(0.0, 1.0);
+                let v = AnimValue::lerp(&tr.from, &tr.to, tr.timing.eval(t));
+                anim_set(&mut displayed, &tr.property, &v);
+            }
+            for an in &mut entry.animations {
+                let Some(phase) = an.sample(now) else {
+                    continue;
+                };
+                for (property, stops) in &an.tracks {
+                    let next = stops.partition_point(|stop| stop.offset < phase);
+                    let after = stops.get(next);
+                    if let Some(stop) = after.filter(|stop| stop.offset == phase) {
+                        anim_set(&mut displayed, property, &stop.value);
+                        continue;
+                    }
+                    let before = next.checked_sub(1).map(|i| &stops[i]);
+                    let underlying = || anim_get(natural_style, property, vp);
+                    let (from, start, timing) = match before {
+                        Some(stop) => (Some(stop.value.clone()), stop.offset, stop.timing),
+                        None => (underlying(), 0.0, None),
+                    };
+                    let (to, end) = match after {
+                        Some(stop) => (Some(stop.value.clone()), stop.offset),
+                        None => (underlying(), 1.0),
+                    };
+                    if let (Some(from), Some(to)) = (from, to) {
+                        let local = if start < end {
+                            (phase - start) / (end - start)
+                        } else {
+                            1.0
+                        };
+                        let eased = timing.unwrap_or(an.spec.timing).eval(local);
+                        let value = AnimValue::lerp(&from, &to, eased);
+                        anim_set(&mut displayed, property, &value);
+                    }
+                }
+            }
+
+            if entry.transitions.is_empty() && entry.animations.is_empty() {
+                self.nodes.remove(&node);
+            }
+            out.ensure(node).clone_from(&displayed);
+            // Pseudo-element styles pass through unanimated (animating
+            // pseudo rules is a v1 gap).
+            if let Some(ps) = natural.pseudo(node) {
+                *out.ensure_pseudo(node) = ps.clone();
+            }
+        }
+        // Drop state for nodes no longer styled.
+        let styled: Vec<NodeId> = natural.iter().map(|(n, _)| n).collect();
+        self.nodes
+            .retain(|n, _| styled.contains(n) || doc.is_connected(*n));
+        self.displayed = out.clone();
+        out
+    }
+}
+
+/// The animatable property list for `transition-property: all`.
+const ANIMATABLE: &[&str] = &[
+    "opacity",
+    "font-size",
+    "line-height",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border-width",
+    "border-radius",
+    "background-color",
+    "color",
+    "border-color",
+    "transform",
+];
+
+/// Expand shorthands in `transition-property` to their longhands.
+fn expand_shorthand(prop: &str) -> Vec<String> {
+    match prop {
+        "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        "padding" => [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        "border-width" => [
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        "border-radius" => [
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-right-radius",
+            "border-bottom-left-radius",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        "border-color" => [
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        "background" => vec!["background-color".to_string()],
+        other => vec![other.to_string()],
+    }
+}
+
+impl ActiveTransition {
+    fn finished(&self, now: Duration) -> bool {
+        (now - self.start).as_secs_f32() - self.delay >= self.duration
+    }
+}
+
+impl Clone for ActiveTransition {
+    fn clone(&self) -> Self {
+        ActiveTransition {
+            property: self.property.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            start: self.start,
+            duration: self.duration,
+            delay: self.delay,
+            timing: self.timing,
+        }
+    }
+}

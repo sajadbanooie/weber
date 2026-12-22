@@ -1,0 +1,93 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; background: #fff; }
+
+  /* recently added: CSS gradients (over background-color, under border, rounded) */
+  .hero {
+    padding: 16px;
+    border-radius: 12px;
+    background-color: #0b1220;
+    background-image: linear-gradient(135deg, #1d4ed8 0%, #7c3aed 55%, #ec4899 100%);
+    color: white;
+  }
+
+  /* recently added: generated content */
+  .hero::before { content: "★ "; }
+  .hero::after  { content: " (::after)"; color: #fde047; }
+
+  /* recently added: `::part` styling of shadow-internal named parts
+     (the page is the outer scope for a top-level component) */
+  feature-card::part(title) { color: #1d4ed8; text-transform: uppercase; letter-spacing: 0.05em; }
+
+  /* `::slotted` lives in the component's own <style> (shadow side),
+     see feature-card.component.html. */
+
+  /* recently added: `::backdrop` for a modal <dialog> */
+  #modal::backdrop { background: rgba(0, 0, 0, 0.45); }
+
+  /* recently added: `inert` (focus + events blocked) */
+  .inert-region { padding: 12px; border: 1px dashed #cbd5e1; border-radius: 8px; }
+  .inert-region button { opacity: 0.5; }
+
+  /* recently added: CSS filters (color-matrix functions) */
+  .filters-row { margin: 8px 0; }
+  .chip {
+    display: inline-block;
+    width: 80px; height: 26px;
+    padding-top: 8px; margin: 3px 4px;
+    border-radius: 6px;
+    background: #7c3aed; color: white;
+    font-size: 11px; text-align: center;
+  }
+  .f-brightness { filter: brightness(1.6); }
+  .f-contrast   { filter: contrast(1.8); }
+  .f-grayscale  { filter: grayscale(1); }
+  .f-hue        { filter: hue-rotate(120deg); }
+  .f-invert     { filter: invert(0.85); }
+  .f-saturate   { filter: saturate(2.5); }
+  .f-sepia      { filter: sepia(1); }
+  .f-blur       { filter: blur(2px); }
+</style>
+</head>
+<body>
+  <section class="hero" title="Recently added features"><h1>Recently added features</h1></section>
+
+  <h2>CSS filters</h2>
+  <p>Same swatch color, different <code>filter</code>:</p>
+  <div class="filters-row">
+    <span class="chip">none</span>
+    <span class="chip f-brightness">brightness</span>
+    <span class="chip f-contrast">contrast</span>
+    <span class="chip f-grayscale">grayscale</span>
+    <span class="chip f-hue">hue-rotate</span>
+    <span class="chip f-invert">invert</span>
+    <span class="chip f-saturate">saturate</span>
+    <span class="chip f-sepia">sepia</span>
+    <span class="chip f-blur">blur</span>
+  </div>
+
+  <h2>Keyed {#each} + two-way bind + slots + `<OtherComponent/>` + `{#await}`</h2>
+  <feature-card title="Demo">
+    <span slot="title">My <span class="highlight">slotted</span> title</span>
+    <span class="highlight">slotted body</span>
+    fallback body text
+  </feature-card>
+
+  <h2>Modal &lt;dialog&gt; + ::backdrop + inert</h2>
+  <button id="open-modal">Open modal</button>
+  <dialog id="modal">
+    <p>Modal focus trapped. <code>::backdrop</code> dims the page.</p>
+    <button id="close-modal">Close</button>
+  </dialog>
+
+  <section class="inert-region" inert>
+    <p>This region is <code>inert</code>.</p>
+    <button>Can't focus or click</button>
+  </section>
+
+  <button id="remove-attr">removeAttribute('title') on hero</button>
+</body>
+</html>

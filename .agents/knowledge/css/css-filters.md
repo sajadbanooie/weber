@@ -1,0 +1,151 @@
+# CSS Filters — parsing, scene building, and paint notes
+
+## Scope
+
+CSS `filter` and `backdrop-filter` apply per-pixel image operations to an
+element's rendered output. Per the CSS Filter Effects Module Level 1,
+the filter functions are:
+
+`blur()`, `brightness()`, `contrast()`, `drop-shadow()`, `grayscale()`,
+`hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()`, `url()`.
+
+## Where filters live in the pipeline
+
+1. **Parsing** — `style-core/src/decls.rs::parse_filters` parses the
+   `filter`/`backdrop-filter` declaration value into
+   `Vec<style_core::Filter>`. It handles number/percentage arguments
+   (`brightness`, `contrast`, `grayscale`, `invert`, `opacity`,
+   `saturate`, `sepia`), angles (`hue-rotate`; `deg`/`rad`/`turn`),
+   and lengths (`blur`; `px`/`em`). `drop-shadow()` and `url()` are
+   recognised but only recorded (not rendered). Stylo's stylesheet
+   parser already accepts filter declarations; they reach
+   `apply_declarations` as name/value pairs.
+
+2. **Computed style** — `ComputedStyle::filter` and
+   `ComputedStyle::backdrop_filter` (paint-only, not inherited).
+   Default: empty list = `none`.
+
+3. **Scene building** — `ui/src/lib.rs::build_layers` converts
+   `style.filter` into a **pre-computed 4×4 color matrix + translation**
+   via `paint::filter_matrix(&filter)` and stores them on each emitted
+   scene item (`RectItem`, `ImageItem`, `GradientItem`, `TextItem`).
+   Filters apply per-item, matching the existing "per-item rather than
+   group alpha" deviation for opacity.
+
+   Why a matrix instead of `Vec<Filter>` on the item?
+   - `RectItem` derives `Copy` (used pervasively in `ui`). A `Vec` is not
+     `Copy`, so the whole filter list cannot be stored there.
+   - Computing the matrix once in `ui` keeps the backend dumb: it just
+     uploads the 20 floats it is given.
+
+4. **Paint backend** — `paint-wgpu` packs the matrix + translation into
+   the per-instance `Instance` struct (`filter_matrix`, `filter_translation`)
+   and runs `apply_filter_matrix` in `fs_rect`/`fs_text`/`fs_image`.
+   The matrix is applied to straight-alpha sRGB (the scene's existing
+   color model), not premultiplied alpha as the spec prescribes — a
+   documented approximation.
+
+## Matrix composition
+
+`paint::filter_matrix` multiplies the per-function matrices left-to-right
+and accumulates the translation:
+
+```
+m = I; t = 0
+for f in filters:
+    (fm, ft) = filter_single(f)
+    t = fm * t + ft
+    m = fm * m
+```
+
+Coefficients are the W3C Filter Effects values for grayscale/sepia/
+saturate/hue-rotate. `grayscale(n)` and `sepia(n)` interpolate from the
+identity with `s = 1 - n` (CSS defines the matrix at the *full* amount,
+then blends from identity by `n`). `opacity(n)` scales the alpha row; it
+is **not** a translation (an earlier bug had it as an additive alpha
+term). `blur`/`drop-shadow`/`url` contribute the identity matrix here.
+
+## Blur
+
+`filter: blur(<px>)` is a **v1 approximation** for solid boxes: `ui`
+sums the blur radii, expands the emitted `RectItem` by the radius on
+each side, and sets `RectItem::blur`. The `fs_rect` SDF then fades the
+edge over that band (the same mechanism already used by `box-shadow`).
+It is not a true Gaussian blur of the composited element: child content,
+text, images, and gradients inside the box are **not** blurred.
+
+## Backdrop-filter
+
+`backdrop-filter` applies to content already painted *behind* the
+element. It requires reading the framebuffer behind the item, which the
+current wgpu backend does not support (no render-target reads
+mid-frame). Parsing and computed-style storage exist; rendering is a
+documented v1 gap. `PseudoStyles::backdrop` already receives
+`::backdrop` backdrop-filter values from Stylo.
+
+## wgpu vertex-attribute budget (gotcha)
+
+The per-instance filter data adds five `vec4` vertex attributes
+(`filter_m0..m3`, `filter_t`), bringing the total to 20. wgpu's default
+`max_vertex_attributes` is **16**, so `WgpuBackend::device_and_queue`
+requests `adapter.limits()` instead of `DeviceDescriptor::default()`.
+If a backend/adapter supports only 16 attributes, the filter attributes
+must instead move to a uniform/storage buffer indexed per instance.
+
+The Rust `Instance` struct field order must stay in lockstep with
+`instance_attrs()` and the WGSL `Instance`: `wgpu::vertex_attr_array!`
+assigns offsets sequentially, so inserting a field in the wrong place
+silently feeds the shader garbage (this exact mistake made grayscale a
+no-op during development). `clip`/`_clip_on`/`_pad2` are intentionally
+*not* vertex attributes (scissor is CPU-side), but they still occupy
+struct bytes after the attribute block.
+
+## Tests / verification
+
+- Parsing: `crates/style-core/tests/gradient.rs::filter_functions_parse`.
+- Matrix math: `crates/paint/src/lib.rs` unit test
+  `grayscale_matrix_not_identity`.
+- End-to-end GPU: `crates/paint-wgpu/tests/offscreen.rs::
+  grayscale_filter_desaturates_rect` (real headless backend; a red rect
+  renders neutral gray).
+- Scene propagation: `crates/ui/tests/gradient.rs::
+  filter_color_matrix_propagates_to_scene_rect`,
+  `filter_propagates_to_gradient_item`, and
+  `filter_blur_expands_rect_and_sets_sdf_band`.
+- Demos:
+  - `examples/demo/page.html` — the kitchen-sink "CSS filters" showcase
+    (one gradient swatch per function, solid `blur()` swatches, filtered
+    text and image); `examples/demo/tests/filters.rs` asserts those reach
+    the scene with non-identity matrices / blur bands.
+  - `examples/features/page.html` — a compact "CSS filters" chip strip
+    in the recently-added-features page;
+    `examples/features/tests/filters.rs` asserts chip backgrounds and
+    labels carry filters and the blur chip sets the SDF band.
+
+## Crate dependency direction
+
+`style-core` → `paint` → `paint-wgpu` → `ui`. The matrix math lives in
+`paint` (which already depends on `style-core`), so `paint-wgpu` does not
+need a direct `style-core` dependency. No new cross-crate edges.
+
+## Spec coverage
+
+`docs/spec-coverage-css.md` "Filters and effects":
+- Parsing: `blur`, `brightness`, `contrast`, `grayscale`, `hue-rotate`,
+  `invert`, `opacity`, `saturate`, `sepia` (Done)
+- Rendering: per-pixel color-matrix filters in wgpu fragment shaders
+  (Done for rect/image/text/gradient items)
+- `blur()`: SDF edge band on solid rects, geometry expanded (Partial —
+  approximation, does not blur child content)
+- `backdrop-filter`: parsing + computed style only; no render-target
+  readback (Partial/Missing at paint time)
+- `drop-shadow()`, `url()`: parsed but not rendered (Missing)
+
+## Known gaps / future work
+
+- True Gaussian blur requires a two-pass offscreen target (and is the
+  prerequisite for `backdrop-filter`).
+- `drop-shadow()` needs an offset silhouette pass.
+- Group filters: CSS applies `filter` to the element's composited
+  subtree, but v1 applies per scene item (like opacity).
+- Filters on `<iframe>` surfaces are not applied by the embedder.

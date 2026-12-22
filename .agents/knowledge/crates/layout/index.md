@@ -1,0 +1,150 @@
+# Layout Crate
+
+## Purpose
+
+The `layout` crate is the geometry computation heart of the Weber UI framework. It turns a DOM tree combined with resolved computed styles into a tree of [`LayoutBox`]es — positioned boxes with geometry, text, and paint data that the paint backend can render.
+
+This is the middle layer between the style system (`style-core` + `style-stylo`) and the paint scene (`paint` crate). Without it, the framework would have no way to know where things are on screen, how text wraps, or how to paint the scene.
+
+## Key Responsibilities
+
+1. **Block, flex, and grid layout** via [taffy](https://github.com/taffytaffy/taffy) — a Rust port of the Servo layout engine
+2. **Inline text shaping** via [cosmic-text] — shapes paragraphs at measure time, enabling text wrapping and alignment within assigned widths
+3. **Produce `LayoutBox` trees** with positions, sizes, backgrounds, text runs, and hit-test data
+4. **Integrate with the three-tier dirty model** — only relayout when geometry actually changes
+
+## Layout Pipeline
+
+The core entry point is [`layout_tree()`](https://github.com/weber-ui/weber/blob/main/crates/layout/src/lib.rs/layout_tree), which runs the following pipeline:
+
+1. **`build_node()`** — Recursively walk the DOM, create taffy nodes for each element, assign taffy styles from computed styles. Handles:
+   - Block layout (default `display: block`)
+   - Flex items (`display: flex`)
+   - Grid items (`display: grid`)
+   - Inline-level elements
+   - Replaced elements (`<img>`, `<canvas>`, `<svg>`, `<iframe>`)
+   - Tables
+   - Slots (`<slot>` projection)
+
+2. **`compute_with_measure()`** — For inline formatting contexts, taffy assigns a width (from flex/grid constraints), and the measure callback reshapes the paragraph's text at that width using cosmic-text.
+
+3. **`float_pass()`** — Post-layout: restack floats at container content edges, apply clearance, shorten line boxes beside floats.
+
+4. **`apply_sticky()`** — Sticky positioning: `position: sticky` with inset thresholds relative to scroll containers.
+
+5. **`apply_positioning()`** — Relative offsets, fixed viewport coordinates, z-index sorting.
+
+6. **`extract()`** — Convert taffy layout into `LayoutBox` trees:
+   - IFCs expand into line boxes with positioned runs
+   - Scroll containers record content extents and shift children by scroll offsets
+   - List markers (`::before`/`::after`) are prepended
+   - Backgrounds and text runs are attached
+
+## Core Types
+
+### `LayoutBox`
+
+The fundamental unit of the layout layer:
+
+```rust
+pub struct LayoutBox {
+    pub node: Option<NodeId>,         // DOM node source (None for anonymous/ifc boxes)
+    pub ifc: Option<taffy::NodeId>,   // IFC key for inline formatting contexts
+    pub x: f32,                       // x position in window coordinates
+    pub y: f32,                       // y position in window coordinates
+    pub width: f32,                   // content width
+    pub height: f32,                  // content height
+    pub background: Color,            // solid background color
+    pub text: Option<TextRun>,        // shaped text run (if inline)
+    pub children: Vec<LayoutBox>,     // child boxes (paint order)
+}
+```
+
+### `TextRun`
+
+Runs of shaped text with hit-testing data:
+
+```rust
+pub struct TextRun {
+    pub node: NodeId,                 // source text node
+    pub content: String,              // rendered text
+    pub color: Color,
+    pub size: f32,                    // font size
+    pub font: FontSpec,               // font family, weight, line_height, italic, etc.
+    pub start: usize,                 // char offset within source node
+    pub carets: Vec<f32>,             // x-positions of carets within the run
+}
+```
+
+### `Ifc` (Inline Formatting Context)
+
+Holds shaped paragraph data keyed to a taffy leaf.
+
+## Layout Features Supported
+
+| Feature | Implementation |
+|---|---|
+| Block layout | Taffy default display; margins, padding, borders |
+| Flexbox | Full flex via taffy (flex-direction, wrap, justify/align, grow/shrink/basis) |
+| Grid | CSS Grid via taffy (grid-template-columns/rows, auto-flow, gaps) |
+| Floats | Left/right floats with clearance, line-shortening |
+| Sticky positioning | `position: sticky` relative to scroll containers |
+| Relative/Absolute/Fixed | Absolute/fixed removed from flow; relative offset applied manually |
+| Tables | Simple table model: `tr` → rows, `td`/`th` → cells; 2px gutters |
+| IFC | `white-space` handling, `vertical-align`, `text-align`, measure-time reshaping |
+| Replaced elements | `<img>`, `<canvas>`, `<svg>`, `<iframe>` as leaves with intrinsics |
+
+Flex and grid sort the generated Taffy child boxes by `order` after
+anonymous text items have been formed. Ties use their original order,
+and DOM traversal and keyboard focus continue to use DOM order.
+Grid track sizing maps intrinsic keywords and `fit-content()` to
+Taffy; the inline formatting context measures min-content without
+breaking words into individual glyphs.
+
+**Known limitations (by design):** LTR only, no cross-item kerning, inline vertical padding not painted, inline-block baseline = bottom edge.
+
+## Dependency Direction
+
+The `layout` crate depends on:
+
+- `dom` — DOM node tree and `NodeId`
+- `style-core` — computed styles (`ComputedStyle`, `Display`, `Length`, etc.)
+- `taffy` — block/flex/grid layout engine
+- `cosmic-text` 0.12 — text shaping
+- `fontdb` — font collection
+
+No crate above `layout` depends on it incorrectly — `ui` uses `layout` as a public re-export, and `paint` consumes `LayoutBox` trees to build scenes. This respects the crate dependency rules.
+
+## Interaction with the Dirty Model
+
+The layout layer is gated by the **three-tier dirty model** (see [`dirty-model.md`][]):
+
+| Tier | Trigger | What Happens |
+|---|---|---|
+| `mark_dirty` | Structural DOM mutations, `display: none` toggles, position/float changes | Full relayout + restyle + scene rebuild |
+| `mark_restyle` | Property-only changes (color, background, `:hover`/`:focus`, font metrics) | Recompute styles; if `layout_eq` geometry unchanged → skip relayout, just rebuild scene |
+| `mark_repaint` | Selection, caret blink, scroll offset changes, `request_repaint()` | Scene rebuild only; no layout or restyle |
+
+`Document.layout: Option<LayoutBox>` is set to `None` on `mark_dirty()`, forcing a full relayout on the next scene build. `mark_restyle()` only invalidates the scene; the cached layout is reused if `layout_eq` says geometry didn't change.
+
+## Key Functions
+
+| Function | Purpose |
+|---|---|
+| `layout_tree(doc, styles, viewport, intrinsics, scroll)` | Entry point: builds full LayoutBox tree from DOM + styles |
+| `build_node(...)` | Recursive: creates taffy nodes for a DOM element and children |
+| `build_list(...)` | Walks DOM children, groups inline-level into IFCs, handles floats/tables/slots |
+| `collect_flow(...)` | Collect flow entries (text, glue, atoms) from DOM subtree |
+| `shape_ifc(...)` | Cosmic-text shaping at measure time |
+| `extract(...)` | Convert taffy → LayoutBox (IFCs, scroll, markers, hit-test) |
+| `float_pass(...)` | Post-layout: restack floats, clearance, line-shortening |
+| `apply_sticky(...)` | Sticky positioning per CSS `position: sticky` |
+| `apply_positioning(...)` | Relative/fixed/z-index |
+| `hit_text(...)` | Hit-test point into text for selection |
+
+## Related Knowledge
+
+- [`dirty-model.md`] — Three-tier dirty model overview
+- [`paint-backend-abstraction.md`] — How `mark_repaint` ties into scene rebuild
+- [`component-authoring.md`] — `Component::request_repaint()` uses `mark_repaint`
+- [`crate-dependencies.md`] — Why the dirty model fits in the `ui` crate's performance budget

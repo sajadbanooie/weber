@@ -1,0 +1,20 @@
+[package]
+name = "paint-wgpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+paint = { workspace = true }
+wgpu = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { version = "1", features = ["derive"] }
+# Text shaping + rasterization. Swapped like any renderer detail:
+# the Scene only ever carries TextItems.
+cosmic-text = "0.12"
+fontdb = "0.16"
+# Image decode for Scene::images (PNG only for now).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+ui = { path = "../ui", features = ["winit"] }
+style-core = { workspace = true }

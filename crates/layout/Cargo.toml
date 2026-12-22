@@ -1,0 +1,11 @@
+[package]
+name = "layout"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dom = { workspace = true }
+style-core = { workspace = true }
+taffy = { workspace = true }
+cosmic-text = "0.12"
+fontdb = "0.16"

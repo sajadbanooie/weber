@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <svg id="logo" width="28" height="28" viewBox="0 0 28 28">
+        <path d="M 8 3 L 20 3 L 24 8 L 24 25 L 8 25 Z" class="page-shape"/>
+        <path d="M 20 3 L 20 8 L 24 8" class="page-fold"/>
+        <line x1="11" y1="12" x2="21" y2="12" class="page-line"/>
+        <line x1="11" y1="16" x2="21" y2="16" class="page-line"/>
+        <line x1="11" y1="20" x2="18" y2="20" class="page-line"/>
+      </svg>
+      <h1>Inkwell</h1>
+      <input id="search" placeholder="search notes">
+      <select id="sort">
+        <option>recent</option>
+        <option>title</option>
+        <option>longest</option>
+      </select>
+      <button id="new-note">+ new note</button>
+      <button id="theme">dark</button>
+      <button id="help">shortcuts</button>
+    </header>
+    <div id="main">
+      <aside id="sidebar">
+        <ui-tabs id="sidetabs">
+          <ui-tab title="Notes">
+            <div id="note-list"></div>
+          </ui-tab>
+          <ui-tab title="Activity">
+            <div id="activity">
+              <p class="side-label">words per note</p>
+              <canvas id="spark" width="196" height="48"></canvas>
+              <p class="side-label">open note, toward a 120-word goal</p>
+              <word-meter id="meter">0,120</word-meter>
+            </div>
+          </ui-tab>
+        </ui-tabs>
+      </aside>
+      <section id="workspace">
+        <input id="note-title" placeholder="untitled note">
+        <textarea id="editor" placeholder="start writing"></textarea>
+        <div id="statusbar">
+          <span id="save-state">saved</span>
+          <span id="word-count">0 words</span>
+          <details id="info">
+            <summary>info</summary>
+            <p id="info-body">no note selected</p>
+          </details>
+          <span id="status-spacer"></span>
+          <button id="delete">delete note</button>
+        </div>
+      </section>
+    </div>
+    <dialog id="shortcuts">
+      <h2 class="dialog-title">keyboard shortcuts</h2>
+      <shortcuts-panel></shortcuts-panel>
+      <button id="close-shortcuts">close</button>
+    </dialog>
+  </div>
+  <style>
+    #app       { display: flex; flex-direction: column; height: 98vh; background: #eef0f4; }
+    #topbar    { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: #2b3a67; }
+    #topbar h1 { color: white; font-size: 22px; font-weight: 700; margin: 0; }
+    #logo      { display: inline-block; }
+    .page-shape { fill: #fdfdff; stroke: #9fb1e8; stroke-width: 1.5px; }
+    .page-fold  { fill: none; stroke: #9fb1e8; stroke-width: 1.5px; }
+    .page-line  { stroke: #4a6cf7; stroke-width: 2px; }
+    #search    { width: 200px; margin-left: 24px; }
+    #new-note  { background: #4a6cf7; color: white; border: none; border-radius: 6px; padding: 6px 14px; margin-left: auto; }
+    #new-note:hover  { background: #3553cc; }
+    #new-note:active { background: #24397a; }
+    #theme, #help { background: transparent; color: #cdd7f5; border: 1px solid #5a6da3; border-radius: 6px; padding: 6px 12px; }
+    #theme:hover, #help:hover { background: #3a4c80; }
+
+    #main      { display: flex; flex-grow: 1; }
+    #sidebar   { display: block; width: 250px; background: #f7f8fa; border-right: 1px solid #d9dce3; padding: 8px; }
+    #sidetabs  { display: block; }
+    #note-list { display: block; height: 76vh; overflow-y: auto; }
+    .note-item { display: block; padding: 8px 10px; margin: 4px 2px; background: white; border: 1px solid #e2e4ea; border-radius: 8px; }
+    .note-item:hover { border-color: #4a6cf7; }
+    .note-item.active { border-color: #4a6cf7; background: #eaf0ff; box-shadow: 1px 2px 4px rgba(40, 60, 140, 0.2); }
+    .note-title { font-weight: 700; font-size: 14px; color: #1d2333; }
+    .note-preview { font-size: 12px; color: #6a7080; margin-top: 2px; }
+    .empty-hint { display: block; padding: 16px 10px; color: #9aa0ae; font-size: 13px; }
+
+    #activity  { display: block; padding: 8px 4px; }
+    .side-label { font-size: 11px; color: #8a90a0; margin: 8px 0 4px 0; }
+    #spark     { display: block; background: white; border: 1px solid #d9dce3; border-radius: 6px; }
+    word-meter { display: block; height: 34px; background: white; border: 1px solid #d9dce3; border-radius: 6px; }
+
+    #workspace { display: flex; flex-direction: column; flex-grow: 1; padding: 16px 20px; }
+    #note-title { display: block; font-size: 20px; font-weight: 700; padding: 8px 10px; margin-bottom: 10px; background: transparent; border: none; border-bottom: 2px solid #d9dce3; border-radius: 0; color: #1d2333; }
+    #note-title:focus { border-bottom-color: #4a6cf7; }
+    #editor    { display: block; flex-grow: 1; padding: 12px; font-size: 15px; line-height: 1.5; background: white; border: 1px solid #d9dce3; border-radius: 10px; color: #1d2333; }
+    #editor:focus { border-color: #4a6cf7; }
+
+    #statusbar { display: flex; align-items: center; gap: 14px; padding: 8px 2px 0 2px; font-size: 12px; color: #6a7080; }
+    #save-state { font-weight: 700; transition: color 0.4s ease; color: #2e9e5b; }
+    #save-state.dirty { color: #d9931e; }
+    #status-spacer { flex-grow: 1; }
+    #info      { display: inline-block; }
+    #info-body { padding: 6px 10px; background: #f7f8fa; border: 1px solid #d9dce3; border-radius: 6px; }
+    #delete    { background: transparent; color: #b4453c; border: 1px solid #d8a29d; border-radius: 6px; padding: 4px 10px; }
+    #delete:hover  { background: #f9e9e7; }
+    #delete:active { background: #b4453c; color: white; }
+
+    #shortcuts h2 { font-size: 16px; margin: 0 0 8px 0; }
+    shortcuts-panel { display: block; margin-bottom: 10px; }
+    #close-shortcuts { background: #4a6cf7; color: white; border: none; border-radius: 6px; padding: 6px 14px; }
+
+    /* Dark theme — toggled as a class on #app. */
+    #app.dark  { background: #16181d; }
+    .dark #sidebar   { background: #1d1f26; border-right-color: #33363f; }
+    .dark .note-item { background: #24262e; border-color: #33363f; }
+    .dark .note-item:hover { border-color: #6c8cff; }
+    .dark .note-item.active { background: #2a3350; border-color: #6c8cff; }
+    .dark .note-title { color: #e6e9f2; }
+    .dark .note-preview, .dark .side-label { color: #8d93a5; }
+    .dark #spark, .dark word-meter { background: #24262e; border-color: #33363f; }
+    .dark #note-title { color: #e6e9f2; border-bottom-color: #33363f; }
+    .dark #note-title:focus { border-bottom-color: #6c8cff; }
+    .dark #editor { background: #24262e; border-color: #33363f; color: #e6e9f2; }
+    .dark #editor:focus { border-color: #6c8cff; }
+    .dark #statusbar { color: #8d93a5; }
+    .dark #info-body { background: #24262e; border-color: #33363f; }
+    .dark #delete { color: #e08a82; border-color: #6e4640; }
+    .dark #delete:hover { background: #3a2a28; }
+    .dark .empty-hint { color: #666c7c; }
+
+    /* Narrow windows: compact chrome, slimmer sidebar. */
+    @media (max-width: 700px) {
+      #sidebar   { width: 170px; }
+      #search    { width: 110px; margin-left: 8px; }
+      #topbar h1 { font-size: 17px; }
+      #workspace { padding: 10px 12px; }
+    }
+    @media (max-width: 480px) {
+      #sidebar   { display: none; }
+      #search    { width: 140px; }
+    }
+  </style>
+</body>
+</html>

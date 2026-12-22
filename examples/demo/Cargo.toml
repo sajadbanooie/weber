@@ -1,0 +1,13 @@
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ui = { workspace = true, features = ["winit", "clipboard"] }
+widgets = { workspace = true }
+# The platform shell (app::run) — pulled in by the generated run().
+app = { path = "../../crates/app", features = ["run"] }
+
+[build-dependencies]
+app = { path = "../../crates/app" }

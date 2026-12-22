@@ -1,0 +1,11 @@
+[package]
+name = "compiler"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "weber-compile"
+path = "src/main.rs"
+
+[dependencies]
+template = { path = "../template" }

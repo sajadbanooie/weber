@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<body>
+  <div id="main">
+    <h1>weber</h1>
+    <p>Rust-native DOM, HTML + CSS rendering, no JavaScript anywhere. This
+    paragraph wraps: the shaper breaks lines against the available width,
+    so real documents flow the way they should instead of overflowing.</p>
+    <div id="counter" tabindex="0">?</div>
+    <div id="swatch" tabindex="0"></div>
+    <input id="name" placeholder="type your name">
+    <button id="save">save</button>
+    <label><input id="agree" type="checkbox"> agree to terms</label>
+    <select id="color">
+      <option>red</option>
+      <option>green</option>
+      <option>blue</option>
+    </select>
+    <textarea id="notes" placeholder="multi-line notes (Enter for newlines)"></textarea>
+    <a id="jumplink" href="#f5">jump to feed item five</a>
+    <details id="more"><summary>about this demo</summary><p>Details content, toggled by clicking the summary or pressing Space on it.</p></details>
+    <todo></todo>
+    <hello></hello>
+    <ul id="groceries">
+      <li>apples</li>
+      <li>figs</li>
+      <li>rice</li>
+    </ul>
+    <table id="stats">
+      <tr><th>crate</th><th>role</th></tr>
+      <tr><td>layout</td><td>taffy + cosmic</td></tr>
+      <tr><td>paint</td><td>wgpu</td></tr>
+    </table>
+    <canvas id="chart" width="240" height="80"></canvas>
+    <bar-chart id="bars">3,7,2,8,5</bar-chart>
+    <ui-tabs id="demotabs">
+      <ui-tab title="First">the first panel, contained in the tab itself</ui-tab>
+      <ui-tab title="Second">the second panel</ui-tab>
+    </ui-tabs>
+    <svg id="icon" width="120" height="60" viewBox="0 0 120 60">
+      <circle class="dot" cx="30" cy="30" r="24" />
+      <rect x="60" y="6" width="52" height="48" rx="8" fill="#06c" />
+      <polygon points="86,18 102,42 70,42" fill="white" />
+      <line x1="6" y1="54" x2="114" y2="54" stroke="#444" stroke-width="3" />
+      <path d="M 20 12 Q 35 2 45 14" stroke="#ff9" stroke-width="3" fill="none" />
+    </svg>
+    <h2>CSS filters</h2>
+    <p>One gradient, many <code>filter</code> values — the color matrix runs
+    per fragment in the wgpu shader:</p>
+    <div id="filter-grid">
+      <div class="fcell"><div class="fsw"></div><span class="fcap">none</span></div>
+      <div class="fcell"><div class="fsw f-brightness"></div><span class="fcap">brightness</span></div>
+      <div class="fcell"><div class="fsw f-contrast"></div><span class="fcap">contrast</span></div>
+      <div class="fcell"><div class="fsw f-grayscale"></div><span class="fcap">grayscale</span></div>
+      <div class="fcell"><div class="fsw f-hue"></div><span class="fcap">hue-rotate</span></div>
+      <div class="fcell"><div class="fsw f-invert"></div><span class="fcap">invert</span></div>
+      <div class="fcell"><div class="fsw f-saturate"></div><span class="fcap">saturate</span></div>
+      <div class="fcell"><div class="fsw f-sepia"></div><span class="fcap">sepia</span></div>
+      <div class="fcell"><div class="fsw f-opacity"></div><span class="fcap">opacity</span></div>
+      <div class="fcell"><div class="fsw f-combo"></div><span class="fcap">combined</span></div>
+    </div>
+    <p><code>blur()</code> (SDF edge approximation on solid boxes):</p>
+    <div id="blur-row">
+      <div class="blur-sw"></div>
+      <div class="blur-sw blur-1"></div>
+      <div class="blur-sw blur-2"></div>
+    </div>
+    <p class="filtered-text">hue-rotated text</p>
+    <img id="logo-filtered" src="logo" alt="filtered logo">
+    <fieldset id="address">
+      <legend>shipping address</legend>
+      <p>123 example street, tehran</p>
+    </fieldset>
+    <div id="wrap">
+      <div id="badge">absolute</div>
+    </div>
+    <div id="feed">
+      <p>scrollable feed — wheel over this box</p>
+      <p>item one with enough words to wrap around inside the container</p>
+      <p>item two with enough words to wrap around inside the container</p>
+      <p>item three with enough words to wrap around inside the container</p>
+      <p>item four with enough words to wrap around inside the container</p>
+      <p id="f5">item five with enough words to wrap around inside the container</p>
+    </div>
+    <img id="logo" src="logo">
+  </div>
+  <style>
+    #main   { margin: 24px; padding: 24px; background: #f4f4ff; border: 1px solid #ccc; border-radius: 12px; box-shadow: 1px 3px 6px rgba(30, 30, 60, 0.25); }
+    h1      { font-weight: 700; text-align: center; text-shadow: 2px 2px #c8c8ee; }
+    #save   { margin: 8px; }
+    #save:hover  { background: #dde7ff; }
+    #save:active { background: #06c; color: white; }
+    #counter { width: 160px; height: 48px; padding: 12px; margin: 8px; background: lightgray; border: 2px solid #444; border-radius: 8px; }
+    #swatch  { width: 160px; height: 48px; margin: 8px; background: cyan; border-radius: 24px; }
+    #name    { display: block; width: 240px; margin: 8px; }
+    #notes   { display: block; width: 240px; margin: 8px; }
+    #jumplink { display: block; margin: 8px; }
+    #more    { margin: 8px; }
+    #feed    { display: block; width: 280px; height: 90px; margin: 8px; padding: 6px; background: #fff; border: 1px solid #999; overflow-y: auto; }
+    #wrap    { display: block; position: relative; width: 280px; height: 40px; margin: 8px; background: #eef; }
+    #badge   { position: absolute; top: 8px; right: 8px; width: 70px; height: 22px; background: #06c; color: white; border-radius: 4px; transform: rotate(-4deg); }
+    #swatch  { transition: transform 0.3s ease, background 0.3s ease; }
+    #swatch:hover { transform: scale(1.15); background: magenta; }
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    #logo    { animation: spin 6s linear infinite; }
+    bar-chart { display: block; width: 240px; height: 80px; margin: 8px; background: #fdfdff; border: 1px solid #ccc; }
+    circle.dot { fill: #e33; stroke: #933; stroke-width: 3px; }
+    ui-tabs, fieldset { display: block; margin: 8px; }
+    #logo    { width: 32px; height: 32px; margin: 8px; }
+    .hot    { background: orange; }
+    #counter:hover { background: pink; }
+    #counter:focus { color: blue; }
+    /* CSS filters: one gradient swatch per filter function. */
+    #filter-grid { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
+    .fcell      { display: flex; flex-direction: column; align-items: center; }
+    .fsw        { width: 64px; height: 44px; border-radius: 8px;
+                  background-image: linear-gradient(135deg, #2563eb 0%, #7c3aed 45%, #ec4899 75%, #f59e0b 100%); }
+    .fcap       { font-size: 11px; margin-top: 3px; color: #555; }
+    .f-brightness { filter: brightness(1.6); }
+    .f-contrast   { filter: contrast(1.8); }
+    .f-grayscale  { filter: grayscale(1); }
+    .f-hue        { filter: hue-rotate(120deg); }
+    .f-invert     { filter: invert(0.85); }
+    .f-saturate   { filter: saturate(2.5); }
+    .f-sepia      { filter: sepia(1); }
+    .f-opacity    { filter: opacity(0.45); }
+    .f-combo      { filter: grayscale(1) contrast(1.4) brightness(1.1); }
+    #blur-row   { display: flex; gap: 16px; align-items: center; margin: 8px 0; }
+    .blur-sw    { width: 64px; height: 44px; border-radius: 8px; background: #2563eb; }
+    .blur-1     { filter: blur(2px); }
+    .blur-2     { filter: blur(5px); }
+    .filtered-text { margin: 8px 0; font-size: 20px; font-weight: 700;
+                     color: #0f766e; filter: hue-rotate(150deg); }
+    #logo-filtered { width: 40px; height: 40px; margin: 8px 0;
+                     filter: grayscale(1) sepia(1) contrast(1.2); }
+  </style>
+</body>
+</html>

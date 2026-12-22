@@ -1,0 +1,12 @@
+[package]
+name = "features"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ui = { workspace = true, features = ["winit"] }
+widgets = { workspace = true }
+app = { path = "../../crates/app", features = ["run"] }
+
+[build-dependencies]
+app = { path = "../../crates/app" }

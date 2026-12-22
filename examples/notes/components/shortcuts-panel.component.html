@@ -1,0 +1,21 @@
+<style>
+.keys { background: #f7f8fa; border: 1px solid #d9dce3; border-radius: 8px; padding: 4px 10px; }
+.keys ul { margin: 4px 0; padding-left: 18px; }
+.keys li { margin: 3px 0; font-size: 13px; color: #333a4d; }
+</style>
+<script>
+shortcuts: Vec<String> = vec![
+    "Ctrl+N  —  new note".to_string(),
+    "Ctrl+S  —  save now (autosave runs anyway)".to_string(),
+    "Tab / Shift+Tab  —  move between fields".to_string(),
+    "Escape  —  close this dialog".to_string(),
+    "Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V  —  select and clipboard in the editor".to_string(),
+];
+</script>
+<div class="keys">
+  <ul>
+    {#each self.shortcuts.clone() as item}
+      <li>{item}</li>
+    {/each}
+  </ul>
+</div>

@@ -1,0 +1,11 @@
+[package]
+name = "widgets"
+version = "0.1.0"
+edition = "2024"
+
+# Framework-shipped components, built on the public `ui` API — an
+# ordinary userland crate, not part of the engine. Apps can copy this
+# pattern (or depend on this crate) for their own widgets.
+[dependencies]
+dom = { workspace = true }
+ui = { workspace = true }

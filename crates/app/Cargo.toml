@@ -1,0 +1,21 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+# The build.rs platform: apps use this crate as a build-dependency to
+# generate their boot module (page, components, assets, entry point).
+# With the `run` feature (as a NORMAL dependency), it also provides the
+# platform shell — `app::run(window, config)` owns the winit/wgpu
+# event loop.
+[features]
+run = ["dep:ui", "dep:paint", "dep:paint-wgpu", "dep:winit", "dep:accesskit", "dep:accesskit_winit"]
+
+[dependencies]
+compiler = { path = "../compiler" }
+ui = { path = "../ui", optional = true, features = ["winit"] }
+paint = { path = "../paint", optional = true }
+paint-wgpu = { path = "../paint-wgpu", optional = true }
+winit = { workspace = true, optional = true }
+accesskit = { version = "0.25.2", optional = true }
+accesskit_winit = { version = "0.34.2", optional = true }

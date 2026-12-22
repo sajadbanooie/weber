@@ -1,0 +1,9 @@
+[package]
+name = "ui-iframe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dom = { workspace = true }
+paint = { workspace = true }
+style-core = { workspace = true }

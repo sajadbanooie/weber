@@ -1,0 +1,140 @@
+//! `background-image` gradients emit paint::GradientItem in order.
+
+use ui::Window;
+
+#[test]
+fn linear_gradient_background_emits_gradient_under_border() {
+    let mut window = Window::from_html(
+        r#"<div id="g">x</div>
+        <style>
+          #g { width:100px; height:50px;
+               background-color: #111111;
+               background-image: linear-gradient(to right, red, blue);
+               border: 2px solid green; border-radius: 8px; }
+        </style>"#,
+    );
+    window.set_viewport(800.0, 600.0);
+    window.pump();
+    let scene = window.scene().clone();
+
+    assert_eq!(
+        scene.gradients.len(),
+        1,
+        "one gradient: {:?}",
+        scene.gradients
+    );
+    let g = &scene.gradients[0];
+    assert!((g.width - 100.0).abs() < 0.5 && (g.height - 50.0).abs() < 0.5);
+    assert_eq!(g.radius, [8.0, 8.0, 8.0, 8.0]);
+    assert_eq!(g.stops.len(), 2);
+
+    // The background color rect and border rect still emit.
+    assert!(!scene.rects.is_empty());
+
+    // Order: background rect(s) before the gradient, and the
+    // border-only rect after it (border paints over the image).
+    let order = &scene.order;
+    let grad_pos = order
+        .iter()
+        .position(|(k, _)| *k == paint::ORDER_GRADIENT)
+        .unwrap();
+    let rect_positions: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, _))| *k == paint::ORDER_RECT)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        rect_positions.iter().any(|&i| i < grad_pos),
+        "background before gradient"
+    );
+    assert!(
+        rect_positions.iter().any(|&i| i > grad_pos),
+        "border re-painted after gradient"
+    );
+}
+
+#[test]
+fn no_gradient_without_background_image() {
+    let mut window =
+        Window::from_html(r#"<div style="width:10px;height:10px;background:red"></div>"#);
+    window.set_viewport(800.0, 600.0);
+    window.pump();
+    assert!(window.scene().gradients.is_empty());
+}
+
+#[test]
+fn radial_gradient_kind_passthrough() {
+    let mut window = Window::from_html(
+        r#"<div style="width:100px;height:100px;background-image: radial-gradient(circle at 25% 75%, white, black)"></div>"#,
+    );
+    window.set_viewport(800.0, 600.0);
+    window.pump();
+    let scene = window.scene().clone();
+    assert_eq!(scene.gradients.len(), 1);
+    assert_eq!(
+        scene.gradients[0].kind,
+        paint::GradientKind::Radial {
+            center: [0.25, 0.75]
+        }
+    );
+}
+
+#[test]
+fn filter_color_matrix_propagates_to_scene_rect() {
+    let mut window = Window::from_html(
+        r#"<div style="width:20px;height:20px;background:red;filter:grayscale(1) brightness(2)"></div>"#,
+    );
+    window.set_viewport(800.0, 600.0);
+    window.pump();
+    let scene = window.scene().clone();
+    let r = scene
+        .rects
+        .iter()
+        .find(|r| (r.width - 20.0).abs() < 0.5 && (r.height - 20.0).abs() < 0.5)
+        .expect("background rect");
+    assert_ne!(
+        r.filter_matrix,
+        paint::FILTER_MATRIX_IDENTITY,
+        "filter should produce a non-identity matrix"
+    );
+}
+
+#[test]
+fn filter_blur_expands_rect_and_sets_sdf_band() {
+    let mut window = Window::from_html(
+        r#"<div style="width:20px;height:20px;background:red;margin:10px;filter:blur(3px)"></div>"#,
+    );
+    window.set_viewport(800.0, 600.0);
+    window.pump();
+    let scene = window.scene().clone();
+    // The rect is expanded by the blur radius on each side so the SDF
+    // edge stays aligned with the original box.
+    let r = scene
+        .rects
+        .iter()
+        .find(|r| (r.blur - 3.0).abs() < 0.01)
+        .expect("blurred rect");
+    assert!((r.width - 26.0).abs() < 0.5, "width expanded: {}", r.width);
+    assert!(
+        (r.height - 26.0).abs() < 0.5,
+        "height expanded: {}",
+        r.height
+    );
+}
+
+#[test]
+fn filter_propagates_to_gradient_item() {
+    let mut window = Window::from_html(
+        r#"<div style="width:40px;height:20px;background-image:linear-gradient(red,blue);filter:sepia(1)"></div>"#,
+    );
+    window.set_viewport(800.0, 600.0);
+    window.pump();
+    let scene = window.scene().clone();
+    assert_eq!(scene.gradients.len(), 1);
+    assert_ne!(
+        scene.gradients[0].filter_matrix,
+        paint::FILTER_MATRIX_IDENTITY,
+        "gradient should carry the filter matrix"
+    );
+}

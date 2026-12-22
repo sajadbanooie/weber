@@ -1,0 +1,15 @@
+[package]
+name = "style-stylo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dom = { workspace = true }
+style-core = { workspace = true }
+stylo = "0.23"
+selectors = "0.42"
+cssparser = "0.38"
+style_traits = { version = "0.23", features = ["servo"], package = "stylo_traits" }
+static_prefs = { version = "0.23.0", package = "stylo_static_prefs" }
+web_atoms = "0.3"
+url = "2"

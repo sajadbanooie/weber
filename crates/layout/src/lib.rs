@@ -1,0 +1,2569 @@
+//! Layout: turns the DOM + resolved styles into a tree of
+//! absolutely-positioned [`LayoutBox`]es, using Taffy for block flow,
+//! flexbox, and grid (margins, padding, borders, percentages) and
+//! cosmic-text for inline text. Consecutive inline-level siblings
+//! (text nodes, pure-inline elements, inline-blocks, and inline
+//! replaced elements) form an inline formatting context shaped across
+//! element boundaries, with runs mapping back to their source nodes.
+//! Runs sit on a shared baseline; `vertical-align` shifts them.
+//!
+//! Current limitations, by design:
+//! - flows with atomic boxes / inline glue / vertical shifts use the
+//!   greedy item-based breaker (`shaper::shape_flow`): no cross-item
+//!   kerning, no emergency breaking of overlong words
+//! - inline elements' vertical padding/borders are not painted, and
+//!   inline borders are not painted at all (box-decoration-break)
+//! - an inline-block's baseline is its bottom edge (not its last
+//!   line's baseline); auto-width inline-blocks use max-content
+//!   sizing with text shaped at the containing width
+//! - single writing mode, LTR
+
+pub mod shaper;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use dom::{Document, NodeId};
+use shaper::ShapedText;
+use style_core::{
+    Color, ComputedStyle, Display, FontSpec, Length, Position, Sides, StyleMap, TextAlign,
+};
+use taffy::{AvailableSpace, Dimension, Rect, Size, Style as TaffyStyle, TaffyTree};
+
+/// Scroll state shared between the embedder (wheel events), layout
+/// (offsets children, records content extents), and clamping.
+#[derive(Default)]
+pub struct ScrollState {
+    /// Current scroll offsets per container element.
+    pub offsets: HashMap<NodeId, (f32, f32)>,
+    /// Content extents per container, (width, height) — written
+    /// during extraction, read when clamping new offsets.
+    pub extents: HashMap<NodeId, (f32, f32)>,
+    /// Viewport (page) scroll offset: content shifts by its negative
+    /// at the root origin. The page scrolls when the document
+    /// overflows the viewport, like browsers.
+    pub viewport_offset: (f32, f32),
+    /// Content extent of the whole page (unshifted), written after
+    /// each layout.
+    pub page_extent: (f32, f32),
+}
+
+impl ScrollState {
+    /// Clamp an offset for `node` against the recorded extent and the
+    /// box's own size (fetched from `own_size`).
+    pub fn clamp(&self, node: NodeId, x: f32, y: f32, own: (f32, f32)) -> (f32, f32) {
+        let (ew, eh) = self.extents.get(&node).copied().unwrap_or((0.0, 0.0));
+        let max_x = (ew - own.0).max(0.0);
+        let max_y = (eh - own.1).max(0.0);
+        (x.clamp(0.0, max_x), y.clamp(0.0, max_y))
+    }
+}
+
+/// Intrinsic size lookup for replaced elements (images), supplied by
+/// the embedder: `None` means "no intrinsic size known" (0×0).
+pub type Intrinsics<'a> = dyn Fn(&Document, NodeId) -> Option<(f32, f32)> + 'a;
+
+/// A positioned box ready for painting.
+#[derive(Clone, Debug)]
+pub struct LayoutBox {
+    /// The element this box came from; `None` for anonymous boxes.
+    pub node: Option<NodeId>,
+    /// Set for anonymous inline-formatting-context boxes (the
+    /// taffy leaf's id, keying the Ifc for float-driven reshapes).
+    pub ifc: Option<taffy::NodeId>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub background: Color,
+    pub text: Option<TextRun>,
+    pub children: Vec<LayoutBox>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextRun {
+    /// Source node (hit-testing resolves to the parent element).
+    pub node: NodeId,
+    /// This run's text (a slice of the source node when wrapped).
+    pub content: String,
+    pub color: Color,
+    pub size: f32,
+    /// Font parameters paint must reproduce exactly.
+    pub font: FontSpec,
+    /// Char offset of `content` within the node's (collapsed) text.
+    pub start: usize,
+    /// X of each char boundary relative to the run box's x
+    /// (`carets.len() == content.chars().count() + 1`). Empty when
+    /// the text was not shaped (no width available).
+    pub carets: Vec<f32>,
+}
+
+/// No intrinsic sizes known — replaced elements get 0×0.
+pub fn no_intrinsics(_: &Document, _: NodeId) -> Option<(f32, f32)> {
+    None
+}
+
+/// The natural (max-content) width of a shaped paragraph.
+fn flow_width(text: &ShapedText) -> f32 {
+    text.lines
+        .iter()
+        .flat_map(|l| l.runs.iter())
+        .map(|r| r.x + r.width)
+        .fold(0.0f32, f32::max)
+}
+
+/// Compute the taffy layout, measuring IFC leaves: the leaf reshapes
+/// its paragraph at the width taffy assigns (so text wraps and aligns
+/// against a flex item's or grid cell's used width).
+fn compute_with_measure(
+    tree: &mut TaffyTree<Option<NodeId>>,
+    doc: &Document,
+    styles: &StyleMap,
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+    root: taffy::NodeId,
+    available: Size<AvailableSpace>,
+) {
+    tree.compute_layout_with_measure(
+        root,
+        available,
+        |_known, available, node_id, _ctx, _style| {
+            let Some(ifc) = ifcs.get_mut(&node_id) else {
+                return Size::ZERO; // not an IFC leaf (definite sizes)
+            };
+            let w = match available.width {
+                AvailableSpace::Definite(w) if ifc.wrap => Some(w),
+                AvailableSpace::MinContent if ifc.wrap => Some(0.0),
+                _ => None,
+            };
+            // Intrinsic probes measure the runs themselves, without
+            // offsets introduced by center, right, or justify.
+            let align = match available.width {
+                AvailableSpace::Definite(_) => ifc.align,
+                _ => TextAlign::Left,
+            };
+            let (text, nodes, pseudo) = shape_ifc(&ifc.entries, align, doc, styles, w);
+            let width = match available.width {
+                AvailableSpace::Definite(w) if ifc.wrap => w,
+                // Round up so the assigned width holds the measured glyphs.
+                _ => flow_width(&text).ceil(),
+            };
+            let size = Size {
+                width,
+                height: text.height,
+            };
+            ifc.text = Rc::new(text);
+            ifc.nodes = nodes;
+            ifc.pseudo = pseudo;
+            size
+        },
+    )
+    .expect("taffy layout failed");
+}
+
+/// Run layout and return the positioned box tree in window coordinates.
+pub fn layout_tree(
+    doc: &Document,
+    styles: &StyleMap,
+    viewport: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+) -> LayoutBox {
+    let _ = viewport;
+    let mut tree: TaffyTree<Option<NodeId>> = TaffyTree::new();
+    let mut ifcs: HashMap<taffy::NodeId, Ifc> = HashMap::new();
+    let mut markers: HashMap<NodeId, String> = HashMap::new();
+    let mut floats = Vec::new();
+    let taffy_root = build_node(
+        &mut tree,
+        doc,
+        styles,
+        doc.root(),
+        viewport.0,
+        viewport,
+        intrinsics,
+        scroll,
+        &mut ifcs,
+        &mut markers,
+        &mut floats,
+    );
+
+    compute_with_measure(
+        &mut tree,
+        doc,
+        styles,
+        &mut ifcs,
+        taffy_root,
+        Size {
+            width: AvailableSpace::Definite(viewport.0),
+            height: AvailableSpace::Definite(viewport.1),
+        },
+    );
+
+    let mut root = extract(
+        &tree,
+        doc,
+        styles,
+        &ifcs,
+        &markers,
+        scroll,
+        taffy_root,
+        -scroll.viewport_offset.0,
+        -scroll.viewport_offset.1,
+    );
+    float_pass(&mut root, doc, styles, &mut ifcs, &floats);
+    apply_sticky(&mut root, styles, scroll, viewport);
+    apply_positioning(&mut root, styles, viewport);
+    root
+}
+
+/// The float pass, after taffy positions everything: restack floats
+/// per side at their container's content edge, apply clearance, and
+/// shorten (reshape) line boxes beside them.
+fn float_pass(
+    root: &mut LayoutBox,
+    doc: &Document,
+    styles: &StyleMap,
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+    floats: &[FloatEntry],
+) {
+    // ---- (1) restack -----------------------------------------------------
+    #[derive(Clone, Copy)]
+    struct Placed {
+        node: NodeId,
+        container: NodeId,
+        side: style_core::Float,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    }
+    let mut placed: Vec<Placed> = Vec::new();
+    for f in floats {
+        let Some(cbox) = find_box(root, f.container).cloned() else {
+            continue;
+        };
+        let cst = styles.get(f.container).cloned().unwrap_or_default();
+        let content_left = cbox.x
+            + cst.border_width.left
+            + cst.padding.left.resolve(cbox.width, cst.font_size, 0.0);
+        let content_right = cbox.x + cbox.width
+            - cst.border_width.right
+            - cst.padding.right.resolve(cbox.width, cst.font_size, 0.0);
+        let content_top =
+            cbox.y + cst.border_width.top + cst.padding.top.resolve(cbox.width, cst.font_size, 0.0);
+        let Some(fbox) = find_box(root, f.node).cloned() else {
+            continue;
+        };
+        let stack_y: f32 = placed
+            .iter()
+            .filter(|p| p.container == f.container && p.side == f.side)
+            .map(|p| p.y + p.h)
+            .fold(0.0, f32::max);
+        let x = match f.side {
+            style_core::Float::Left => content_left,
+            style_core::Float::Right => content_right - fbox.width,
+            style_core::Float::None => continue,
+        };
+        let y = content_top + stack_y;
+        if let Some(b) = find_box_mut(root, f.node) {
+            let (dx, dy) = (x - b.x, y - b.y);
+            shift_box(b, dx, dy);
+        }
+        placed.push(Placed {
+            node: f.node,
+            container: f.container,
+            side: f.side,
+            x,
+            y,
+            w: fbox.width,
+            h: fbox.height,
+        });
+    }
+
+    // ---- (2) clearance ---------------------------------------------------
+    fn is_ancestor(doc: &Document, anc: NodeId, mut node: NodeId) -> bool {
+        while let Some(p) = doc.flat_parent(node) {
+            if p == anc {
+                return true;
+            }
+            node = p;
+        }
+        false
+    }
+    fn apply_clearance(lb: &mut LayoutBox, doc: &Document, styles: &StyleMap, placed: &[Placed]) {
+        if let Some(n) = lb.node {
+            let clear = styles.get(n).map(|s| s.clear).unwrap_or_default();
+            if clear != style_core::Clear::None {
+                let shift = placed
+                    .iter()
+                    .filter(|p| {
+                        (clear == style_core::Clear::Both
+                            || (clear == style_core::Clear::Left
+                                && p.side == style_core::Float::Left)
+                            || (clear == style_core::Clear::Right
+                                && p.side == style_core::Float::Right))
+                            && is_ancestor(doc, p.container, n)
+                    })
+                    .map(|p| p.y + p.h - lb.y)
+                    .fold(0.0f32, f32::max);
+                if shift > 0.0 {
+                    shift_box(lb, 0.0, shift);
+                }
+            }
+        }
+        for c in &mut lb.children {
+            apply_clearance(c, doc, styles, placed);
+        }
+    }
+    apply_clearance(root, doc, styles, &placed);
+
+    // ---- (3) line shortening ----------------------------------------------
+    fn shorten_ifcs(
+        lb: &mut LayoutBox,
+        doc: &Document,
+        styles: &StyleMap,
+        ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+        placed: &[Placed],
+    ) {
+        for c in &mut lb.children {
+            shorten_ifcs(c, doc, styles, ifcs, placed);
+        }
+        let Some(ifc_id) = lb.ifc else { return };
+        let (bx, by, bw, bh) = (lb.x, lb.y, lb.width, lb.height);
+        let mut intr_l = 0.0f32;
+        let mut intr_r = 0.0f32;
+        // The IFC's containing element, from its first entry (a
+        // cloned atom template's inner IFC may not be in the map).
+        let Some(ifc_ref) = ifcs.get(&ifc_id) else {
+            return;
+        };
+        let ifc_node = ifc_ref.entries.iter().find_map(|e| match e {
+            FlowEntry::Text(n, ..) => Some(*n),
+            FlowEntry::PseudoText { node, .. } => Some(*node),
+            FlowEntry::Atom { node, .. } => Some(*node),
+            FlowEntry::Glue(_) => None,
+        });
+        let Some(ifc_node) = ifc_node else { return };
+        let Some(ifc_el) = doc.parent(ifc_node) else {
+            return;
+        };
+        for p in placed {
+            // Band overlap between the float and this line flow.
+            if by >= p.y + p.h || by + bh <= p.y {
+                continue;
+            }
+            // A float never shortens its own content.
+            if p.node == ifc_el || is_ancestor(doc, p.node, ifc_el) {
+                continue;
+            }
+            if p.container != ifc_el && !is_ancestor(doc, p.container, ifc_el) {
+                continue;
+            }
+            match p.side {
+                style_core::Float::Left => {
+                    intr_l = intr_l.max((p.x + p.w - bx).min(bw).max(0.0));
+                }
+                style_core::Float::Right => {
+                    intr_r = intr_r.max((bx + bw - p.x).min(bw).max(0.0));
+                }
+                style_core::Float::None => {}
+            }
+        }
+        if intr_l <= 0.0 && intr_r <= 0.0 {
+            return;
+        }
+        let new_w = (bw - intr_l - intr_r).max(0.0);
+        let ifc = ifcs.get_mut(&ifc_id).expect("ifc");
+        let (text, nodes, pseudo) = shape_ifc(&ifc.entries, ifc.align, doc, styles, Some(new_w));
+        ifc.text = std::rc::Rc::new(text);
+        ifc.nodes = nodes;
+        ifc.pseudo = pseudo;
+        lb.x += intr_l;
+        lb.width = new_w;
+        lb.children = ifc_children(ifc, doc, styles, lb.x, lb.y);
+    }
+    shorten_ifcs(root, doc, styles, ifcs, &placed);
+}
+
+fn find_box<'a>(lb: &'a LayoutBox, node: NodeId) -> Option<&'a LayoutBox> {
+    if lb.node == Some(node) {
+        return Some(lb);
+    }
+    lb.children.iter().find_map(|c| find_box(c, node))
+}
+
+fn find_box_mut<'a>(lb: &'a mut LayoutBox, node: NodeId) -> Option<&'a mut LayoutBox> {
+    if lb.node == Some(node) {
+        return Some(lb);
+    }
+    for c in &mut lb.children {
+        if let Some(b) = find_box_mut(c, node) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// Sticky positioning (top-inset v1): a sticky box flows normally
+/// until its top edge would cross its scroll container's content top
+/// + inset, then sticks — clamped so it never leaves the container's
+/// bottom edge. Page-level stickiness uses the viewport. Re-evaluates
+/// per relayout, so scrolling animates the stick for free.
+fn apply_sticky(lb: &mut LayoutBox, styles: &StyleMap, scroll: &ScrollState, viewport: (f32, f32)) {
+    fn walk(
+        lb: &mut LayoutBox,
+        styles: &StyleMap,
+        scroll: &ScrollState,
+        viewport: (f32, f32),
+        // Nearest clipping ancestor's content rect and the page's
+        // visible top, in absolute coordinates.
+        container: Option<(f32, f32, f32)>, // (content_top, content_bottom, viewport_top)
+        page_top: f32,
+    ) {
+        let mut container = container;
+        if let Some(n) = lb.node {
+            if let Some(st) = styles.get(n) {
+                // A clipping container becomes the sticky context for
+                // its descendants.
+                if st.overflow.x.clips() || st.overflow.y.clips() {
+                    let b = st.border_width;
+                    let pad_top = st.padding.top.resolve(lb.width, st.font_size, 0.0);
+                    let pad_bottom = st.padding.bottom.resolve(lb.width, st.font_size, 0.0);
+                    container = Some((
+                        lb.y + b.top + pad_top,
+                        lb.y + lb.height - b.bottom - pad_bottom,
+                        lb.y + b.top + pad_top,
+                    ));
+                }
+                if st.position == style_core::Position::Sticky && !st.inset.top.is_auto() {
+                    let t = st.inset.top.resolve(lb.height, st.font_size, 0.0);
+                    let (top_limit, bottom_limit) = match container {
+                        Some((ct, cb, _)) => (ct + t, cb),
+                        None => (page_top + t, page_top + viewport.1),
+                    };
+                    if lb.y < top_limit {
+                        let new_y = top_limit.min(bottom_limit - lb.height).max(lb.y);
+                        if new_y > lb.y {
+                            shift_box(lb, 0.0, new_y - lb.y);
+                        }
+                    }
+                }
+            }
+        }
+        for c in &mut lb.children {
+            walk(c, styles, scroll, viewport, container, page_top);
+        }
+    }
+    walk(lb, styles, scroll, viewport, None, scroll.viewport_offset.1);
+}
+
+/// Post-pass: relative offsets, fixed viewport coordinates, and
+/// z-index paint ordering. (Absolute geometry is Taffy's.)
+fn apply_positioning(lb: &mut LayoutBox, styles: &StyleMap, viewport: (f32, f32)) {
+    for child in &mut lb.children {
+        apply_positioning(child, styles, viewport);
+    }
+    let Some(style) = lb.node.and_then(|n| styles.get(n)) else {
+        return;
+    };
+    match style.position {
+        Position::Relative => {
+            let font = style.font_size;
+            let dx = match (style.inset.left.is_auto(), style.inset.right.is_auto()) {
+                (false, _) => style.inset.left.resolve(lb.width, font, 0.0),
+                (true, false) => -style.inset.right.resolve(lb.width, font, 0.0),
+                (true, true) => 0.0,
+            };
+            let dy = match (style.inset.top.is_auto(), style.inset.bottom.is_auto()) {
+                (false, _) => style.inset.top.resolve(lb.height, font, 0.0),
+                (true, false) => -style.inset.bottom.resolve(lb.height, font, 0.0),
+                (true, true) => 0.0,
+            };
+            shift_box(lb, dx, dy);
+        }
+        Position::Fixed => {
+            let font = style.font_size;
+            // Moving a fixed box must carry its in-flow children with
+            // it. Children were laid out inside the box's pre-adjust
+            // position; shift the whole subtree, don't just reset
+            // this node's x/y (or contents land at stale absolute
+            // coordinates while the box itself moves).
+            let mut dx = 0.0;
+            let mut dy = 0.0;
+            if !style.inset.left.is_auto() || !style.inset.right.is_auto() {
+                let new_x = if !style.inset.left.is_auto() {
+                    style.inset.left.resolve(viewport.0, font, 0.0)
+                } else {
+                    viewport.0 - style.inset.right.resolve(viewport.0, font, 0.0) - lb.width
+                };
+                dx = new_x - lb.x;
+            }
+            if !style.inset.top.is_auto() || !style.inset.bottom.is_auto() {
+                let new_y = if !style.inset.top.is_auto() {
+                    style.inset.top.resolve(viewport.1, font, 0.0)
+                } else {
+                    viewport.1 - style.inset.bottom.resolve(viewport.1, font, 0.0) - lb.height
+                };
+                dy = new_y - lb.y;
+            }
+            shift_box(lb, dx, dy);
+        }
+        _ => {}
+    }
+    // Stacking: stable sort children by z-index (auto = 0).
+    lb.children.sort_by_key(|c| {
+        c.node
+            .and_then(|n| styles.get(n))
+            .and_then(|st| st.z_index)
+            .unwrap_or(0)
+    });
+}
+
+/// The line/run children of an IFC box, positioned from the shaped
+/// text at the box's (x, y). Shared by `extract` and the float
+/// pass's reshape.
+fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) -> Vec<LayoutBox> {
+    let text = ifc.text.clone();
+    let mut children = Vec::new();
+    for line in &text.lines {
+        for run in &line.runs {
+            // Atomic inline boxes: place the pre-laid-out template
+            // with its bottom edge on the (shifted) baseline.
+            if let Some(ai) = run.atom {
+                let mut b = ifc.atoms[ai].clone();
+                let dy = y + line.baseline - run.vshift - b.height;
+                shift_box(&mut b, x + run.x, dy);
+                children.push(b);
+                continue;
+            }
+            let node = ifc.nodes[run.span];
+            let (color, size, font) = if let Some(ps) = &ifc.pseudo[run.span] {
+                // Pseudo-element content carries its own style.
+                (ps.color, ps.size, ps.font.clone())
+            } else {
+                doc.parent(node).and_then(|p| styles.get(p)).map_or(
+                    (Color::BLACK, 16.0, FontSpec::default()),
+                    |s| {
+                        (
+                            s.color,
+                            s.font_size,
+                            FontSpec {
+                                family: s.font_family.clone(),
+                                weight: s.font_weight,
+                                line_height: s.line_height,
+                                italic: s.font_style == style_core::FontStyle::Italic,
+                                letter_spacing: s.letter_spacing.unwrap_or(0.0),
+                                word_spacing: s.word_spacing.unwrap_or(0.0),
+                            },
+                        )
+                    },
+                )
+            };
+            let lh = font.line_height.unwrap_or(size * 1.2);
+            // The run's leaded box: baseline offset within it.
+            let baseline_in_run = (lh - (run.ascent + run.descent)) / 2.0 + run.ascent;
+            let run_top = line.baseline - run.vshift - baseline_in_run;
+            children.push(LayoutBox {
+                node: Some(node),
+                ifc: None,
+                x: x + run.x,
+                y: y + run_top,
+                width: run.width,
+                height: lh,
+                background: Color::TRANSPARENT,
+                text: Some(TextRun {
+                    node,
+                    content: run.content.clone(),
+                    color,
+                    size,
+                    font,
+                    start: run.start,
+                    // Relative to the run box's own x.
+                    carets: run.carets.iter().map(|c| c - run.x).collect(),
+                }),
+                children: Vec::new(),
+            });
+        }
+    }
+    children
+}
+
+fn shift_box(lb: &mut LayoutBox, dx: f32, dy: f32) {
+    lb.x += dx;
+    lb.y += dy;
+    for child in &mut lb.children {
+        shift_box(child, dx, dy);
+    }
+}
+
+/// An inline formatting context. The paragraph is (re)shaped at
+/// measure time — Taffy assigns the width (flex items, grid cells) —
+/// so the Ifc keeps the source entries and reshapes on demand.
+struct Ifc {
+    /// The current shaping and its span→node map.
+    text: Rc<ShapedText>,
+    nodes: Vec<NodeId>,
+    atoms: Vec<LayoutBox>,
+    /// The flow source (owned), for reshaping at measure time.
+    entries: Vec<FlowEntry>,
+    align: TextAlign,
+    /// False for `white-space: nowrap` / `pre`: shape at max-content
+    /// whatever width taffy assigns (overflow instead of wrapping).
+    wrap: bool,
+    /// Pseudo-element style overrides, parallel to `nodes`.
+    pseudo: Vec<Option<PseudoStyle>>,
+}
+
+/// A floated box registered during the build; restacked and
+/// shortened-around by the post-layout float pass.
+#[derive(Clone, Debug)]
+struct FloatEntry {
+    node: NodeId,
+    side: style_core::Float,
+    /// The containing element (the float's parent; containing block
+    /// per the engine's documented deviation).
+    container: NodeId,
+}
+
+/// The rightmost content edge of a laid-out subtree (for floats'
+/// shrink-to-fit probe): text runs and intrinsic leaves count;
+/// container boxes (which stretch to the available width) don't.
+fn content_right(lb: &LayoutBox) -> f32 {
+    if lb.text.is_some() {
+        return lb.x + lb.width;
+    }
+    if lb.children.is_empty() {
+        return lb.x + lb.width; // replaced/intrinsic leaf
+    }
+    lb.children
+        .iter()
+        .map(content_right)
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// The generated text of a pseudo-element style, if any
+/// (`content: <items>`; `attr()` resolves against the host).
+fn generated_content(style: &ComputedStyle, doc: &Document, host: NodeId) -> Option<String> {
+    let style_core::ContentValue::Items(items) = &style.content else {
+        return None;
+    };
+    let mut out = String::new();
+    for item in items {
+        match item {
+            style_core::ContentItem::Str(t) => out.push_str(t),
+            style_core::ContentItem::Attr(name) => {
+                if let Some(v) = doc.element(host).and_then(|el| el.attr(name)) {
+                    out.push_str(v);
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The pseudo-element's pre-resolved text style.
+fn pseudo_style_of(style: &ComputedStyle) -> PseudoStyle {
+    PseudoStyle {
+        size: style.font_size,
+        font: FontSpec {
+            family: style.font_family.clone(),
+            weight: style.font_weight,
+            line_height: style.line_height,
+            italic: style.font_style == style_core::FontStyle::Italic,
+            letter_spacing: style.letter_spacing.unwrap_or(0.0),
+            word_spacing: style.word_spacing.unwrap_or(0.0),
+        },
+        color: style.color,
+    }
+}
+
+/// The `::before`/`::after` entries a host generates (empty for
+/// non-pseudo hosts).
+fn pseudo_entries(
+    doc: &Document,
+    styles: &StyleMap,
+    host: NodeId,
+    after: bool,
+) -> Option<FlowEntry> {
+    let pseudo = styles.pseudo(host)?;
+    let style = if after {
+        pseudo.after.as_ref()
+    } else {
+        pseudo.before.as_ref()
+    }?;
+    let text = generated_content(style, doc, host)?;
+    Some(FlowEntry::PseudoText {
+        node: host,
+        text,
+        vshift: shaper::VShift::Fixed(0.0),
+        resolved: pseudo_style_of(style),
+    })
+}
+
+/// Build taffy children for a list of DOM child nodes.
+#[allow(clippy::too_many_arguments)]
+fn build_list(
+    tree: &mut TaffyTree<Option<NodeId>>,
+    doc: &Document,
+    styles: &StyleMap,
+    parent_style: Option<&ComputedStyle>,
+    // The element these children belong to (drives ::before/::after
+    // injection); None for synthesized child lists.
+    host: Option<NodeId>,
+    kids: &[NodeId],
+    content: f32,
+    vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+    markers: &mut HashMap<NodeId, String>,
+    floats: &mut Vec<FloatEntry>,
+) -> Vec<taffy::NodeId> {
+    let pruned = |node: NodeId| {
+        doc.is_element(node) && styles.get(node).is_some_and(|s| s.display == Display::None)
+    };
+    let mut out = Vec::new();
+    // Pseudo-element content joins the nearest inline flow:
+    // `::before` opens it, `::after` closes the last one.
+    let prefix = host.and_then(|h| pseudo_entries(doc, styles, h, false));
+    let suffix = host.and_then(|h| pseudo_entries(doc, styles, h, true));
+    let mut pending_ifc: Option<(Vec<FlowEntry>, Vec<LayoutBox>)> =
+        prefix.map(|p| (vec![p], Vec::new()));
+    // css-flexbox-1 §4: every child of a flex or grid container is
+    // a flex/grid ITEM (blockified) — contiguous text wraps into one
+    // anonymous item instead of joining an inline flow.
+    let blockified =
+        parent_style.is_some_and(|s| matches!(s.display, Display::Flex | Display::Grid));
+    let mut i = 0;
+    while i < kids.len() {
+        let child = kids[i];
+        // display:none generates no box and does NOT break the flow.
+        if pruned(child) {
+            i += 1;
+            continue;
+        }
+        if blockified {
+            let is_text = matches!(doc.kind(child), dom::NodeKind::Text(_));
+            if !is_text {
+                // A real item: the pseudo-prefix flushes first.
+                if let Some((entries, atoms)) = pending_ifc.take() {
+                    let entries = collapse_flow(entries, doc, styles);
+                    out.push(ifc_leaf(
+                        tree,
+                        doc,
+                        styles,
+                        parent_style,
+                        entries,
+                        atoms,
+                        content,
+                        vp,
+                        ifcs,
+                    ));
+                }
+                out.push(build_node(
+                    tree, doc, styles, child, content, vp, intrinsics, scroll, ifcs, markers,
+                    floats,
+                ));
+                i += 1;
+                continue;
+            }
+            // Contiguous text: one anonymous flex item (an IFC of
+            // its own, so text shapes/carets work).
+            let (mut entries, mut atoms) = pending_ifc.take().unwrap_or_default();
+            while i < kids.len()
+                && !pruned(kids[i])
+                && matches!(doc.kind(kids[i]), dom::NodeKind::Text(_))
+            {
+                collect_flow(
+                    doc,
+                    styles,
+                    kids[i],
+                    shaper::VShift::Fixed(0.0),
+                    content,
+                    vp,
+                    intrinsics,
+                    scroll,
+                    &mut atoms,
+                    &mut entries,
+                );
+                i += 1;
+            }
+            let entries = collapse_flow(entries, doc, styles);
+            // Whitespace-only runs between items are removed
+            // entirely (they make no anonymous item).
+            let all_ws = entries.iter().all(|e| match e {
+                FlowEntry::Text(_, t, _) => t.trim().is_empty(),
+                FlowEntry::PseudoText { text, .. } => text.trim().is_empty(),
+                _ => false,
+            });
+            if !all_ws {
+                out.push(ifc_leaf(
+                    tree,
+                    doc,
+                    styles,
+                    parent_style,
+                    entries,
+                    atoms,
+                    content,
+                    vp,
+                    ifcs,
+                ));
+            }
+            continue;
+        }
+        if is_inline_level(doc, styles, child) {
+            // The maximal run of inline-level siblings forms one
+            // paragraph (an inline formatting context).
+            let (mut entries, mut atoms) = pending_ifc.take().unwrap_or_default();
+            while i < kids.len() && !pruned(kids[i]) && is_inline_level(doc, styles, kids[i]) {
+                collect_flow(
+                    doc,
+                    styles,
+                    kids[i],
+                    shaper::VShift::Fixed(0.0),
+                    content,
+                    vp,
+                    intrinsics,
+                    scroll,
+                    &mut atoms,
+                    &mut entries,
+                );
+                i += 1;
+            }
+            pending_ifc = Some((entries, atoms));
+            continue;
+        }
+        // Block-level child: flush the pending inline flow first.
+        if let Some((entries, atoms)) = pending_ifc.take() {
+            let entries = collapse_flow(entries, doc, styles);
+            out.push(ifc_leaf(
+                tree,
+                doc,
+                styles,
+                parent_style,
+                entries,
+                atoms,
+                content,
+                vp,
+                ifcs,
+            ));
+        }
+        let float = styles.get(child).map(|s| s.float).unwrap_or_default();
+        if float != style_core::Float::None {
+            // Out of flow: absolute against the container's content
+            // corner; the post pass stacks it and shortens text
+            // around it. Width: shrink-to-fit via a max-content
+            // probe (CSS width wins when specified).
+            let container = host.unwrap_or_else(|| doc.root());
+            let css_w = styles.get(child).map(|s| s.width.clone());
+            let taffy_child = build_node(
+                tree, doc, styles, child, content, vp, intrinsics, scroll, ifcs, markers, floats,
+            );
+            let w = match css_w {
+                Some(l) if !l.is_auto() => l.resolve_viewport(
+                    content,
+                    styles.get(child).map_or(16.0, |s| s.font_size),
+                    content,
+                    vp,
+                ),
+                _ => {
+                    // Probe at max-content in a scratch tree.
+                    let mut scratch: TaffyTree<Option<NodeId>> = TaffyTree::new();
+                    let mut ifcs2: HashMap<taffy::NodeId, Ifc> = HashMap::new();
+                    let mut floats2 = Vec::new();
+                    let probe_root = build_node(
+                        &mut scratch,
+                        doc,
+                        styles,
+                        child,
+                        16384.0,
+                        vp,
+                        intrinsics,
+                        scroll,
+                        &mut ifcs2,
+                        markers,
+                        &mut floats2,
+                    );
+                    compute_with_measure(
+                        &mut scratch,
+                        doc,
+                        styles,
+                        &mut ifcs2,
+                        probe_root,
+                        Size {
+                            width: AvailableSpace::Definite(16384.0),
+                            height: AvailableSpace::MaxContent,
+                        },
+                    );
+                    let probe = extract(
+                        &scratch, doc, styles, &ifcs2, markers, scroll, probe_root, 0.0, 0.0,
+                    );
+                    // Shrink-to-fit includes the box's own padding
+                    // and borders around its content edge.
+                    let fs = styles.get(child).cloned().unwrap_or_default();
+                    let frame = fs.padding.left.resolve(content, fs.font_size, 0.0)
+                        + fs.padding.right.resolve(content, fs.font_size, 0.0)
+                        + fs.border_width.left
+                        + fs.border_width.right;
+                    (content_right(&probe) + frame).min(content)
+                }
+            };
+            let mut st = tree.style(taffy_child).expect("style").clone();
+            st.position = taffy::Position::Absolute;
+            st.size.width = Dimension::Length(w);
+            let zero = taffy::LengthPercentageAuto::Length(0.0);
+            st.inset = match float {
+                style_core::Float::Left => taffy::Rect {
+                    left: zero,
+                    right: taffy::LengthPercentageAuto::Auto,
+                    top: zero,
+                    bottom: taffy::LengthPercentageAuto::Auto,
+                },
+                style_core::Float::Right => taffy::Rect {
+                    left: taffy::LengthPercentageAuto::Auto,
+                    right: zero,
+                    top: zero,
+                    bottom: taffy::LengthPercentageAuto::Auto,
+                },
+                style_core::Float::None => unreachable!(),
+            };
+            tree.set_style(taffy_child, st).expect("set float style");
+            floats.push(FloatEntry {
+                node: child,
+                side: float,
+                container,
+            });
+            out.push(taffy_child);
+            i += 1;
+            continue;
+        }
+        out.push(build_node(
+            tree, doc, styles, child, content, vp, intrinsics, scroll, ifcs, markers, floats,
+        ));
+        i += 1;
+    }
+    // The closing flow gets `::after` content appended.
+    let (mut entries, atoms) = pending_ifc.take().unwrap_or_default();
+    if let Some(s) = suffix {
+        entries.push(s);
+    }
+    if !entries.is_empty() || !atoms.is_empty() {
+        let entries = collapse_flow(entries, doc, styles);
+        out.push(ifc_leaf(
+            tree,
+            doc,
+            styles,
+            parent_style,
+            entries,
+            atoms,
+            content,
+            vp,
+            ifcs,
+        ));
+    }
+    if blockified {
+        // Sort boxes after collecting anonymous text items so that
+        // text grouping and ties still follow DOM order.
+        out.sort_by_key(|&child| {
+            tree.get_node_context(child)
+                .and_then(|node| *node)
+                .and_then(|node| styles.get(node))
+                .filter(|style| !matches!(style.position, Position::Absolute | Position::Fixed))
+                .map_or(0, |style| style.order)
+        });
+    }
+    out
+}
+
+/// Can this node join an inline flow? Text nodes; `display: inline`
+/// elements whose descendants are all inline-level; `inline-block`
+/// elements and inline replaced elements (atomic — they join as
+/// single objects and are not descended).
+fn is_inline_level(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
+    match doc.kind(node) {
+        dom::NodeKind::Text(_) => true,
+        dom::NodeKind::Element(_) => {
+            let Some(st) = styles.get(node) else {
+                return false;
+            };
+            match st.display {
+                Display::InlineBlock => true,
+                Display::Inline if is_replaced(doc, node) => true,
+                Display::Inline => doc
+                    .children(node)
+                    .iter()
+                    .all(|&c| is_inline_level(doc, styles, c)),
+                _ => false,
+            }
+        }
+        dom::NodeKind::Document | dom::NodeKind::ShadowRoot => false,
+    }
+}
+
+/// A pre-resolved text style (pseudo-element content carries its
+/// own — the pseudo style, not the host's).
+#[derive(Clone)]
+struct PseudoStyle {
+    size: f32,
+    font: FontSpec,
+    color: Color,
+}
+
+/// One entry of an inline flow before shaping.
+#[derive(Clone)]
+enum FlowEntry {
+    /// A text node's raw (pre-collapse) text and its vertical shift.
+    Text(NodeId, String, shaper::VShift),
+    /// Generated pseudo-element content (::before/::after): text plus
+    /// its pseudo-resolved style. The node is the HOST (hit-testing
+    /// and clicks resolve to it).
+    PseudoText {
+        node: NodeId,
+        text: String,
+        vshift: shaper::VShift,
+        resolved: PseudoStyle,
+    },
+    /// Zero-content spacing: an inline element's horizontal
+    /// padding/border/margin at its fragment edge.
+    Glue(f32),
+    /// An atomic inline box (inline-block or replaced element).
+    Atom {
+        node: NodeId,
+        width: f32,
+        height: f32,
+        vshift: shaper::VShift,
+    },
+}
+
+/// Resolve a `vertical-align` style to the shaper's shift kind.
+/// Lengths resolve against the element's own line-height (the CSS
+/// percentage base).
+fn vshift_of(s: &ComputedStyle, vp: (f32, f32)) -> shaper::VShift {
+    use style_core::VerticalAlign as V;
+    match &s.vertical_align {
+        V::Baseline => shaper::VShift::Fixed(0.0),
+        V::Sub => shaper::VShift::Sub,
+        V::Super => shaper::VShift::Super,
+        V::TextTop => shaper::VShift::TextTop,
+        V::TextBottom => shaper::VShift::TextBottom,
+        V::Middle => shaper::VShift::Middle,
+        V::Top => shaper::VShift::Top,
+        V::Bottom => shaper::VShift::Bottom,
+        V::Length(l) => {
+            let lh = s.line_height.unwrap_or(s.font_size * 1.2);
+            shaper::VShift::Fixed(l.resolve_viewport(lh, s.font_size, 0.0, vp))
+        }
+    }
+}
+
+/// Flatten an inline-level subtree into flow entries, threading the
+/// current vertical shift. Atoms are sized here (their layout is
+/// computed once, up front); glue entries carry an inline element's
+/// horizontal box metrics at its fragment edges.
+#[allow(clippy::too_many_arguments)]
+fn collect_flow(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    vshift: shaper::VShift,
+    avail: f32,
+    vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+    atoms: &mut Vec<LayoutBox>,
+    out: &mut Vec<FlowEntry>,
+) {
+    match doc.kind(node) {
+        dom::NodeKind::Text(t) => out.push(FlowEntry::Text(node, t.clone(), vshift)),
+        dom::NodeKind::Element(_) => {
+            let Some(st) = styles.get(node) else { return };
+            if st.display == Display::None {
+                return;
+            }
+            let vshift = if st.vertical_align == style_core::VerticalAlign::Baseline {
+                vshift
+            } else {
+                vshift_of(st, vp)
+            };
+            // Atomic inline boxes: inline-block and replaced elements.
+            if st.display == Display::InlineBlock || is_replaced(doc, node) {
+                let (w, h, template) =
+                    atom_layout(doc, styles, node, avail, vp, intrinsics, scroll);
+                let m = |l: &Length| l.resolve_viewport(avail, st.font_size, 0.0, vp);
+                let ml = m(&st.margin.left);
+                let mr = m(&st.margin.right);
+                if ml > 0.0 {
+                    out.push(FlowEntry::Glue(ml));
+                }
+                atoms.push(template);
+                out.push(FlowEntry::Atom {
+                    node,
+                    width: w,
+                    height: h,
+                    vshift,
+                });
+                if mr > 0.0 {
+                    out.push(FlowEntry::Glue(mr));
+                }
+                return;
+            }
+            // display: inline — horizontal box metrics become glue at
+            // the element's fragment edges.
+            let m = |l: &Length, b: f32| l.resolve_viewport(avail, st.font_size, 0.0, vp) + b;
+            let left = m(&st.padding.left, st.border_width.left) + m(&st.margin.left, 0.0);
+            let right = m(&st.padding.right, st.border_width.right) + m(&st.margin.right, 0.0);
+            if left > 0.0 {
+                out.push(FlowEntry::Glue(left));
+            }
+            for &c in doc.children(node) {
+                collect_flow(
+                    doc, styles, c, vshift, avail, vp, intrinsics, scroll, atoms, out,
+                );
+            }
+            if right > 0.0 {
+                out.push(FlowEntry::Glue(right));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Size an atomic inline box and build its origin-relative box
+/// template: replaced elements from intrinsic/CSS dimensions;
+/// inline-blocks by laying out their subtree (explicit width or
+/// shrink-to-fit via max-content).
+fn atom_layout(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    avail: f32,
+    vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+) -> (f32, f32, LayoutBox) {
+    let default = ComputedStyle::default();
+    let st = styles.get(node).unwrap_or(&default);
+    if is_replaced(doc, node) {
+        let intrinsic = intrinsics(doc, node).unwrap_or((0.0, 0.0));
+        let w = st
+            .width
+            .resolve_viewport(avail, st.font_size, intrinsic.0, vp);
+        let h = st
+            .height
+            .resolve_viewport(avail, st.font_size, intrinsic.1, vp);
+        let template = LayoutBox {
+            node: Some(node),
+            ifc: None,
+            x: 0.0,
+            y: 0.0,
+            width: w,
+            height: h,
+            background: Color::TRANSPARENT,
+            text: None,
+            children: Vec::new(),
+        };
+        return (w, h, template);
+    }
+    // inline-block: lay out the subtree in its own tree. Auto width
+    // shrink-to-fits via max-content (the IFC leaves inside shape at
+    // the containing width — a documented approximation).
+    let mut tree: TaffyTree<Option<NodeId>> = TaffyTree::new();
+    let mut ifcs: HashMap<taffy::NodeId, Ifc> = HashMap::new();
+    let mut markers: HashMap<NodeId, String> = HashMap::new();
+    let mut floats = Vec::new();
+    let root = build_node(
+        &mut tree,
+        doc,
+        styles,
+        node,
+        avail,
+        vp,
+        intrinsics,
+        scroll,
+        &mut ifcs,
+        &mut markers,
+        &mut floats,
+    );
+    let w_avail = match &st.width {
+        Length::Auto => AvailableSpace::MaxContent,
+        l => AvailableSpace::Definite(l.resolve_viewport(avail, st.font_size, avail, vp)),
+    };
+    let h_avail = match &st.height {
+        Length::Auto => AvailableSpace::MaxContent,
+        l => AvailableSpace::Definite(l.resolve_viewport(avail, st.font_size, avail, vp)),
+    };
+    compute_with_measure(
+        &mut tree,
+        doc,
+        styles,
+        &mut ifcs,
+        root,
+        Size {
+            width: w_avail,
+            height: h_avail,
+        },
+    );
+    let mut template = extract(&tree, doc, styles, &ifcs, &markers, scroll, root, 0.0, 0.0);
+    apply_positioning(&mut template, styles, vp);
+    let (w, h) = (template.width, template.height);
+    (w, h, template)
+}
+
+/// Collapse whitespace across a flow entry stream: runs of whitespace
+/// become one space, the stream's leading/trailing space drops, and
+/// state carries over text-entry boundaries. Atoms are content (a
+/// pending space before one survives, attached to the preceding text);
+/// glue is transparent to whitespace. `white-space` is honored per
+/// text entry (the parent's mode): `pre`/`pre-wrap` preserve,
+/// `pre-line` preserves only newlines.
+fn collapse_flow(entries: Vec<FlowEntry>, doc: &Document, styles: &StyleMap) -> Vec<FlowEntry> {
+    let mode_of = |node: NodeId| {
+        doc.parent(node)
+            .and_then(|p| styles.get(p))
+            .map(|s| s.white_space)
+            .unwrap_or_default()
+    };
+    let mut out: Vec<FlowEntry> = Vec::new();
+    let mut pending_space = false;
+    let mut emitted_any = false;
+    for e in entries {
+        match e {
+            FlowEntry::PseudoText {
+                node,
+                text,
+                vshift,
+                resolved,
+            } if matches!(
+                mode_of(node),
+                style_core::WhiteSpace::Pre | style_core::WhiteSpace::PreWrap
+            ) =>
+            {
+                out.push(FlowEntry::PseudoText {
+                    node,
+                    text,
+                    vshift,
+                    resolved,
+                });
+                emitted_any = true;
+            }
+            FlowEntry::PseudoText {
+                node,
+                text,
+                vshift,
+                resolved,
+            } if mode_of(node) == style_core::WhiteSpace::PreLine => {
+                let text = collapse_preline(&text);
+                if !text.is_empty() {
+                    out.push(FlowEntry::PseudoText {
+                        node,
+                        text,
+                        vshift,
+                        resolved,
+                    });
+                    emitted_any = true;
+                }
+            }
+            FlowEntry::PseudoText {
+                node,
+                text: raw,
+                vshift,
+                resolved,
+            } => {
+                // Same collapse as ordinary text, inside the shared
+                // pending-space state machine (so a trailing pseudo
+                // space separates it from what follows).
+                let mut buf = String::new();
+                for c in raw.chars() {
+                    if c.is_whitespace() {
+                        pending_space = emitted_any || !buf.is_empty();
+                    } else {
+                        if pending_space {
+                            buf.push(' ');
+                            pending_space = false;
+                        }
+                        buf.push(c);
+                        emitted_any = true;
+                    }
+                }
+                if !buf.is_empty() {
+                    out.push(FlowEntry::PseudoText {
+                        node,
+                        text: buf,
+                        vshift,
+                        resolved,
+                    });
+                } else if pending_space {
+                    out.push(FlowEntry::PseudoText {
+                        node,
+                        text: " ".to_string(),
+                        vshift,
+                        resolved,
+                    });
+                    pending_space = false;
+                }
+            }
+            FlowEntry::Text(node, raw, vshift)
+                if matches!(
+                    mode_of(node),
+                    style_core::WhiteSpace::Pre | style_core::WhiteSpace::PreWrap
+                ) =>
+            {
+                // Preserve everything; expand tabs (tab-size 8,
+                // css-text-3 §4.1) so the shaper never sees them.
+                let buf: String = raw
+                    .chars()
+                    .flat_map(|c| {
+                        if c == '\t' {
+                            "        ".chars().collect::<Vec<_>>()
+                        } else {
+                            vec![c]
+                        }
+                    })
+                    .collect();
+                if !buf.is_empty() {
+                    out.push(FlowEntry::Text(node, buf, vshift));
+                }
+                emitted_any = true;
+            }
+            FlowEntry::Text(node, raw, vshift)
+                if mode_of(node) == style_core::WhiteSpace::PreLine =>
+            {
+                let buf = collapse_preline(&raw);
+                if !buf.is_empty() {
+                    out.push(FlowEntry::Text(node, buf, vshift));
+                    emitted_any = true;
+                }
+            }
+            FlowEntry::Text(node, raw, vshift) => {
+                let mut buf = String::new();
+                for c in raw.chars() {
+                    if c.is_whitespace() {
+                        pending_space = emitted_any || !buf.is_empty();
+                    } else {
+                        if pending_space {
+                            buf.push(' ');
+                            pending_space = false;
+                        }
+                        buf.push(c);
+                        emitted_any = true;
+                    }
+                }
+                if !buf.is_empty() {
+                    out.push(FlowEntry::Text(node, buf, vshift));
+                } else if pending_space {
+                    // A whitespace-only text node between atoms keeps
+                    // its (single, collapsed) space.
+                    out.push(FlowEntry::Text(node, " ".to_string(), vshift));
+                    pending_space = false;
+                }
+            }
+            other => {
+                if pending_space {
+                    if let Some(FlowEntry::Text(_, t, _)) = out.last_mut() {
+                        t.push(' ');
+                    }
+                    pending_space = false;
+                }
+                emitted_any = true;
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// `pre-line` collapsing: spaces/tabs collapse per segment, newlines
+/// are preserved hard breaks; spaces adjacent to newlines drop.
+fn collapse_preline(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending = false;
+    for c in raw.chars() {
+        match c {
+            '\n' => {
+                out.push('\n');
+                pending = false;
+            }
+            c if c.is_whitespace() => {
+                pending = !out.is_empty() && !out.ends_with('\n');
+            }
+            c => {
+                if pending {
+                    out.push(' ');
+                }
+                pending = false;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Shape (or reshape) an IFC at the given width (`None` =
+/// max-content, one line). Returns the text and the span→node map.
+fn shape_ifc(
+    entries: &[FlowEntry],
+    align: TextAlign,
+    doc: &Document,
+    styles: &StyleMap,
+    width: Option<f32>,
+) -> (ShapedText, Vec<NodeId>, Vec<Option<PseudoStyle>>) {
+    let span_style = |node: NodeId| -> (f32, FontSpec) {
+        doc.parent(node)
+            .and_then(|p| styles.get(p))
+            .map_or((16.0, FontSpec::default()), |s| {
+                (
+                    s.font_size,
+                    FontSpec {
+                        family: s.font_family.clone(),
+                        weight: s.font_weight,
+                        line_height: s.line_height,
+                        italic: s.font_style == style_core::FontStyle::Italic,
+                        letter_spacing: s.letter_spacing.unwrap_or(0.0),
+                        word_spacing: s.word_spacing.unwrap_or(0.0),
+                    },
+                )
+            })
+    };
+    let needs_flow = entries.iter().any(|e| match e {
+        FlowEntry::Text(node, .., v) => {
+            *v != shaper::VShift::Fixed(0.0)
+                || doc
+                    .parent(*node)
+                    .and_then(|p| styles.get(p))
+                    .is_some_and(|s| s.letter_spacing.is_some() || s.word_spacing.is_some())
+        }
+        FlowEntry::PseudoText {
+            resolved, vshift, ..
+        } => {
+            *vshift != shaper::VShift::Fixed(0.0)
+                || resolved.font.letter_spacing != 0.0
+                || resolved.font.word_spacing != 0.0
+        }
+        _ => true,
+    });
+    let mut nodes: Vec<NodeId> = Vec::new();
+    let mut pseudo: Vec<Option<PseudoStyle>> = Vec::new();
+    if needs_flow {
+        let mut items = Vec::new();
+        let mut atom_idx = 0;
+        for e in entries {
+            match e {
+                FlowEntry::Text(node, text, vshift) => {
+                    let (size, font) = span_style(*node);
+                    nodes.push(*node);
+                    pseudo.push(None);
+                    items.push(shaper::FlowItem::Text {
+                        span: nodes.len() - 1,
+                        text,
+                        font,
+                        size,
+                        vshift: *vshift,
+                    });
+                }
+                FlowEntry::PseudoText {
+                    node,
+                    text,
+                    vshift,
+                    resolved,
+                } => {
+                    nodes.push(*node);
+                    pseudo.push(Some(resolved.clone()));
+                    items.push(shaper::FlowItem::Text {
+                        span: nodes.len() - 1,
+                        text,
+                        font: resolved.font.clone(),
+                        size: resolved.size,
+                        vshift: *vshift,
+                    });
+                }
+                FlowEntry::Glue(w) => items.push(shaper::FlowItem::Glue { width: *w }),
+                FlowEntry::Atom {
+                    node,
+                    width,
+                    height,
+                    vshift,
+                } => {
+                    nodes.push(*node);
+                    pseudo.push(None);
+                    items.push(shaper::FlowItem::Atom {
+                        width: *width,
+                        height: *height,
+                        atom: atom_idx,
+                        vshift: *vshift,
+                    });
+                    atom_idx += 1;
+                }
+            }
+        }
+        (shaper::shape_flow(&items, width, align), nodes, pseudo)
+    } else {
+        let rich: Vec<shaper::RichSpan> = entries
+            .iter()
+            .map(|e| match e {
+                FlowEntry::Text(node, text, _) => {
+                    let (size, font) = span_style(*node);
+                    nodes.push(*node);
+                    pseudo.push(None);
+                    shaper::RichSpan {
+                        text: text.as_str(),
+                        font,
+                        size,
+                    }
+                }
+                FlowEntry::PseudoText {
+                    node,
+                    text,
+                    resolved,
+                    ..
+                } => {
+                    nodes.push(*node);
+                    pseudo.push(Some(resolved.clone()));
+                    shaper::RichSpan {
+                        text: text.as_str(),
+                        font: resolved.font.clone(),
+                        size: resolved.size,
+                    }
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        (shaper::shape_rich(&rich, width, align), nodes, pseudo)
+    }
+}
+
+/// An inline formatting context: one paragraph from a maximal run of
+/// inline-level siblings. The leaf is MEASURED by taffy (flex items,
+/// grid cells get their used width at layout time) — shaping happens
+/// in the measure callback, so text wraps and aligns against the
+/// width the box actually gets. The taffy leaf's id keys into `ifcs`.
+#[allow(clippy::too_many_arguments)]
+fn ifc_leaf(
+    tree: &mut TaffyTree<Option<NodeId>>,
+    doc: &Document,
+    styles: &StyleMap,
+    parent_style: Option<&ComputedStyle>,
+    entries: Vec<FlowEntry>,
+    atoms: Vec<LayoutBox>,
+    _avail: f32,
+    vp: (f32, f32),
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+) -> taffy::NodeId {
+    let _ = vp;
+    let has_content = entries.iter().any(|e| match e {
+        FlowEntry::Text(_, t, _) => !t.is_empty(),
+        FlowEntry::PseudoText { text, .. } => !text.is_empty(),
+        FlowEntry::Atom { .. } => true,
+        FlowEntry::Glue(_) => false,
+    });
+    if !has_content {
+        // Nothing but whitespace (e.g. between block elements):
+        // generate no box at all.
+        return tree
+            .new_leaf_with_context(TaffyStyle::default(), None)
+            .expect("empty ifc leaf");
+    }
+    let align = parent_style.map_or(TextAlign::Left, |s| s.text_align);
+    let wrap = parent_style.is_none_or(|s| {
+        !matches!(
+            s.white_space,
+            style_core::WhiteSpace::NoWrap | style_core::WhiteSpace::Pre
+        )
+    });
+    // Initial shaping at max-content; the measure callback reshapes
+    // at the assigned width (never for nowrap/pre).
+    let (text, nodes, pseudo) = shape_ifc(&entries, align, doc, styles, None);
+    let taffy_node = tree
+        .new_leaf_with_context(TaffyStyle::default(), None)
+        .expect("ifc leaf");
+    ifcs.insert(
+        taffy_node,
+        Ifc {
+            text: Rc::new(text),
+            nodes,
+            atoms,
+            entries,
+            align,
+            wrap,
+            pseudo,
+        },
+    );
+    taffy_node
+}
+/// The light-DOM children assigned to a `<slot>` element: children
+/// of the slot's host whose `slot` attribute names this slot (or, for
+/// the default slot, children with no `slot` attribute).
+fn slot_assignment(doc: &Document, slot: NodeId) -> Vec<NodeId> {
+    let Some(el) = doc.element(slot) else {
+        return Vec::new();
+    };
+    // The slot's name comes from its `name` attribute; an empty name
+    // is the default slot.
+    let slot_name = el.attr("name").unwrap_or("");
+    // The slot lives in a shadow tree; its host owns the light DOM.
+    let mut cur = slot;
+    let host = loop {
+        match doc.flat_parent(cur) {
+            Some(p) if matches!(doc.kind(p), dom::NodeKind::ShadowRoot) => {
+                break doc.shadow_host(p);
+            }
+            Some(p) => cur = p,
+            None => return Vec::new(),
+        }
+    };
+    let Some(host) = host else { return Vec::new() };
+    let mut out = Vec::new();
+    for &child in doc.children(host) {
+        let wanted = match doc.element(child).and_then(|el| el.attr("slot")) {
+            Some(name) => name == slot_name,
+            None => slot_name.is_empty(),
+        };
+        if wanted && !matches!(doc.kind(child), dom::NodeKind::ShadowRoot) {
+            out.push(child);
+        }
+    }
+    out
+}
+
+/// `avail` is the content width of this node's containing block.
+#[allow(clippy::too_many_arguments)]
+fn build_node(
+    tree: &mut TaffyTree<Option<NodeId>>,
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    avail: f32,
+    vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+    markers: &mut HashMap<NodeId, String>,
+    floats: &mut Vec<FloatEntry>,
+) -> taffy::NodeId {
+    let style = styles.get(node);
+    let display_none = style.is_some_and(|s| s.display == Display::None);
+    let content = style.map_or(avail, |s| content_width(s, avail, vp));
+
+    // Replaced elements with no children are leaves sized by
+    // intrinsic dimensions (overridden by CSS width/height).
+    if !display_none && is_replaced(doc, node) {
+        let leaf = replaced_style(style, intrinsics(doc, node).unwrap_or((0.0, 0.0)), vp);
+        let taffy_node = tree.new_leaf(leaf).expect("replaced leaf");
+        tree.set_node_context(taffy_node, Some(Some(node)))
+            .expect("context");
+        return taffy_node;
+    }
+
+    // Lists: direct `li` children of ul/ol get markers (• for ul,
+    // 1-based "N." for ol), painted at extraction.
+    if !display_none {
+        if let Some(el) = doc.element(node) {
+            if el.tag == "ul" || el.tag == "ol" {
+                let mut n = 0;
+                for &c in doc.children(node) {
+                    let is_li = doc.element(c).is_some_and(|e| e.tag == "li")
+                        && !styles.get(c).is_some_and(|s| s.display == Display::None);
+                    if is_li {
+                        n += 1;
+                        markers.insert(
+                            c,
+                            if el.tag == "ol" {
+                                format!("{n}.")
+                            } else {
+                                "•".to_string()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut children = Vec::new();
+    if !display_none {
+        let shadow = doc.element(node).and_then(|el| el.shadow_root);
+        if let Some(sr) = shadow {
+            // A host renders ONLY its shadow tree (plus slotted
+            // projections inside it) — its light children are raw
+            // material for slots, never rendered inline.
+            children.push(build_node(
+                tree, doc, styles, sr, content, vp, intrinsics, scroll, ifcs, markers, floats,
+            ));
+        } else if doc.element(node).is_some_and(|el| el.tag == "table") {
+            // The table model over grid: `tr`s are the rows, their
+            // `td`/`th` children the cells (thead/tbody/tfoot/tr make
+            // no boxes of their own). Nested tables own their rows.
+            return build_table(
+                tree, doc, styles, node, style, content, vp, intrinsics, scroll, ifcs, markers,
+                floats,
+            );
+        } else if doc.element(node).is_some_and(|el| el.tag == "slot") {
+            // Slot: project the host's assigned light children here;
+            // fall back to the slot's own children when none.
+            let assigned = slot_assignment(doc, node);
+            if assigned.is_empty() {
+                children.extend(build_list(
+                    tree,
+                    doc,
+                    styles,
+                    style,
+                    None,
+                    doc.children(node),
+                    content,
+                    vp,
+                    intrinsics,
+                    scroll,
+                    ifcs,
+                    markers,
+                    floats,
+                ));
+            } else {
+                children.extend(build_list(
+                    tree, doc, styles, style, None, &assigned, content, vp, intrinsics, scroll,
+                    ifcs, markers, floats,
+                ));
+            }
+        } else {
+            children.extend(build_list(
+                tree,
+                doc,
+                styles,
+                style,
+                Some(node),
+                doc.children(node),
+                content,
+                vp,
+                intrinsics,
+                scroll,
+                ifcs,
+                markers,
+                floats,
+            ));
+        }
+    }
+
+    let taffy_node = tree
+        .new_with_children(taffy_style(style, vp), &children)
+        .expect("node");
+    tree.set_node_context(taffy_node, Some(Some(node)))
+        .expect("context");
+    taffy_node
+}
+
+/// Elements treated as replaced (leaf, intrinsic-sized) boxes.
+/// `<img>` with no children, `<canvas>` (its fallback content is
+/// never rendered), `<svg>` (its shape children are drawn by the
+/// renderer, not laid out as CSS boxes), and `<iframe>` (its fallback
+/// content is never rendered; the content box is an external surface).
+fn is_replaced(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|el| {
+        el.tag == "canvas"
+            || el.tag == "svg"
+            || el.tag == "iframe"
+            || (el.tag == "img" && doc.children(node).is_empty())
+    })
+}
+
+/// Build a `<table>`: the table model mapped onto taffy grid. `tr`s
+/// are rows, their `td`/`th` children are cells; `thead`/`tbody`/
+/// `tfoot`/`tr` make no boxes. v1: no colspan/rowspan, no
+/// border-collapse, columns size to content (`auto` tracks), and
+/// `border-spacing` is a fixed 2px gap.
+#[allow(clippy::too_many_arguments)]
+fn build_table(
+    tree: &mut TaffyTree<Option<NodeId>>,
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    style: Option<&ComputedStyle>,
+    content: f32,
+    vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
+    markers: &mut HashMap<NodeId, String>,
+    floats: &mut Vec<FloatEntry>,
+) -> taffy::NodeId {
+    fn collect_rows(doc: &Document, node: NodeId, rows: &mut Vec<NodeId>) {
+        for &c in doc.children(node) {
+            match doc.element(c) {
+                Some(el) if el.tag == "tr" => rows.push(c),
+                Some(el) if el.tag == "table" => {} // nested table: its own rows
+                Some(_) => collect_rows(doc, c, rows),
+                None => {}
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    collect_rows(doc, node, &mut rows);
+
+    let mut cells: Vec<(usize, usize, NodeId)> = Vec::new();
+    let mut max_cols = 0;
+    for (i, tr) in rows.iter().enumerate() {
+        let mut col = 0;
+        for &c in doc.children(*tr) {
+            let is_cell = doc
+                .element(c)
+                .is_some_and(|el| el.tag == "td" || el.tag == "th");
+            let hidden = styles.get(c).is_some_and(|s| s.display == Display::None);
+            if is_cell && !hidden {
+                cells.push((i, col, c));
+                col += 1;
+            }
+        }
+        max_cols = max_cols.max(col);
+    }
+
+    let mut tstyle = taffy_style(style, vp);
+    tstyle.display = taffy::Display::Grid;
+    tstyle.grid_template_columns = vec![
+        taffy::TrackSizingFunction::Single(non_repeated_track(
+            &style_core::TrackSize::Auto,
+            16.0,
+            vp,
+        ));
+        max_cols
+    ];
+    tstyle.gap = Size {
+        width: taffy::LengthPercentage::Length(2.0),
+        height: taffy::LengthPercentage::Length(2.0),
+    };
+    let mut children = Vec::new();
+    for (row, col, cell) in cells {
+        let tn = build_node(
+            tree, doc, styles, cell, content, vp, intrinsics, scroll, ifcs, markers, floats,
+        );
+        let mut ts = tree.style(tn).cloned().expect("cell style");
+        ts.grid_row = taffy::Line {
+            start: grid_placement(style_core::LinePlacement::Line((row + 1) as i16)),
+            end: taffy::GridPlacement::Auto,
+        };
+        ts.grid_column = taffy::Line {
+            start: grid_placement(style_core::LinePlacement::Line((col + 1) as i16)),
+            end: taffy::GridPlacement::Auto,
+        };
+        tree.set_style(tn, ts).expect("cell placement");
+        children.push(tn);
+    }
+    let taffy_node = tree.new_with_children(tstyle, &children).expect("table");
+    tree.set_node_context(taffy_node, Some(Some(node)))
+        .expect("context");
+    taffy_node
+}
+
+/// Content-box width of a block element whose containing block has
+/// content width `avail`: stretch (auto) fills the container minus
+/// margins; explicit sizes resolve against `avail`; padding and
+/// border shrink the content area.
+fn content_width(s: &ComputedStyle, avail: f32, vp: (f32, f32)) -> f32 {
+    let font = s.font_size;
+    let m = |l: &Length| l.resolve_viewport(avail, font, 0.0, vp);
+    let outer = match s.width {
+        Length::Auto => (avail - m(&s.margin.left) - m(&s.margin.right)).max(0.0),
+        ref w => w.resolve_viewport(avail, font, avail, vp),
+    };
+    (outer
+        - s.padding.left.resolve_viewport(avail, font, 0.0, vp)
+        - s.padding.right.resolve_viewport(avail, font, 0.0, vp)
+        - s.border_width.left
+        - s.border_width.right)
+        .max(0.0)
+}
+
+/// Style for a replaced leaf: intrinsic size where CSS says `auto`.
+fn replaced_style(
+    style: Option<&ComputedStyle>,
+    intrinsic: (f32, f32),
+    vp: (f32, f32),
+) -> TaffyStyle {
+    let default = ComputedStyle::default();
+    let s = style.unwrap_or(&default);
+    let length = |l: &Length, intrinsic: f32| match l {
+        Length::Auto => Dimension::Length(intrinsic),
+        Length::Px(v) => Dimension::Length(*v),
+        Length::Percent(p) => Dimension::Percent(p / 100.0),
+        Length::Em(v) => Dimension::Length(s.font_size * v),
+        Length::Ex(v) | Length::Ch(v) => Dimension::Length(0.5 * s.font_size * v),
+        Length::Lh(v) => Dimension::Length(s.font_size * 1.2 * v),
+        Length::Rlh(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
+        Length::Rem(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * v),
+        Length::Vw(v) => Dimension::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => Dimension::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => Dimension::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => Dimension::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => Dimension::Length(Length::eval_calc(node, 0.0, s.font_size)),
+    };
+    TaffyStyle {
+        display: taffy::Display::Block,
+        size: Size {
+            width: length(&s.width, intrinsic.0),
+            height: length(&s.height, intrinsic.1),
+        },
+        min_size: min_max(&s.min_width, &s.min_height, Dimension::Length(0.0), vp),
+        max_size: min_max(&s.max_width, &s.max_height, Dimension::Auto, vp),
+        margin: margin_rect(s, vp),
+        ..Default::default()
+    }
+}
+
+fn margin_rect(s: &ComputedStyle, vp: (f32, f32)) -> Rect<taffy::LengthPercentageAuto> {
+    let m = |l: Length| match l {
+        Length::Auto => taffy::LengthPercentageAuto::Auto,
+        Length::Px(v) => taffy::LengthPercentageAuto::Length(v),
+        Length::Percent(p) => taffy::LengthPercentageAuto::Percent(p / 100.0),
+        Length::Em(v) => taffy::LengthPercentageAuto::Length(s.font_size * v),
+        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentageAuto::Length(0.5 * s.font_size * v),
+        Length::Lh(v) => taffy::LengthPercentageAuto::Length(s.font_size * 1.2 * v),
+        Length::Rlh(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
+        Length::Rem(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * v),
+        Length::Vw(v) => taffy::LengthPercentageAuto::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => taffy::LengthPercentageAuto::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => taffy::LengthPercentageAuto::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => taffy::LengthPercentageAuto::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => {
+            taffy::LengthPercentageAuto::Length(Length::eval_calc(&node, 0.0, s.font_size))
+        }
+    };
+    let Sides {
+        top,
+        right,
+        bottom,
+        left,
+    } = &s.margin;
+    Rect {
+        left: m(left.clone()),
+        right: m(right.clone()),
+        top: m(top.clone()),
+        bottom: m(bottom.clone()),
+    }
+}
+
+fn padding_rect(s: &ComputedStyle, vp: (f32, f32)) -> Rect<taffy::LengthPercentage> {
+    let p = |l: Length| match l {
+        Length::Auto => taffy::LengthPercentage::Length(0.0),
+        Length::Px(v) => taffy::LengthPercentage::Length(v),
+        Length::Percent(pct) => taffy::LengthPercentage::Percent(pct / 100.0),
+        Length::Em(v) => taffy::LengthPercentage::Length(s.font_size * v),
+        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentage::Length(0.5 * s.font_size * v),
+        Length::Lh(v) => taffy::LengthPercentage::Length(s.font_size * 1.2 * v),
+        Length::Rlh(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
+        Length::Rem(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * v),
+        Length::Vw(v) => taffy::LengthPercentage::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => taffy::LengthPercentage::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => taffy::LengthPercentage::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => taffy::LengthPercentage::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => {
+            taffy::LengthPercentage::Length(Length::eval_calc(&node, 0.0, s.font_size))
+        }
+    };
+    let Sides {
+        top,
+        right,
+        bottom,
+        left,
+    } = &s.padding;
+    Rect {
+        left: p(left.clone()),
+        right: p(right.clone()),
+        top: p(top.clone()),
+        bottom: p(bottom.clone()),
+    }
+}
+
+fn border_rect(s: &ComputedStyle) -> Rect<taffy::LengthPercentage> {
+    let b = |v: f32| taffy::LengthPercentage::Length(v);
+    Rect {
+        left: b(s.border_width.left),
+        right: b(s.border_width.right),
+        top: b(s.border_width.top),
+        bottom: b(s.border_width.bottom),
+    }
+}
+
+/// `Length` → taffy `LengthPercentage` (for `gap` and grid tracks).
+fn lp(l: &Length, s: &ComputedStyle, vp: (f32, f32)) -> taffy::LengthPercentage {
+    match l {
+        Length::Auto => taffy::LengthPercentage::Length(0.0),
+        Length::Px(v) => taffy::LengthPercentage::Length(*v),
+        Length::Percent(p) => taffy::LengthPercentage::Percent(p / 100.0),
+        Length::Em(v) => taffy::LengthPercentage::Length(s.font_size * v),
+        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentage::Length(0.5 * s.font_size * v),
+        Length::Lh(v) => taffy::LengthPercentage::Length(s.font_size * 1.2 * v),
+        Length::Rlh(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
+        Length::Rem(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * v),
+        Length::Vw(v) => taffy::LengthPercentage::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => taffy::LengthPercentage::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => taffy::LengthPercentage::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => taffy::LengthPercentage::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => {
+            taffy::LengthPercentage::Length(Length::eval_calc(node, 0.0, s.font_size))
+        }
+    }
+}
+
+/// A non-repeated grid track (MinMax of min/max sizing functions).
+fn non_repeated_track(
+    t: &style_core::TrackSize,
+    font: f32,
+    vp: (f32, f32),
+) -> taffy::NonRepeatedTrackSizingFunction {
+    use style_core::TrackSize as T;
+    use taffy::{MaxTrackSizingFunction as Max, MinMax, MinTrackSizingFunction as Min};
+    let s = ComputedStyle {
+        font_size: font,
+        ..ComputedStyle::default()
+    };
+    match t {
+        T::Auto => MinMax {
+            min: Min::Auto,
+            max: Max::Auto,
+        },
+        T::Fixed(l) => {
+            let v = lp(l, &s, vp);
+            MinMax {
+                min: Min::Fixed(v),
+                max: Max::Fixed(v),
+            }
+        }
+        T::MinContent => MinMax {
+            min: Min::MinContent,
+            max: Max::MinContent,
+        },
+        T::MaxContent => MinMax {
+            min: Min::MaxContent,
+            max: Max::MaxContent,
+        },
+        T::FitContent(limit) => MinMax {
+            min: Min::Auto,
+            max: Max::FitContent(lp(limit, &s, vp)),
+        },
+        // `Nfr` is minmax(auto, Nfr).
+        T::Fr(f) => MinMax {
+            min: Min::Auto,
+            max: Max::Fraction(*f),
+        },
+        T::MinMax(min, max) => {
+            let min = match **min {
+                T::Fixed(ref l) => Min::Fixed(lp(l, &s, vp)),
+                T::MinContent => Min::MinContent,
+                T::MaxContent => Min::MaxContent,
+                _ => Min::Auto,
+            };
+            let max = match **max {
+                T::Fixed(ref l) => Max::Fixed(lp(l, &s, vp)),
+                T::Fr(f) => Max::Fraction(f),
+                T::MinContent => Max::MinContent,
+                T::MaxContent => Max::MaxContent,
+                _ => Max::Auto,
+            };
+            MinMax { min, max }
+        }
+        // A repetition is only valid inside a template list; callers
+        // use non_repeated_track for auto rows/columns.
+        T::Repeat(..) => MinMax {
+            min: Min::Auto,
+            max: Max::Auto,
+        },
+    }
+}
+
+/// A grid track (template lists allow `repeat()`).
+fn track_sizing(
+    t: &style_core::TrackSize,
+    font: f32,
+    vp: (f32, f32),
+) -> taffy::TrackSizingFunction {
+    use style_core::TrackSize as T;
+    match t {
+        T::Repeat(n, tracks) => taffy::TrackSizingFunction::Repeat(
+            taffy::GridTrackRepetition::Count(*n),
+            tracks
+                .iter()
+                .map(|t| non_repeated_track(t, font, vp))
+                .collect(),
+        ),
+        other => taffy::TrackSizingFunction::Single(non_repeated_track(other, font, vp)),
+    }
+}
+
+fn grid_placement(p: style_core::LinePlacement) -> taffy::GridPlacement {
+    match p {
+        style_core::LinePlacement::Auto => taffy::GridPlacement::Auto,
+        style_core::LinePlacement::Line(n) => taffy::GridPlacement::Line(n.into()),
+        style_core::LinePlacement::Span(n) => taffy::GridPlacement::Span(n),
+    }
+}
+
+fn min_max(w: &Length, h: &Length, zero: Dimension, vp: (f32, f32)) -> Size<Dimension> {
+    let d = |l: &Length| match l {
+        Length::Auto => zero,
+        Length::Px(v) => Dimension::Length(*v),
+        Length::Percent(p) => Dimension::Percent(p / 100.0),
+        Length::Em(v) => Dimension::Length(*v * 16.0), // parent font unknown here
+        Length::Ex(v) | Length::Ch(v) => Dimension::Length(*v * 8.0),
+        Length::Lh(v) => Dimension::Length(*v * 19.2),
+        Length::Rlh(v) => Dimension::Length(*v * style_core::ROOT_FONT_SIZE * 1.2),
+        Length::Rem(v) => Dimension::Length(*v * style_core::ROOT_FONT_SIZE),
+        Length::Vw(v) => Dimension::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => Dimension::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => Dimension::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => Dimension::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => Dimension::Length(Length::eval_calc(node, 0.0, 16.0)),
+    };
+    Size {
+        width: d(w),
+        height: d(h),
+    }
+}
+
+fn item_alignment(align: style_core::ItemAlign) -> taffy::AlignItems {
+    match align {
+        style_core::ItemAlign::Stretch => taffy::AlignItems::Stretch,
+        style_core::ItemAlign::Start => taffy::AlignItems::FlexStart,
+        style_core::ItemAlign::Center => taffy::AlignItems::Center,
+        style_core::ItemAlign::End => taffy::AlignItems::FlexEnd,
+        style_core::ItemAlign::Baseline => taffy::AlignItems::Baseline,
+    }
+}
+
+fn taffy_style(style: Option<&ComputedStyle>, vp: (f32, f32)) -> TaffyStyle {
+    let default = ComputedStyle::default();
+    let s = style.unwrap_or(&default);
+    let length = |l: &Length| match l {
+        Length::Auto => Dimension::Auto,
+        Length::Px(v) => Dimension::Length(*v),
+        Length::Percent(p) => Dimension::Percent(p / 100.0),
+        Length::Em(v) => Dimension::Length(s.font_size * v),
+        Length::Ex(v) | Length::Ch(v) => Dimension::Length(0.5 * s.font_size * v),
+        Length::Lh(v) => Dimension::Length(s.font_size * 1.2 * v),
+        Length::Rlh(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
+        Length::Rem(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * v),
+        Length::Vw(v) => Dimension::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => Dimension::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => Dimension::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => Dimension::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => Dimension::Length(Length::eval_calc(node, 0.0, s.font_size)),
+    };
+    let inset = |l: &Length| match l {
+        Length::Auto => taffy::LengthPercentageAuto::Auto,
+        Length::Px(v) => taffy::LengthPercentageAuto::Length(*v),
+        Length::Percent(p) => taffy::LengthPercentageAuto::Percent(p / 100.0),
+        Length::Em(v) => taffy::LengthPercentageAuto::Length(s.font_size * v),
+        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentageAuto::Length(0.5 * s.font_size * v),
+        Length::Lh(v) => taffy::LengthPercentageAuto::Length(s.font_size * 1.2 * v),
+        Length::Rlh(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
+        Length::Rem(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * v),
+        Length::Vw(v) => taffy::LengthPercentageAuto::Length(vp.0 * v / 100.0),
+        Length::Vh(v) => taffy::LengthPercentageAuto::Length(vp.1 * v / 100.0),
+        Length::Vmin(v) => taffy::LengthPercentageAuto::Length(vp.0.min(vp.1) * v / 100.0),
+        Length::Vmax(v) => taffy::LengthPercentageAuto::Length(vp.0.max(vp.1) * v / 100.0),
+        Length::Calc(node) => {
+            taffy::LengthPercentageAuto::Length(Length::eval_calc(&node, 0.0, s.font_size))
+        }
+    };
+    TaffyStyle {
+        display: match s.display {
+            Display::Flex => taffy::Display::Flex,
+            Display::Grid => taffy::Display::Grid,
+            _ => taffy::Display::Block,
+        },
+        // ---- flexbox ----
+        flex_direction: match s.flex_direction {
+            style_core::FlexDirection::Row => taffy::FlexDirection::Row,
+            style_core::FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
+            style_core::FlexDirection::Column => taffy::FlexDirection::Column,
+            style_core::FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
+        },
+        flex_wrap: match s.flex_wrap {
+            style_core::FlexWrap::NoWrap => taffy::FlexWrap::NoWrap,
+            style_core::FlexWrap::Wrap => taffy::FlexWrap::Wrap,
+            style_core::FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+        },
+        justify_content: s.justify_content.map(|j| match j {
+            style_core::ContentDistribution::Start => taffy::JustifyContent::FlexStart,
+            style_core::ContentDistribution::Center => taffy::JustifyContent::Center,
+            style_core::ContentDistribution::End => taffy::JustifyContent::FlexEnd,
+            style_core::ContentDistribution::SpaceBetween => taffy::JustifyContent::SpaceBetween,
+            style_core::ContentDistribution::SpaceAround => taffy::JustifyContent::SpaceAround,
+            style_core::ContentDistribution::SpaceEvenly => taffy::JustifyContent::SpaceEvenly,
+        }),
+        align_items: s.align_items.map(item_alignment),
+        align_self: s.align_self.map(item_alignment),
+        justify_items: s.justify_items.map(item_alignment),
+        justify_self: s.justify_self.map(item_alignment),
+        align_content: s.align_content.map(|a| match a {
+            style_core::ItemAlign::Stretch => taffy::AlignContent::Stretch,
+            style_core::ItemAlign::Start => taffy::AlignContent::FlexStart,
+            style_core::ItemAlign::Center => taffy::AlignContent::Center,
+            style_core::ItemAlign::End => taffy::AlignContent::FlexEnd,
+            style_core::ItemAlign::Baseline => taffy::AlignContent::Stretch,
+        }),
+        gap: Size {
+            width: lp(&s.gap.1, s, vp),
+            height: lp(&s.gap.0, s, vp),
+        },
+        flex_grow: s.flex_grow,
+        flex_shrink: s.flex_shrink,
+        flex_basis: length(&s.flex_basis),
+        // ---- grid ----
+        grid_template_columns: s
+            .grid_template_columns
+            .iter()
+            .map(|t| track_sizing(t, s.font_size, vp))
+            .collect(),
+        grid_template_rows: s
+            .grid_template_rows
+            .iter()
+            .map(|t| track_sizing(t, s.font_size, vp))
+            .collect(),
+        grid_auto_columns: s
+            .grid_auto_columns
+            .iter()
+            .map(|t| non_repeated_track(t, s.font_size, vp))
+            .collect(),
+        grid_auto_rows: s
+            .grid_auto_rows
+            .iter()
+            .map(|t| non_repeated_track(t, s.font_size, vp))
+            .collect(),
+        grid_auto_flow: match s.grid_auto_flow {
+            style_core::GridFlow::Row => taffy::GridAutoFlow::Row,
+            style_core::GridFlow::Column => taffy::GridAutoFlow::Column,
+            style_core::GridFlow::RowDense => taffy::GridAutoFlow::RowDense,
+            style_core::GridFlow::ColumnDense => taffy::GridAutoFlow::ColumnDense,
+        },
+        grid_column: taffy::Line {
+            start: grid_placement(s.grid_column.0),
+            end: grid_placement(s.grid_column.1),
+        },
+        grid_row: taffy::Line {
+            start: grid_placement(s.grid_row.0),
+            end: grid_placement(s.grid_row.1),
+        },
+        position: match s.position {
+            Position::Absolute | Position::Fixed => taffy::Position::Absolute,
+            // Taffy's `Relative` is in-flow; CSS `relative` offsets
+            // are applied manually in `apply_positioning` (Taffy would
+            // apply `inset` itself, double-shifting), so insets only
+            // go to Taffy for out-of-flow boxes.
+            _ => taffy::Position::Relative,
+        },
+        inset: if matches!(s.position, Position::Absolute | Position::Fixed) {
+            Rect {
+                left: inset(&s.inset.left),
+                right: inset(&s.inset.right),
+                top: inset(&s.inset.top),
+                bottom: inset(&s.inset.bottom),
+            }
+        } else {
+            Rect {
+                left: taffy::LengthPercentageAuto::Auto,
+                right: taffy::LengthPercentageAuto::Auto,
+                top: taffy::LengthPercentageAuto::Auto,
+                bottom: taffy::LengthPercentageAuto::Auto,
+            }
+        },
+        size: Size {
+            width: length(&s.width),
+            height: length(&s.height),
+        },
+        min_size: min_max(&s.min_width, &s.min_height, Dimension::Length(0.0), vp),
+        max_size: min_max(&s.max_width, &s.max_height, Dimension::Auto, vp),
+        margin: margin_rect(s, vp),
+        padding: padding_rect(s, vp),
+        border: border_rect(s),
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract(
+    tree: &TaffyTree<Option<NodeId>>,
+    doc: &Document,
+    styles: &StyleMap,
+    ifcs: &HashMap<taffy::NodeId, Ifc>,
+    markers: &HashMap<NodeId, String>,
+    scroll: &mut ScrollState,
+    taffy_node: taffy::NodeId,
+    origin_x: f32,
+    origin_y: f32,
+) -> LayoutBox {
+    let layout = tree.layout(taffy_node).expect("layout");
+    let x = origin_x + layout.location.x;
+    let y = origin_y + layout.location.y;
+
+    let dom_node = *tree.get_node_context(taffy_node).expect("context");
+
+    // An inline formatting context expands into line boxes with
+    // positioned runs; each run resolves to ITS source text node
+    // (run.span → span node), so hit-testing, selection, and paint
+    // see per-element text. Runs are positioned at their own leaded
+    // box (line baseline − shift − ascent/leading), so mixed font
+    // sizes and vertical-aligned spans sit on the shared baseline —
+    // and paint's re-shape of each run lands on it exactly.
+    if let Some(ifc) = ifcs.get(&taffy_node) {
+        let children = ifc_children(ifc, doc, styles, x, y);
+        // The IFC box itself is anonymous (it may have keyed off an
+        // atom's element node — it must not take that element's
+        // rendering, e.g. an img's image paint).
+        return LayoutBox {
+            node: None,
+            ifc: Some(taffy_node),
+            x,
+            y,
+            width: layout.size.width,
+            height: layout.size.height,
+            background: Color::TRANSPARENT,
+            text: None,
+            children,
+        };
+    }
+
+    let (background, text) = match dom_node {
+        Some(id) if doc.is_element(id) => (
+            styles.get(id).map_or(Color::TRANSPARENT, |s| s.background),
+            None,
+        ),
+        Some(id) if matches!(doc.kind(id), dom::NodeKind::ShadowRoot) => (Color::TRANSPARENT, None),
+        Some(id) => {
+            // Unshaped text (no width available): single run styling,
+            // no caret positions (no selection hit-testing into it).
+            let parent_style = doc
+                .parent(id)
+                .and_then(|p| styles.get(p))
+                .cloned()
+                .unwrap_or_default();
+            (
+                Color::TRANSPARENT,
+                doc.text(id).map(|content| TextRun {
+                    node: id,
+                    content: content.to_string(),
+                    color: parent_style.color,
+                    size: parent_style.font_size,
+                    font: FontSpec {
+                        family: parent_style.font_family.clone(),
+                        weight: parent_style.font_weight,
+                        line_height: parent_style.line_height,
+                        italic: parent_style.font_style == style_core::FontStyle::Italic,
+                        letter_spacing: parent_style.letter_spacing.unwrap_or(0.0),
+                        word_spacing: parent_style.word_spacing.unwrap_or(0.0),
+                    },
+                    start: 0,
+                    carets: Vec::new(),
+                }),
+            )
+        }
+        None => (Color::TRANSPARENT, None),
+    };
+
+    let mut children: Vec<LayoutBox> = tree
+        .children(taffy_node)
+        .map(|ids| {
+            ids.iter()
+                .map(|&c| extract(tree, doc, styles, ifcs, markers, scroll, c, x, y))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // List markers: an `li` box gets a marker box to its left
+    // (unselectable pseudo-content: no caret positions).
+    if let Some(id) = dom_node {
+        if let Some(marker) = markers.get(&id) {
+            let st = styles.get(id).cloned().unwrap_or_default();
+            let font = FontSpec {
+                family: st.font_family.clone(),
+                weight: st.font_weight,
+                line_height: st.line_height,
+                italic: st.font_style == style_core::FontStyle::Italic,
+                letter_spacing: st.letter_spacing.unwrap_or(0.0),
+                word_spacing: st.word_spacing.unwrap_or(0.0),
+            };
+            let lh = st.line_height.unwrap_or(st.font_size * 1.2);
+            let shaped = shaper::shape_text(marker, st.font_size, None, &font, TextAlign::Left);
+            let w: f32 = shaped
+                .lines
+                .iter()
+                .flat_map(|l| l.runs.iter())
+                .map(|r| r.width)
+                .sum::<f32>();
+            children.insert(
+                0,
+                LayoutBox {
+                    node: Some(id),
+                    ifc: None,
+                    x: x - w - 4.0,
+                    y,
+                    width: w,
+                    height: lh,
+                    background: Color::TRANSPARENT,
+                    text: Some(TextRun {
+                        node: id,
+                        content: marker.clone(),
+                        color: st.color,
+                        size: st.font_size,
+                        font,
+                        start: 0,
+                        carets: Vec::new(), // not selectable/hit-testable
+                    }),
+                    children: Vec::new(),
+                },
+            );
+        }
+    }
+
+    // Scroll containers: record the content extent, then shift
+    // children by the scroll offset — recursively: box coordinates
+    // are absolute, so a shallow shift would move a child box but
+    // leave its content (text runs, nested boxes) behind.
+    if let Some(id) = dom_node.filter(|&id| doc.is_element(id)) {
+        let clips = styles
+            .get(id)
+            .is_some_and(|st| st.overflow.x.clips() || st.overflow.y.clips());
+        if clips {
+            let extent_w = children
+                .iter()
+                .map(|c| (c.x - x) + c.width)
+                .fold(0.0, f32::max);
+            let extent_h = children
+                .iter()
+                .map(|c| (c.y - y) + c.height)
+                .fold(0.0, f32::max);
+            scroll.extents.insert(id, (extent_w, extent_h));
+            let (sx, sy) = scroll.offsets.get(&id).copied().unwrap_or((0.0, 0.0));
+            if sx != 0.0 || sy != 0.0 {
+                for child in &mut children {
+                    shift_box(child, -sx, -sy);
+                }
+            }
+        }
+    }
+
+    LayoutBox {
+        node: dom_node,
+        ifc: None,
+        x,
+        y,
+        width: layout.size.width,
+        height: layout.size.height,
+        background,
+        text,
+        children,
+    }
+}
+
+/// Resolve a point to a (text node, char offset) — hit-testing INTO
+/// text, for selection. Returns the nearest char boundary in the
+/// topmost text run box containing the point. Clipping containers are
+/// respected: points outside their box never hit their (clipped-away)
+/// content.
+pub fn hit_text(lb: &LayoutBox, styles: &StyleMap, point: (f32, f32)) -> Option<(NodeId, usize)> {
+    let mut point = point;
+    // Into the box's local space (its CSS transform, inverted).
+    if let Some(st) = lb.node.and_then(|n| styles.get(n)) {
+        if let Some(m) = st.transform_matrix(lb.width, lb.height) {
+            let ox = lb.x
+                + st.transform_origin
+                    .0
+                    .resolve(lb.width, st.font_size, lb.width * 0.5);
+            let oy = lb.y
+                + st.transform_origin
+                    .1
+                    .resolve(lb.height, st.font_size, lb.height * 0.5);
+            let to = [1.0, 0.0, 0.0, 1.0, ox, oy];
+            let back = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
+            let m = style_core::transform_mul(style_core::transform_mul(to, m), back);
+            point = style_core::transform_invert(m)
+                .map(|inv| style_core::transform_point(inv, point.0, point.1))
+                .unwrap_or((f32::NAN, f32::NAN)); // degenerate: hits nothing
+        }
+    }
+    // Children first (later = on top), matching paint order.
+    for child in lb.children.iter().rev() {
+        // A clipping container's content is only hit inside its box.
+        if let Some(n) = child.node {
+            if let Some(st) = styles.get(n) {
+                let clips = st.overflow.x.clips() || st.overflow.y.clips();
+                let inside = point.0 >= child.x
+                    && point.0 < child.x + child.width
+                    && point.1 >= child.y
+                    && point.1 < child.y + child.height;
+                if clips && !inside {
+                    continue;
+                }
+            }
+        }
+        if let Some(hit) = hit_text(child, styles, point) {
+            return Some(hit);
+        }
+    }
+    let run = lb.text.as_ref()?;
+    if run.carets.is_empty() {
+        return None;
+    }
+    let inside = point.0 >= lb.x
+        && point.0 < lb.x + lb.width
+        && point.1 >= lb.y
+        && point.1 < lb.y + lb.height;
+    if !inside {
+        return None;
+    }
+    let rel = point.0 - lb.x;
+    let mut best = 0;
+    let mut best_dist = f32::MAX;
+    for (i, &cx) in run.carets.iter().enumerate() {
+        let d = (cx - rel).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = i;
+        }
+    }
+    Some((run.node, run.start + best))
+}
+
+// ---- visual-line helpers (caret navigation, selection geometry) --------------
+
+/// Group a text node's run boxes into visual (wrapped) lines, in
+/// top-down order. Children of a text node's box are one box per run.
+pub fn visual_lines(text_box: &LayoutBox) -> Vec<Vec<&LayoutBox>> {
+    let mut lines: Vec<Vec<&LayoutBox>> = Vec::new();
+    for child in &text_box.children {
+        if child.text.is_none() {
+            continue;
+        }
+        match lines.last_mut() {
+            Some(line) if (line[0].y - child.y).abs() < 0.5 => line.push(child),
+            _ => lines.push(vec![child]),
+        }
+    }
+    lines
+}
+
+/// The char range a run box covers, in the node's text coordinates.
+pub fn run_range(run_box: &LayoutBox) -> (usize, usize) {
+    let run = run_box.text.as_ref().unwrap();
+    (run.start, run.start + run.content.chars().count())
+}
+
+/// The absolute caret x for a char offset (node text coordinates)
+/// within a run box.
+pub fn run_caret_x(run_box: &LayoutBox, offset: usize) -> f32 {
+    let run = run_box.text.as_ref().unwrap();
+    let i = offset.saturating_sub(run.start).min(run.carets.len() - 1);
+    run_box.x + run.carets[i]
+}
+
+/// The char offset (node text coordinates) nearest to an absolute x
+/// within a run box.
+pub fn run_offset_at_x(run_box: &LayoutBox, x: f32) -> usize {
+    let run = run_box.text.as_ref().unwrap();
+    let rel = x - run_box.x;
+    let mut best = 0;
+    let mut best_dist = f32::MAX;
+    for (i, &cx) in run.carets.iter().enumerate() {
+        let d = (cx - rel).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = i;
+        }
+    }
+    run.start + best
+}
