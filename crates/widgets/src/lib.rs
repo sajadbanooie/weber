@@ -27,6 +27,7 @@ mod group;
 mod input_types;
 mod nav;
 mod picker;
+mod splitter;
 mod tabs;
 mod text;
 
@@ -37,6 +38,7 @@ pub use disclosure::{
     Details, Dialog, Fieldset, register_details, register_dialog, register_fieldset,
 };
 pub use nav::{Link, register_link};
+pub use splitter::{Splitter, register_splitter};
 pub use tabs::{Tabs, register_tabs};
 pub use text::{Input, Textarea, register_input, register_textarea};
 
@@ -53,6 +55,7 @@ pub fn register_all(window: &mut ui::Window) {
     register_dialog(window);
     register_tabs(window);
     register_fieldset(window);
+    register_splitter(window);
 }
 
 /// Boolean-attribute truthiness: present and not literally "false".

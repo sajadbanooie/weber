@@ -1,0 +1,141 @@
+use ui::{Event, KeyData, KeyLocation, Modifiers, MouseButton, MouseData, NodeId, Window};
+
+fn fixture(orientation: &str) -> (Window, NodeId, NodeId) {
+    let mut window = Window::from_html(&format!(
+        r#"<ui-splitter id="split" orientation="{orientation}" min="20" max="80" value="40"
+                       aria-label="Primary pane" aria-controls="primary"
+                       style="display:block; width:400px; height:200px">
+             <div id="primary" slot="primary">First pane</div>
+             <div slot="secondary">Second pane</div>
+           </ui-splitter><div id="outside">Outside</div>"#
+    ));
+    widgets::register_all(&mut window);
+    window.pump();
+    window.scene();
+    let host = window.document().by_id("split").unwrap();
+    let dom = window.document().dom();
+    let row = dom.children(dom.shadow_root(host).unwrap())[0];
+    let divider = dom.children(row)[1];
+    (window, host, divider)
+}
+
+fn key(window: &mut Window, key: &str) {
+    window.dispatch(Event::KeyDown(KeyData {
+        target: Some(window.active_element()),
+        key: key.into(),
+        code: String::new(),
+        location: KeyLocation::Standard,
+        modifiers: Modifiers::NONE,
+        repeat: false,
+    }));
+    window.pump();
+}
+
+fn value(window: &mut Window, host: NodeId) -> i32 {
+    window
+        .document()
+        .dom()
+        .element(host)
+        .unwrap()
+        .attr("value")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn bounds(window: &mut Window, node: NodeId) -> (f32, f32, f32, f32) {
+    fn find(layout: &ui::layout::LayoutBox, node: NodeId) -> Option<&ui::layout::LayoutBox> {
+        if layout.node == Some(node) {
+            return Some(layout);
+        }
+        layout.children.iter().find_map(|child| find(child, node))
+    }
+    let viewport = window.viewport();
+    let layout = find(window.document().layout_tree(viewport), node).unwrap();
+    (layout.x, layout.y, layout.width, layout.height)
+}
+
+#[test]
+fn keyboard_resizes_the_panes_and_updates_separator_semantics() {
+    let (mut window, host, divider) = fixture("horizontal");
+    let original_y = bounds(&mut window, divider).1;
+    key(&mut window, "Tab");
+    assert_eq!(window.active_element(), divider);
+    key(&mut window, "ArrowRight");
+    assert_eq!(value(&mut window, host), 40);
+    key(&mut window, "ArrowDown");
+    assert_eq!(value(&mut window, host), 45);
+    assert!(bounds(&mut window, divider).1 > original_y);
+    key(&mut window, "Enter");
+    assert_eq!(value(&mut window, host), 20);
+    key(&mut window, "Enter");
+    assert_eq!(value(&mut window, host), 45);
+    key(&mut window, "End");
+    assert_eq!(value(&mut window, host), 80);
+    key(&mut window, "Home");
+    assert_eq!(value(&mut window, host), 20);
+    let divider = window.document().dom().element(divider).unwrap();
+    assert_eq!(divider.attr("role"), Some("separator"));
+    assert_eq!(divider.attr("aria-orientation"), Some("horizontal"));
+    assert_eq!(divider.attr("aria-controls"), Some("primary"));
+    assert_eq!(divider.attr("aria-valuenow"), Some("20"));
+}
+
+#[test]
+fn mouse_drag_continues_outside_the_divider_and_ends_on_release() {
+    let (mut window, host, divider) = fixture("vertical");
+    let (x, y, width, height) = bounds(&mut window, divider);
+    let (x, y) = (x + width / 2., y + height / 2.);
+    assert_eq!(window.hit_test((x, y)), Some(divider));
+    let outside = window.document().by_id("outside").unwrap();
+    let mouse = |target, x, buttons| MouseData {
+        target: Some(target),
+        x,
+        y,
+        button: MouseButton::Left,
+        buttons,
+        modifiers: Modifiers::NONE,
+        detail: 0,
+        related_target: None,
+    };
+    window.dispatch(Event::MouseDown(mouse(divider, x, 1)));
+    window.pump();
+    assert_eq!(window.active_element(), divider);
+    window.dispatch(Event::MouseMove(mouse(outside, x + 120., 1)));
+    window.pump();
+    assert_eq!(value(&mut window, host), 71);
+    assert!(bounds(&mut window, divider).0 > x + 100.);
+    window.dispatch(Event::MouseUp(mouse(outside, x + 120., 0)));
+    window.dispatch(Event::MouseMove(mouse(outside, x - 100., 1)));
+    window.pump();
+    assert_eq!(value(&mut window, host), 71);
+}
+
+#[test]
+fn primary_pointer_drag_stops_on_cancel() {
+    let (mut window, host, divider) = fixture("horizontal");
+    let (_, y, _, _) = bounds(&mut window, divider);
+    let outside = window.document().by_id("outside").unwrap();
+    let pointer = |target, y| ui::PointerData {
+        target: Some(target),
+        pointer_id: 1,
+        pointer_type: ui::PointerType::Pen,
+        is_primary: true,
+        x: 20.,
+        y,
+        button: MouseButton::Left,
+        buttons: 1,
+        pressure: 0.5,
+        width: 1.,
+        height: 1.,
+        modifiers: Modifiers::NONE,
+    };
+    window.dispatch(Event::PointerDown(pointer(divider, y)));
+    window.dispatch(Event::PointerMove(pointer(outside, y + 100.)));
+    window.pump();
+    assert_eq!(value(&mut window, host), 80);
+    window.dispatch(Event::PointerCancel(pointer(outside, y + 100.)));
+    window.dispatch(Event::PointerMove(pointer(outside, y - 100.)));
+    window.pump();
+    assert_eq!(value(&mut window, host), 80);
+}

@@ -102,6 +102,27 @@ fn checkbox_checked_attribute_initializes() {
 }
 
 #[test]
+fn switch_appearance_keeps_checkbox_activation_and_reset() {
+    let mut window =
+        fixture(r#"<form id="form"><input id="c" type="checkbox" switch checked></form>"#);
+    let c = window.document().by_id("c").unwrap();
+    let form = window.document().by_id("form").unwrap();
+    let shadow = window.document().dom().shadow_root(c).unwrap();
+    assert!(!window.document().text_content(shadow).contains('✓'));
+    hit_test_click(&mut window, c);
+    assert!(!checked(&mut window, c));
+    window.focus(c);
+    key(&mut window, " ");
+    assert!(checked(&mut window, c));
+    hit_test_click(&mut window, c);
+    window.request_reset(form);
+    window.pump();
+    assert!(checked(&mut window, c));
+    window.remove_attribute(c, "switch");
+    assert!(window.document().text_content(shadow).contains('✓'));
+}
+
+#[test]
 fn radio_group_is_exclusive_by_name() {
     let mut window = fixture(
         r#"<input id="r1" type="radio" name="g" checked>

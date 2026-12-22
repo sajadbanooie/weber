@@ -14,7 +14,7 @@
 //!   it; Tab / Shift+Tab walk the sequential order.
 //!
 //! Deliberately not implemented (see docs/spec-coverage.md):
-//! shadow-DOM focus scopes, `<iframe>` navigation scope, `autofocus`,
+//! independent shadow-DOM focus scopes, `<iframe>` navigation scope, `autofocus`,
 //! `:focus-visible` styling, and `preventDefault()`. `inert` subtrees
 //! are unfocusable; modal `<dialog>` traps focus.
 
@@ -77,11 +77,8 @@ pub fn sequential_order(doc: &Document, extra: &dyn Fn(&Document, NodeId) -> boo
     let mut positive: Vec<(i32, usize, NodeId)> = Vec::new();
     let mut rest: Vec<NodeId> = Vec::new();
     let mut tree_index = 0usize;
-    doc.walk(&mut |doc, node| {
+    walk_focus_tree(doc, doc.root(), &mut |node| {
         tree_index += 1;
-        if doc.is_inert(node) {
-            return; // inert subtree: no focus
-        }
         let focusable = is_focusable(doc, node) || extra(doc, node);
         if !focusable || !is_sequential(doc, node, focusable) {
             return;
@@ -97,6 +94,28 @@ pub fn sequential_order(doc: &Document, extra: &dyn Fn(&Document, NodeId) -> boo
         .map(|(_, _, n)| n)
         .chain(rest)
         .collect()
+}
+
+fn walk_focus_tree(doc: &Document, node: NodeId, visit: &mut impl FnMut(NodeId)) {
+    if doc.is_inert(node) {
+        return;
+    }
+    visit(node);
+    if doc.element(node).is_some_and(|el| el.tag == "slot")
+        && let Some(host) = doc.containing_component_host(node)
+    {
+        let assigned = doc.assigned_nodes(node);
+        if !assigned.is_empty() && doc.assigned_slot(host, assigned[0]) == Some(node) {
+            for child in assigned {
+                walk_focus_tree(doc, child, visit);
+            }
+            return;
+        }
+    }
+    let source = doc.shadow_root(node).unwrap_or(node);
+    for &child in doc.children(source) {
+        walk_focus_tree(doc, child, visit);
+    }
 }
 
 #[cfg(test)]

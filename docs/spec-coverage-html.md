@@ -206,11 +206,16 @@ controls): `<button>` — focusable, Space/Enter keyboard activation
 (synthesizes a real Click), slotted label with `value` fallback,
 `disabled` handling, `:active` while pressed. Set 2 (choice controls):
 `<input type=checkbox>` (toggle, Space, `checked` attribute, `Input`
-events), `<input type=radio>` (exclusive `name` groups), `<select>`
+events, switch appearance via the boolean `switch` attribute),
+`<input type=radio>` (exclusive `name` groups), `<select>`
 with `<option>` children (popup via absolute positioning,
 click/keyboard selection, `value` + `Input` events). The style engine
 matches state pseudo-classes — `:hover`/`:focus`/`:active`/`:disabled`/
 `:enabled`/`:checked`.
+
+`<ui-splitter>` resizes two slotted panes with pointer dragging or
+keyboard commands on a focusable separator. It supports both divider
+orientations and exposes its value and limits to desktop accessibility.
 
 Set 3 (text editing): `<input>` single-line and `<textarea>` multi-line
 (Enter splits lines, Backspace/Delete merge at line edges, arrows cross

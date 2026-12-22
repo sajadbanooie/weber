@@ -435,11 +435,16 @@ controls): `<button>` — focusable, Space/Enter keyboard activation
 (synthesizes a real Click), slotted label with `value` fallback,
 `disabled` handling, `:active` while pressed. Set 2 (choice controls):
 `<input type=checkbox>` (toggle, Space, `checked` attribute, `Input`
-events), `<input type=radio>` (exclusive `name` groups), `<select>`
+events, switch appearance via the boolean `switch` attribute),
+`<input type=radio>` (exclusive `name` groups), `<select>`
 with `<option>` children (popup via absolute positioning,
 click/keyboard selection, `value` + `Input` events). The style engine
 matches state pseudo-classes — `:hover`/`:focus`/`:active`/`:disabled`/
 `:enabled`/`:checked`.
+
+`<ui-splitter>` resizes two slotted panes with pointer dragging or
+keyboard commands on a focusable separator. It supports both divider
+orientations and exposes its value and limits to desktop accessibility.
 
 Set 3 (text editing): `<input>` single-line and `<textarea>` multi-line
 (Enter splits lines, Backspace/Delete merge at line edges, arrows cross
@@ -673,7 +678,7 @@ checkpoint after each callback.
 
 **Done:**
 - **Shadow DOM**: `attach_shadow` per host; internal trees invisible
-  to `query_selector`/`by_id`, light-DOM hit-testing, and Tab order
+  to `query_selector`/`by_id` and light-DOM hit-testing
   (tree-structure isolation); layout renders shadow content inside the
   host's content box; style cascade covers all trees with inheritance
   from the host across the boundary.
@@ -762,8 +767,8 @@ children without the full `HTMLSlotElement` API.
 **Done:** focusability (`tabindex` with spec parsing rules: invalid →
 −1, empty → 0; native focusable set; **scroll containers are
 focusable**, as in modern browsers); sequential focus navigation
-order (positive `tabindex` ascending, then tree order; −1 skipped;
-scrollers included);
+order (positive `tabindex` ascending, then rendered tree order through
+shadow roots and slots; −1 skipped; scrollers included);
 focus steps queue `focusout`/`blur`/`focusin`/`focus` with related
 targets; `mousedown` default action focuses the hit element's nearest
 focusable-or-scrollable ancestor, falling back to the document root

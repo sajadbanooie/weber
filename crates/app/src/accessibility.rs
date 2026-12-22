@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use accesskit::{Action, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
+use accesskit::{
+    Action, Node, NodeId, Orientation, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+};
 use ui::{Document, NodeId as DomId, Window, layout::LayoutBox};
 
 fn id(node: DomId) -> NodeId {
@@ -110,9 +112,11 @@ fn children(
                 (Some("tablist"), _, _) => Role::TabList,
                 (Some("listbox"), _, _) => Role::ListBox,
                 (Some("option"), _, _) => Role::ListBoxOption,
-                (_, "button", _) | (_, "input", "submit" | "reset" | "button" | "image") => {
-                    Role::Button
-                }
+                (Some("separator"), _, _) if attr("aria-valuenow").is_some() => Role::Splitter,
+                (Some("button"), _, _)
+                | (_, "button", _)
+                | (_, "input", "submit" | "reset" | "button" | "image") => Role::Button,
+                (_, "input", "checkbox") if attr("switch").is_some() => Role::Switch,
                 (_, "input", "checkbox") => Role::CheckBox,
                 (_, "input", "radio") => Role::RadioButton,
                 (_, "input", "search") => Role::SearchInput,
@@ -143,6 +147,9 @@ fn children(
                 _ => Role::GenericContainer,
             };
             let mut semantic = Node::new(role);
+            if role == Role::Dialog && attr("aria-modal") == Some("true") {
+                semantic.set_modal();
+            }
             if let Some(rect) = rect {
                 semantic.set_bounds(rect);
             }
@@ -152,6 +159,7 @@ fn children(
                     | Role::DateInput
                     | Role::ColorWell
                     | Role::CheckBox
+                    | Role::Switch
                     | Role::RadioButton
                     | Role::ComboBox
                     | Role::Link
@@ -161,7 +169,7 @@ fn children(
             );
             let leaf = clickable && role != Role::ComboBox
                 || is_editor(role)
-                || matches!(role, Role::Image | Role::Slider);
+                || matches!(role, Role::Image | Role::Slider | Role::Splitter);
             if leaf && rect.is_none() {
                 return None;
             }
@@ -210,14 +218,47 @@ fn children(
                     semantic.set_max_numeric_value(max);
                 }
             }
-            if matches!(role, Role::CheckBox | Role::RadioButton) {
-                semantic.set_toggled(
-                    if attr("checked").is_some_and(|value| value != "false" && value != "0") {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    },
-                );
+            if role == Role::Splitter {
+                for (name, setter) in [
+                    (
+                        "aria-valuenow",
+                        Node::set_numeric_value as fn(&mut Node, f64),
+                    ),
+                    ("aria-valuemin", Node::set_min_numeric_value),
+                    ("aria-valuemax", Node::set_max_numeric_value),
+                ] {
+                    if let Some(value) = attr(name)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|n| n.is_finite())
+                    {
+                        setter(&mut semantic, value);
+                    }
+                }
+                semantic.set_orientation(if attr("aria-orientation") == Some("vertical") {
+                    Orientation::Vertical
+                } else {
+                    Orientation::Horizontal
+                });
+                if let Some(controls) = attr("aria-controls") {
+                    for target in controls
+                        .split_whitespace()
+                        .filter_map(|name| document.by_id(name))
+                    {
+                        if bounds.contains_key(&target) {
+                            semantic.push_controlled(id(target));
+                        }
+                    }
+                }
+            }
+            if matches!(role, Role::CheckBox | Role::RadioButton | Role::Switch) {
+                let checked = attr("checked").is_some_and(|value| {
+                    value != "false" && (role == Role::Switch || value != "0")
+                });
+                semantic.set_toggled(if checked {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                });
             }
             if role == Role::DisclosureTriangle {
                 semantic.set_expanded(
@@ -288,7 +329,7 @@ fn accessible_name(document: &Document, node: DomId, role: Role, input_type: &st
         || input_type == "file"
         || matches!(
             role,
-            Role::Slider | Role::ComboBox | Role::CheckBox | Role::RadioButton
+            Role::Slider | Role::ComboBox | Role::CheckBox | Role::RadioButton | Role::Switch
         )
     {
         let labels = document.query_selector_all("label");

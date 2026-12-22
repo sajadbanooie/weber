@@ -114,7 +114,7 @@ Certain events have **default actions** that run after event delivery. These can
 | Event | Default Action | Canceled by |
 |---|---|---|
 | **MouseDown** (on focusable element) | Focus the hit element's nearest focusable-or-scrollable ancestor | `prevent_default()` |
-| **Tab navigation** | Walk focus order wraparound | `prevent_default()` (keeps focus in order) |
+| **Tab navigation** | Walk focus order through shadow roots and assigned slots, with wraparound | `prevent_default()` (keeps focus in order) |
 | **Wheel** | Scroll the nearest clipping ancestor, or page when nothing clips | `prevent_default()` |
 | **DblClick** | Synthesized after two presses within 4px and 500ms; default action is word selection on text widgets | `prevent_default()` |
 | **Resize** | **NOT a default action** — viewport adoption is the source of truth; the event is a non-cancelable notification | N/A |

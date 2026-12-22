@@ -9,6 +9,8 @@ use crate::truthy;
 pub struct Checkbox {
     host: NodeId,
     mark: NodeId,
+    box_: NodeId,
+    track: NodeId,
 }
 
 impl Checkbox {
@@ -31,16 +33,18 @@ impl Checkbox {
             "display: flex; gap: 6px; align-items: center;",
         );
         let box_ = doc.create_element("div");
-        doc.set_attribute(
-            box_,
-            "style",
-            "display: block; width: 14px; height: 14px; border: 1px solid #888; \
-             border-radius: 3px; background: white; text-align: center; \
-             line-height: 14px; font-size: 12px;",
-        );
         let mark = doc.dom_mut().create_text("");
         doc.append(box_, mark);
         doc.append(row, box_);
+        let track = doc.create_element("div");
+        let thumb = doc.create_element("div");
+        doc.set_attribute(
+            thumb,
+            "style",
+            "width:14px; height:14px; border-radius:7px; background:white;",
+        );
+        doc.append(track, thumb);
+        doc.append(row, track);
         let label_slot = doc.create_element("slot");
         doc.append(row, label_slot);
         doc.append(root, row);
@@ -62,8 +66,13 @@ impl Checkbox {
                 if default { "true" } else { "false" },
             );
         }
-        let mut cb = Checkbox { host, mark };
-        cb.sync_mark(window);
+        let cb = Checkbox {
+            host,
+            mark,
+            box_,
+            track,
+        };
+        cb.render(window);
         cb
     }
 
@@ -82,10 +91,42 @@ impl Checkbox {
             .is_some_and(truthy)
     }
 
-    fn sync_mark(&mut self, window: &mut Window) {
-        let text = if self.checked(window) { "✓" } else { "" };
+    fn render(&self, window: &mut Window) {
+        let checked = self.checked(window);
         let doc = window.document();
-        doc.set_text(self.mark, text);
+        let is_switch = doc
+            .dom()
+            .element(self.host)
+            .unwrap()
+            .attr("switch")
+            .is_some();
+        let box_display = if is_switch { "none" } else { "block" };
+        doc.set_attribute(
+            self.box_,
+            "style",
+            &format!(
+                "display:{box_display}; width:14px; height:14px; border:1px solid #888; \
+                 border-radius:3px; background:white; text-align:center; \
+                 line-height:14px; font-size:12px;"
+            ),
+        );
+        doc.set_text(self.mark, if checked && !is_switch { "✓" } else { "" });
+        let display = if is_switch { "flex" } else { "none" };
+        let background = match (Self::disabled(doc.dom(), self.host), checked) {
+            (true, _) => "#999",
+            (false, true) => "#06c",
+            (false, false) => "#626b76",
+        };
+        let alignment = if checked { "flex-end" } else { "flex-start" };
+        doc.set_attribute(
+            self.track,
+            "style",
+            &format!(
+                "display:{display}; box-sizing:border-box; width:34px; height:18px; \
+                 padding:2px; border-radius:9px; background:{background}; \
+                 align-items:center; justify-content:{alignment}; flex-shrink:0;"
+            ),
+        );
     }
 
     fn toggle(&mut self, window: &mut Window) {
@@ -104,11 +145,11 @@ impl Checkbox {
 
 impl Component for Checkbox {
     fn observed_attributes(&self) -> &[&str] {
-        &["checked", "disabled"]
+        &["checked", "disabled", "switch"]
     }
 
     fn on_attribute_changed(&mut self, window: &mut Window, _name: &str, _v: Option<&str>) {
-        self.sync_mark(window);
+        self.render(window);
     }
 
     fn on_event(&mut self, window: &mut Window, event: &Event) {

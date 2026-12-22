@@ -1,5 +1,38 @@
 # Widgets
 
+## Switch appearance
+
+Use `<input type="checkbox" switch>` with a label for an on/off switch.
+The boolean `switch` attribute selects a track and thumb and exposes
+the Switch role in the desktop accessibility tree. Click, Space,
+`checked`, `Input` events, and form reset share the checkbox implementation.
+
+## Splitter
+
+`register_all` registers `<ui-splitter>`. Put the two panes in the
+`primary` and `secondary` slots and name the primary pane for the divider.
+
+```html
+<ui-splitter value="35" min="15" max="85"
+             aria-label="Folders" aria-controls="folders">
+  <nav id="folders" slot="primary">Folders</nav>
+  <main slot="secondary">Contents</main>
+</ui-splitter>
+```
+
+By default the vertical divider sits between side-by-side panes.
+Use `orientation="horizontal"` and give the splitter a CSS height
+to stack the panes. `value`, `min`, and `max` are integer percentages
+of the space available to the two panes, with defaults of 50, 0,
+and 100. `aria-labelledby` can reference a visible pane label.
+
+Drag the divider or focus it with Tab. The arrow keys along its movement
+axis change the value by five points. Home and End go to the configured
+limits. Enter moves to the minimum and restores the previous position.
+User adjustments update the host's `value` and emit an `Input` event
+with kind `resize`. The shadow divider exposes its orientation and
+range through the separator role.
+
 ## Input theming
 
 Single-line editable inputs inherit the [input theme variables](../../../../docs/spec-coverage-html.md#elements--forms)
