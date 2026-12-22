@@ -329,6 +329,13 @@ impl Component for Radio {
     }
 }
 
+struct SelectOption {
+    node: NodeId,
+    value: String,
+    label: String,
+    selected: bool,
+}
+
 /// `<select>` with `<option>` light children: closed it shows the
 /// selected option; clicking opens an absolutely-positioned popup
 /// built from the current options.
@@ -360,26 +367,38 @@ impl Select {
         doc.set_attribute(box_, "part", "control");
         doc.set_default_style(
             box_,
-            "display: block; border: 1px solid #888; border-radius: 4px; \
-             padding: 3px 8px; background: var(--input-background, white); min-width: 80px;",
+            "display: block; position: relative; min-width: 80px; border-radius: 4px; \
+             border: 1px solid var(--select-border, #888); padding: var(--select-padding, 3px 8px); \
+             background: var(--select-background, var(--input-background, white)); \
+             color: var(--select-color, black);",
         );
         let display = doc.create_element("span");
         doc.set_attribute(display, "part", "value");
+        doc.set_default_style(display, "padding-right: 16px;");
         doc.append(box_, display);
+        let arrow = doc.create_element("span");
+        doc.set_attribute(arrow, "aria-hidden", "true");
+        doc.set_default_style(
+            arrow,
+            "position: absolute; right: 8px; top: 0; bottom: 0; display: flex; align-items: center;",
+        );
+        doc.set_text(arrow, "▾");
+        doc.append(box_, arrow);
         doc.append(root, box_);
-        let mut sel = Select {
+        let sel = Select {
             host,
             display,
             rows: Vec::new(),
             popup: None,
             open: false,
         };
-        // Initial value: the selected (or first) option's label.
-        let default_index = sel.selected_index(window);
+        // Initial value: the selected (or first) option's value.
+        let options = sel.options(window);
+        let default_index = Self::selected_index(&options);
         let initial = default_index
-            .and_then(|i| sel.options(window).get(i).map(|(_, l)| l.clone()))
+            .map(|i| options[i].value.as_str())
             .unwrap_or_default();
-        window.document().set_attribute(host, "value", &initial);
+        window.document().set_attribute(host, "value", initial);
         // Capture the mount-time selection for form reset.
         if window
             .document()
@@ -394,55 +413,46 @@ impl Select {
                     .set_attribute(host, "data-default-index", &i.to_string());
             }
         }
-        sel.sync_display(window);
+        sel.sync_display(window, default_index.map(|i| &options[i]));
         sel
     }
 
-    /// The current options: (light option node, label text).
-    fn options(&self, window: &mut Window) -> Vec<(NodeId, String)> {
-        let doc = window.document();
-        let mut out = Vec::new();
-        let kids = doc.dom().children(self.host).to_vec();
-        for child in kids {
-            if let Some(el) = doc.dom().element(child) {
-                if el.tag == "option" {
-                    let label = el.attr("value").map(str::to_string).unwrap_or_else(|| {
-                        let text_node = doc.dom().children(child).first().copied();
-                        text_node
-                            .and_then(|t| doc.dom().text(t))
-                            .unwrap_or("")
-                            .to_string()
-                    });
-                    out.push((child, label));
+    fn options(&self, window: &mut Window) -> Vec<SelectOption> {
+        let dom = window.document().dom();
+        dom.children(self.host)
+            .iter()
+            .filter_map(|&node| {
+                let el = dom.element(node)?;
+                if el.tag != "option" {
+                    return None;
                 }
-            }
-        }
-        out
+                let text = dom.text_content(node);
+                let value = el.attr("value").unwrap_or(&text).to_owned();
+                let label = el
+                    .attr("label")
+                    .unwrap_or(if text.is_empty() { &value } else { &text })
+                    .to_owned();
+                let selected = el.attr("selected").is_some_and(truthy);
+                Some(SelectOption {
+                    node,
+                    value,
+                    label,
+                    selected,
+                })
+            })
+            .collect()
     }
 
-    fn selected_index(&self, window: &mut Window) -> Option<usize> {
-        let options = self.options(window);
+    fn selected_index(options: &[SelectOption]) -> Option<usize> {
         options
             .iter()
-            .position(|(node, _)| {
-                window
-                    .document()
-                    .dom()
-                    .element(*node)
-                    .and_then(|el| el.attr("selected"))
-                    .is_some_and(truthy)
-            })
-            .or(if options.is_empty() { None } else { Some(0) })
+            .position(|option| option.selected)
+            .or_else(|| (!options.is_empty()).then_some(0))
     }
 
-    fn sync_display(&mut self, window: &mut Window) {
-        let options = self.options(window);
-        let text = self
-            .selected_index(window)
-            .and_then(|i| options.get(i).map(|(_, l)| l.clone()))
-            .unwrap_or_default();
-        let doc = window.document();
-        doc.set_text(self.display, text);
+    fn sync_display(&self, window: &mut Window, option: Option<&SelectOption>) {
+        let text = option.map(|o| o.label.as_str()).unwrap_or_default();
+        window.document().set_text(self.display, text);
     }
 
     fn open_popup(&mut self, window: &mut Window) {
@@ -450,8 +460,8 @@ impl Select {
             return;
         }
         self.open = true;
-        let selected = self.selected_index(window);
         let options = self.options(window);
+        let selected = Self::selected_index(&options);
         let popup = window.document().create_element("div");
 
         let doc = window.document();
@@ -460,13 +470,15 @@ impl Select {
         doc.set_attribute(popup, "role", "listbox");
         doc.set_default_style(
             popup,
-            "position: absolute; top: 26px; left: 0; min-width: 100px; \
-             background: var(--popup-background, white); color: var(--popup-color, black); \
-             border: 1px solid var(--popup-border-color, #888); border-radius: var(--popup-radius, 4px); \
+            "position: absolute; top: 100%; left: 0; min-width: 100%; box-sizing: border-box; z-index: 1000; \
+             background: var(--popup-background, var(--select-background, white)); \
+             color: var(--popup-color, var(--select-color, black)); \
+             border: 1px solid var(--popup-border-color, var(--select-border, #888)); \
+             border-radius: var(--popup-radius, 4px); \
              box-shadow: var(--popup-shadow, 0 2px 6px rgba(0,0,0,0.2));",
         );
         self.rows.clear();
-        for (index, (_node, label)) in options.iter().enumerate() {
+        for (index, option) in options.iter().enumerate() {
             let row = doc.create_element("div");
             let active = selected == Some(index);
             doc.set_attribute(
@@ -479,13 +491,13 @@ impl Select {
             doc.set_default_style(
                 row,
                 if active {
-                    "padding: 3px 8px; color: var(--popup-selected-color); \
-                     background: var(--popup-selected-background, var(--popup-item-background, transparent));"
+                    "padding: var(--select-padding, 3px 8px); color: var(--popup-selected-color); \
+                     background: var(--popup-selected-background, var(--select-selected-background, var(--popup-item-background, #dbeafe)));"
                 } else {
-                    "padding: 3px 8px; background: var(--popup-item-background, transparent);"
+                    "padding: var(--select-padding, 3px 8px); background: var(--popup-item-background, transparent);"
                 },
             );
-            let t = doc.dom_mut().create_text(label.clone());
+            let t = doc.dom_mut().create_text(option.label.clone());
             doc.append(row, t);
             doc.append(popup, row);
             self.rows.push(row);
@@ -511,22 +523,29 @@ impl Select {
         self.rows.clear();
     }
 
+    fn mark_selected(window: &mut Window, options: &[SelectOption], index: usize) {
+        for (i, option) in options.iter().enumerate() {
+            window.set_attribute(
+                option.node,
+                "selected",
+                if i == index { "true" } else { "false" },
+            );
+        }
+    }
+
     fn choose(&mut self, window: &mut Window, index: usize) {
         let options = self.options(window);
-        let Some((node, label)) = options.get(index).cloned() else {
+        let Some(option) = options.get(index) else {
             return;
         };
-        for (opt, _) in &options {
-            window.set_attribute(*opt, "selected", "false");
-        }
-        window.set_attribute(node, "selected", "true");
-        window.set_attribute(self.host, "value", &label);
-        self.sync_display(window);
+        Self::mark_selected(window, &options, index);
+        window.set_attribute(self.host, "value", &option.value);
+        self.sync_display(window, Some(option));
         self.close_popup(window);
         window.dispatch(Event::Input(InputData {
             target: Some(self.host),
             kind: InputKind::Other("select".into()),
-            data: Some(label),
+            data: Some(option.value.clone()),
             is_composing: false,
         }));
     }
@@ -537,12 +556,24 @@ impl Component for Select {
         &["value"]
     }
 
-    fn on_attribute_changed(&mut self, window: &mut Window, _name: &str, _v: Option<&str>) {
-        self.sync_display(window);
+    fn on_attribute_changed(&mut self, window: &mut Window, _name: &str, value: Option<&str>) {
+        let options = self.options(window);
+        let selected = Self::selected_index(&options);
+        let mut index = selected;
+        if let Some(value) = value
+            && !selected.is_some_and(|i| options[i].value == value)
+            && let Some(matching) = options.iter().position(|o| o.value == value)
+        {
+            Self::mark_selected(window, &options, matching);
+            self.close_popup(window);
+            index = Some(matching);
+        }
+        self.sync_display(window, index.map(|i| &options[i]));
     }
 
     fn on_event(&mut self, window: &mut Window, event: &Event) {
         match event {
+            Event::Blur(d) if d.target == self.host => self.close_popup(window),
             Event::Click(d) => {
                 // A click on a popup row (an internal target) chooses
                 // the option — checked before the chrome toggle, since
@@ -581,9 +612,10 @@ impl Component for Select {
                         }
                     }
                     "ArrowDown" | "ArrowUp" if !self.open => {
-                        let n = self.options(window).len();
+                        let options = self.options(window);
+                        let n = options.len();
                         if n > 0 {
-                            let cur = self.selected_index(window).unwrap_or(0);
+                            let cur = Self::selected_index(&options).unwrap_or(0);
                             let delta = if d.key == "ArrowDown" { 1 } else { n - 1 };
                             self.choose(window, (cur + delta) % n);
                         }

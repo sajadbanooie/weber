@@ -234,6 +234,15 @@ fn select_keyboard_navigation() {
     assert!(window.document().dom().children(shadow).len() > 1, "open");
     key(&mut window, "Escape");
     assert_eq!(window.document().dom().children(shadow).len(), 1, "closed");
+
+    key(&mut window, "Enter");
+    window.blur();
+    window.pump();
+    assert_eq!(
+        window.document().dom().children(shadow).len(),
+        1,
+        "closed on blur"
+    );
 }
 
 #[test]
@@ -315,11 +324,8 @@ fn select_popup_clicks_do_not_fall_through_to_content_below() {
     // Open the popup.
     click(&mut window, s);
     let shadow = window.document().dom().shadow_root(s).unwrap();
-    let popup_rows: Vec<ui::dom::NodeId> = {
-        let kids = window.document().dom().children(shadow).to_vec();
-        let popup = *kids.last().unwrap();
-        window.document().dom().children(popup).to_vec()
-    };
+    let popup = window.document().dom().children(shadow)[1];
+    let popup_rows = window.document().dom().children(popup).to_vec();
 
     // A point on row 1 ("green"): the popup extends down over the
     // textarea — verify the overlap is real, then click through
@@ -335,6 +341,10 @@ fn select_popup_clicks_do_not_fall_through_to_content_below() {
             }
             lb.children.iter().find_map(|c| find(c, node))
         }
+        let host_box = find(&layout, s).expect("select box");
+        let popup_box = find(&layout, popup).expect("popup box");
+        assert!((popup_box.y - host_box.y - host_box.height).abs() < 1.0);
+        assert!(popup_box.width >= host_box.width);
         (
             find(&layout, popup_rows[1]).expect("row has a box"),
             find(&layout, t).expect("textarea box"),
@@ -401,4 +411,56 @@ fn popup_uses_shared_theme_and_host_scoped_parts() {
         window.document().dom().element(host).unwrap().attr("style"),
         Some("font-size: 15px")
     );
+}
+
+#[test]
+fn select_displays_labels_but_syncs_values() {
+    let mut window = fixture(
+        r#"<style>
+            #s { --select-background: #f0f; --select-color: #00f;
+                 --select-selected-background: #0f0; --select-padding: 7px 8px; }
+        </style>
+        <form id="f"><select id="s" name="language">
+            <option value="en">English</option><option value="fr">Français</option>
+        </select></form>"#,
+    );
+    let form = window.document().by_id("f").unwrap();
+    let host = window.document().by_id("s").unwrap();
+    let root = window.document().dom().shadow_root(host).unwrap();
+    let control = window.document().dom().children(root)[0];
+    let display = window.document().dom().children(control)[0];
+    assert_eq!(window.document().dom().text_content(display), "English");
+
+    window.set_attribute(host, "value", "fr");
+    window.pump();
+    assert_eq!(window.document().dom().text_content(display), "Français");
+    assert_eq!(window.form_data(form).get("language"), Some("fr"));
+
+    click(&mut window, host);
+    let scene = window.scene();
+    assert!(
+        scene
+            .rects
+            .iter()
+            .filter(|r| r.color == [1., 0., 1., 1.])
+            .count()
+            >= 2
+    );
+    assert!(scene.rects.iter().any(|r| r.color == [0., 1., 0., 1.]));
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.content == "English" && t.color == [0., 0., 1., 1.])
+    );
+    let popup = window.document().dom().children(root)[1];
+    let row = window.document().dom().children(popup)[0];
+    assert_eq!(window.document().dom().text_content(row), "English");
+    click(&mut window, row);
+    assert_eq!(
+        window.document().dom().element(host).unwrap().attr("value"),
+        Some("en")
+    );
+    assert_eq!(window.document().dom().text_content(display), "English");
+    assert_eq!(window.form_data(form).get("language"), Some("en"));
 }

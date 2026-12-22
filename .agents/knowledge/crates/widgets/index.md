@@ -14,6 +14,19 @@ exposes `selected`. Picker dialogs are ordinary light DOM under the body.
 Use `:root` for shared `--popup-*` properties because a dialog does not
 inherit from its triggering input. See `docs/spec-coverage-html.md` for CSS.
 
+## Select controls
+
+The popup opens below the host and closes on blur. Option labels come
+from `label` or the option text, with the value as a fallback for empty
+text. The host's `value`, user-generated `Input` event data and form
+submission use the option's `value` attribute or its text. Setting the
+host value to a matching option through `Window::set_attribute` updates
+the selection and label.
+
+The select accepts `--select-background`, `--select-color`,
+`--select-border`, `--select-padding` and `--select-selected-background`.
+Shared popup theme properties take precedence inside the popup.
+
 ## Switch appearance
 
 Use `<input type="checkbox" switch>` with a label for an on/off switch.
