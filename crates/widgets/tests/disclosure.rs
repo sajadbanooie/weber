@@ -165,7 +165,9 @@ fn details_keyboard_toggle_and_no_summary_fallback() {
 // ---- dialog ----------------------------------------------------------------
 
 fn dialog_fixture() -> (Window, ui::dom::NodeId) {
-    let mut window = Window::from_html(r#"<dialog id="dlg"><p>dialog body</p></dialog>"#);
+    let mut window = Window::from_html(
+        r#"<style>body { margin: 0 }</style><dialog id="dlg"><p>dialog body</p></dialog>"#,
+    );
     register_dialog(&mut window);
     window.pump();
     window.scene();
@@ -173,38 +175,57 @@ fn dialog_fixture() -> (Window, ui::dom::NodeId) {
     (window, host)
 }
 
-fn dialog_style(window: &mut Window, host: ui::dom::NodeId) -> String {
-    window
-        .document()
-        .dom()
-        .element(host)
-        .and_then(|el| el.attr("style"))
-        .unwrap_or("")
-        .to_string()
+fn dialog_box(window: &mut Window, host: ui::NodeId) -> Option<&ui::layout::LayoutBox> {
+    fn find(lb: &ui::layout::LayoutBox, host: ui::NodeId) -> Option<&ui::layout::LayoutBox> {
+        if lb.node == Some(host) {
+            return Some(lb);
+        }
+        lb.children.iter().find_map(|child| find(child, host))
+    }
+    find(window.document().layout_tree((800.0, 600.0)), host)
 }
 
 #[test]
 fn dialog_open_shows_overlay_and_focuses() {
     let (mut window, host) = dialog_fixture();
-    assert!(
-        dialog_style(&mut window, host).contains("display: none"),
-        "closed by default"
-    );
+    assert!(dialog_box(&mut window, host).is_none());
 
     window.set_attribute(host, "open", "true");
-    window.pump(); // deliver the focus events
-    let style = dialog_style(&mut window, host);
-    assert!(
-        style.contains("position: fixed"),
-        "open: overlay styling: {style}"
-    );
+    window.pump();
+    let lb = dialog_box(&mut window, host).unwrap();
+    assert_eq!((lb.x, lb.y, lb.width), (200.0, 90.0, 400.0));
+    assert_eq!(lb.background, ui::style::Color::rgb(255, 255, 255));
     assert_eq!(window.active_element(), host, "dialog takes focus on open");
 
     window.set_attribute(host, "open", "false");
-    assert!(
-        dialog_style(&mut window, host).contains("display: none"),
-        "closed again"
+    assert!(dialog_box(&mut window, host).is_none());
+}
+
+#[test]
+fn dialog_preserves_author_styles_across_modal_cycles() {
+    let mut window = Window::from_html(
+        r#"<style>dialog { display: flex; top: 32px; left: 48px; width: 300px;
+                           height: 160px; background: #123456; }</style>
+           <dialog id="dlg" style="width: 240px">custom</dialog>"#,
     );
+    register_dialog(&mut window);
+    window.pump();
+    let host = window.document().by_id("dlg").unwrap();
+    for _ in 0..2 {
+        assert!(dialog_box(&mut window, host).is_none());
+        window.show_modal(host);
+        let lb = dialog_box(&mut window, host).unwrap();
+        assert_eq!(
+            (lb.x, lb.y, lb.width, lb.height),
+            (48.0, 32.0, 240.0, 160.0)
+        );
+        assert_eq!(lb.background, ui::style::Color::rgb(18, 52, 86));
+        window.close_modal(host);
+        assert_eq!(
+            window.document().dom().element(host).unwrap().attr("style"),
+            Some("width: 240px")
+        );
+    }
 }
 
 #[test]

@@ -903,6 +903,14 @@ impl StyleEngine for StyloEngine {
                 }
             }
 
+            // Keep closed dialogs hidden even when the author sets
+            // display (e.g. flex) for the open dialog.
+            if let Some(element) = doc.element(node)
+                && element.tag == "dialog"
+                && matches!(element.attr("open"), None | Some("false"))
+            {
+                style.display = style_core::Display::None;
+            }
             *map.ensure(node) = style;
         }
         map

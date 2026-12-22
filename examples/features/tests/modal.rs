@@ -18,14 +18,6 @@ fn click(w: &mut ui::Window, target: ui::NodeId) {
     w.pump();
 }
 
-fn style_of(w: &mut ui::Window, node: ui::NodeId) -> String {
-    w.document()
-        .dom()
-        .element(node)
-        .and_then(|e| e.attr("style").map(str::to_string))
-        .unwrap_or_default()
-}
-
 #[test]
 fn opening_shows_the_dialog_and_closing_releases_it() {
     let mut w = window();
@@ -36,18 +28,13 @@ fn opening_shows_the_dialog_and_closing_releases_it() {
     let close = w.document().by_id("close-modal").expect("close button");
     let modal = w.document().by_id("modal").expect("dialog");
 
-    assert!(
-        style_of(&mut w, modal).contains("display: none"),
-        "dialog starts hidden: {}",
-        style_of(&mut w, modal)
-    );
+    let visible = |w: &mut ui::Window| {
+        box_center(w.document().layout_tree((800.0, 600.0)), modal).is_some()
+    };
+    assert!(!visible(&mut w), "dialog starts hidden");
 
     click(&mut w, open);
-    let opened_style = style_of(&mut w, modal);
-    assert!(
-        !opened_style.contains("display: none"),
-        "opening revealed the dialog: {opened_style:?}"
-    );
+    assert!(visible(&mut w), "opening revealed the dialog");
     assert!(w.is_modal(modal), "dialog is modal");
 
     // It is actually painted (not just styled visible).
@@ -84,11 +71,7 @@ fn opening_shows_the_dialog_and_closing_releases_it() {
     // The close button inside the modal must still receive clicks.
     click(&mut w, close);
     assert!(!w.is_modal(modal), "closing released the modal trap");
-    assert!(
-        style_of(&mut w, modal).contains("display: none"),
-        "closing hid the dialog: {}",
-        style_of(&mut w, modal)
-    );
+    assert!(!visible(&mut w), "closing hid the dialog");
 
     // And the page is interactive again: reopen it.
     click(&mut w, open);

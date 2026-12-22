@@ -235,6 +235,20 @@ pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
                 style.font_weight = 700;
                 style.text_align = crate::TextAlign::Center;
             }
+            // Dialog geometry and paint are defaults. Author rules and
+            // inline styles can override each property independently.
+            "dialog" => {
+                style.position = Position::Fixed;
+                style.inset.top = Length::Percent(15.0);
+                style.inset.left = Length::Percent(25.0);
+                style.width = Length::Percent(50.0);
+                style.background = Color::rgb(255, 255, 255);
+                style.border_width = Sides::new(1.0);
+                style.border_color = Sides::new(Color::rgb(136, 136, 136));
+                style.border_radius = Corners::new(6.0);
+                style.padding = Sides::new(Length::px(16.0));
+                style.z_index = Some(1000);
+            }
             "button" => {
                 style.padding = Sides {
                     top: Length::px(3.0),

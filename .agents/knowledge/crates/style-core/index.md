@@ -17,6 +17,14 @@ Key public surface (`src/lib.rs`):
   (paint-only changes can reuse the cached layout; see
   `../../architecture/dirty-model.md`).
 
+## Dialog styling
+
+`apply_ua_style` supplies the default fixed position, size, background,
+border, padding and stacking order for `<dialog>`. Author CSS overrides
+these defaults. After the cascade, Stylo hides dialogs with missing
+`open` or `open="false"` even when an author sets `display: flex`.
+The widget handles focus and events without rewriting inline styles.
+
 ## CSS filters
 
 - `Filter` enum (`values.rs`) covers the full Filter Effects Level 1 set:

@@ -255,9 +255,10 @@ fieldset's top border; remaining children into the content slot.
 Space/Enter on the summary toggles the host's `open` attribute;
 content is slotted and hidden while closed; a `toggle` custom event
 fires (it bubbles, a deviation — the spec's does not). `<dialog>` —
-`open` shows a fixed-position overlay box (crude centering without
-transforms; the widget replaces the host's `style`), opening focuses
-it (`tabindex=-1`, outside the Tab order), Escape emits `cancel` then
+`open` shows a fixed overlay with `top: 15%`, `left: 25%`, `width: 50%`,
+automatic height and a white background. Override these defaults with
+a stylesheet or inline CSS. Opening focuses the dialog
+(`tabindex=-1`, outside the Tab order). Escape emits `cancel` then
 closes with `close`. `iframe` is natively focusable and laid out as a
 replaced element whose content box is an external surface (see
 **Done — iframe** below).

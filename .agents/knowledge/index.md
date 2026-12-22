@@ -112,7 +112,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 | `app` | build.rs platform, generated boot module, and [desktop window configuration and shutdown](crates/app/index.md) |
 | `compiler` | Three codegen backends (engine/code/macro) |
 | `dom` | Document tree: elements, text, shadow roots, attributes |
-| `style-core` | Shared computed-style vocabulary (colors, lengths, transforms) |
+| `style-core` | Shared computed-style vocabulary, UA styles and dialog defaults |
 | `style-stylo` | Servo's Stylo selector matching and cascade |
 | `layout` | Box layout: taffy + cosmic-text |
 | `paint` | Scene vocabulary + PaintBackend trait (dependency-free) |

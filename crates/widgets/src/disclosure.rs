@@ -132,18 +132,10 @@ pub fn register_details(window: &mut Window) {
     });
 }
 
-/// The fixed overlay box while `open` (crude centering: no transforms
-/// yet). Author `style` on the host is replaced while the widget owns
-/// it — a documented v1 gap.
-const DIALOG_OPEN_STYLE: &str = "display: block; position: fixed; top: 15%; left: 25%; \
-    width: 50%; background: white; border: 1px solid #888; border-radius: 6px; \
-    padding: 16px; z-index: 1000;";
-const DIALOG_CLOSED_STYLE: &str = "display: none;";
-
 /// A `<dialog>`: `open` shows a fixed overlay box; Escape cancels.
 ///
-/// - The `open` attribute is the state of record; the widget restyles
-///   the host with it (no shadow tree — the content is the light DOM).
+/// - The `open` attribute is the state of record; CSS controls positioning,
+///   dimensions and background without changing the host’s inline style.
 /// - Opening focuses the dialog (`tabindex="-1"` by default, so it
 ///   stays out of the Tab order).
 /// - Escape (while focus is inside) emits a `cancel` custom event,
@@ -170,7 +162,9 @@ impl Dialog {
         }
         let mut d = Dialog { host, open: false };
         d.open = d.is_open(window);
-        d.sync(window);
+        if d.open {
+            window.focus(host);
+        }
         d
     }
 
@@ -183,24 +177,6 @@ impl Dialog {
             .is_some_and(truthy)
     }
 
-    fn sync(&mut self, window: &mut Window) {
-        let doc = window.document();
-        doc.set_attribute(
-            self.host,
-            "style",
-            if self.open {
-                DIALOG_OPEN_STYLE
-            } else {
-                DIALOG_CLOSED_STYLE
-            },
-        );
-        if self.open {
-            window.focus(self.host);
-        }
-    }
-}
-
-impl Dialog {
     /// `showModal()`.
     pub fn show_modal(&mut self, window: &mut Window) {
         window.show_modal(self.host);
@@ -225,8 +201,9 @@ impl Component for Dialog {
             return;
         }
         self.open = now;
-        self.sync(window);
-        if !now {
+        if now {
+            window.focus(self.host);
+        } else {
             window.emit_custom(self.host, "close", None, false);
         }
     }
