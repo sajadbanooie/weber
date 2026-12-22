@@ -98,3 +98,44 @@ fn resource_and_custom_paint_changes_cancel_pending_reuse() {
     assert_eq!(paints.get(), 2);
     assert_eq!(w.document().scene_reused_item_count(), 0);
 }
+
+#[test]
+#[ignore = "release zoom timing"]
+fn zoom_timing() {
+    let mut w = Window::from_html(&format!(
+        "<div id=panel>{}</div>",
+        "<div style='background:red'>row</div>".repeat(300)
+    ));
+    let panel = w.document().by_id("panel").unwrap();
+    w.scene();
+    let mut times = Vec::new();
+    for i in 0..520 {
+        let start = std::time::Instant::now();
+        w.motion(panel)
+            .scale(1.1 + (i % 100) as f32 * 0.001)
+            .rotate(i as f32);
+        std::hint::black_box(w.scene());
+        if i >= 20 {
+            times.push(start.elapsed());
+        }
+    }
+    times.sort();
+    eprintln!("zoom p95 {:?}", times[475]);
+}
+
+#[test]
+fn anchored_zoom_and_rotation_reuse_until_transform_clears() {
+    let mut w = Window::from_html("<div id=p style='width:80px;height:40px;background:red'></div>");
+    let p = w.document().by_id("p").unwrap();
+    w.motion(p).anchor(20., 20.).scale(1.2);
+    w.scene();
+    let builds = w.document().scene_build_count();
+    w.motion(p).scale(1.5).rotate(30.);
+    assert_eq!(w.hit_test((20., 20.)), Some(p));
+    w.scene();
+    assert_eq!(w.document().scene_build_count(), builds);
+    assert!(w.document().scene_reused_item_count() > 0);
+    w.motion(p).rotate(0.).scale(1.);
+    w.scene();
+    assert_eq!(w.document().scene_build_count(), builds + 1);
+}

@@ -60,9 +60,7 @@ Trace the existing event pump and redraw path first. Add batching only where rep
 
 ## 4. Scroll-specific invalidation
 
-Today, `Document::scroll_page_by` and `Document::scroll_by` in `crates/ui/src/lib.rs` call `mark_dirty()` when offsets change. Layout currently incorporates scroll offsets into box coordinates. Switching directly to repaint would leave those coordinates stale.
-
-Introduce `mark_scroll()` for wheel, trackpad, keyboard, scrollbar dragging and selection autoscroll. First reuse current styles while running the existing layout path. Then separate stable layout geometry from scroll-dependent positions in `crates/layout/src/lib.rs`. Derive positions from the original boxes and current offsets on each update to avoid cumulative drift. Recompute sticky constraints, respect fixed containing blocks and update scrollbar thumbs, clips and anchored popups. Painting, text selection and hit testing must agree on the resulting geometry.
+Page and container scrolling use `mark_scroll`. The layout tree stores original box coordinates and the incoming positioning context for each unique scroll container. A single container update visits that subtree and refreshes nested contexts. Page scrolling and mixed updates start at the root. Geometry reads still flush pending positions so input sees current targets. See [motion optimizations](weber-motion-optimizations.md) for measurements and interaction details.
 
 Apply relative deltas in order, clamping each against the current scroll range. Coalesce rendering while preserving scroll notifications and any invalidation caused by listeners. Fall back to layout when content or viewport changes invalidate the cached extents.
 
@@ -84,7 +82,7 @@ Moving a window without changing its size or scale should preserve the scene. Wh
 
 ## 6. Retain reusable scene subtrees
 
-Proceed if profiling shows scene construction remains a material cost after phases 1–5. Cache eligible subtrees in local coordinates and apply the current parent transform when assembling the scene. Begin with a static panel whose only change is translation. Keep the existing `Scene` output and `PaintBackend` contract.
+One eligible panel can reuse its scene ranges during translation, uniform scale and rotation. Assembly applies the parent and current gesture transforms to the original local geometry. The `Scene` output and `PaintBackend` contract are unchanged.
 
 Invalidate fragments when content, layout, descendant paint, resources or relevant ancestor effects change. Rebuild normally for unsupported clips, filters, custom painting or ordering dependencies. Bound memory per document, evict unused entries and release removed subtrees. Track assembly and copying costs separately because reuse may still require visiting every paint item.
 

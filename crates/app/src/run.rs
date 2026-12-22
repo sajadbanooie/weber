@@ -127,6 +127,9 @@ struct Shell {
 impl Shell {
     /// Map a winit event batch through the engine and deliver.
     fn handle_winit(&mut self, event: &WindowEvent) {
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.window.cancel_drag();
+        }
         if matches!(event, WindowEvent::Ime(_)) && self.ime_target.is_none() {
             return;
         }

@@ -635,3 +635,71 @@ fn listener_content_changes_refresh_ranges_before_the_next_delta() {
     assert_eq!(w.document().scroll_offset(list).1, 170.);
     assert_eq!(w.document().relayout_count(), layouts + 1);
 }
+
+#[test]
+#[ignore = "release wheel timing"]
+fn wheel_timing() {
+    let mut w = Window::from_html(&format!(
+        "<style>body{{margin:0}} #list{{height:100px;overflow:auto}}</style><div id=list>{}</div>{}",
+        "<div>row</div>".repeat(100),
+        "<div>unrelated</div>".repeat(1000)
+    ));
+    w.scene();
+    let list = w.document().by_id("list").unwrap();
+    let mut times = Vec::new();
+    for i in 0..220 {
+        let start = std::time::Instant::now();
+        for _ in 0..8 {
+            let target = w.hit_test((12., 12.)).unwrap();
+            wheel(&mut w, target, if i % 2 == 0 { 5. } else { -5. });
+        }
+        let input = start.elapsed();
+        std::hint::black_box(w.scene());
+        if i >= 20 {
+            times.push((input, start.elapsed()));
+        }
+        assert_eq!(
+            w.document().scroll_offset(list).1,
+            if i % 2 == 0 { 40. } else { 0. }
+        );
+    }
+    times.sort();
+    eprintln!("input p95 {:?}", times[190].0);
+    times.sort_by_key(|t| t.1);
+    eprintln!("through scene p95 {:?}", times[190].1);
+}
+
+#[test]
+fn scrollbar_drag_uses_resized_track_and_original_grab() {
+    let mut w = tall_fixture();
+    mouse(&mut w, Event::MouseDown, (796., 10.), 1);
+    w.set_viewport(800., 400.);
+    w.pump();
+    let sb = w
+        .document()
+        .scrollbar_at((796., 10.), (800., 400.))
+        .unwrap();
+    mouse(&mut w, Event::MouseMove, (796., 110.), 1);
+    let expected = 100. / (sb.track[3] - sb.thumb[3]) * sb.max_offset;
+    assert!((w.document().page_scroll().1 - expected).abs() < 0.01);
+}
+
+#[test]
+fn wheel_hit_targets_follow_scroll_and_new_stacking_contexts() {
+    let mut w = Window::from_html(
+        "<style>body{margin:0} #list{height:40px;overflow:auto} #list div{height:40px}</style>
+        <div id=list><div id=a></div><div id=b></div><div id=c></div></div>",
+    );
+    w.scene();
+    let id = |w: &mut Window, name| w.document().by_id(name).unwrap();
+    let a = id(&mut w, "a");
+    let b = id(&mut w, "b");
+    let c = id(&mut w, "c");
+    assert_eq!(w.hit_test((5., 5.)), Some(a));
+    wheel(&mut w, a, 40.);
+    assert_eq!(w.hit_test((5., 5.)), Some(b));
+    w.motion(c).translate(0., -40.);
+    assert_eq!(w.hit_test((5., 5.)), Some(c));
+    w.motion(c).clear();
+    assert_eq!(w.hit_test((5., 5.)), Some(b));
+}

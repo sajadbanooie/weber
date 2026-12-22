@@ -43,6 +43,10 @@ impl Effects {
         style_core::transform_mul(self.matrix(), local)
     }
 
+    pub(super) fn panel_matrix(self) -> Option<[f32; 6]> {
+        (self.horizontal == (0., 1.)).then(|| self.matrix())
+    }
+
     fn matrix(self) -> [f32; 6] {
         let (sin, cos) = self.degrees.to_radians().sin_cos();
         let (a, b) = (cos * self.scale, sin * self.scale);
@@ -158,16 +162,6 @@ impl<'a> Motion<'a> {
                     self.document.translations.remove(&self.node);
                 } else {
                     self.document.translations.insert(self.node, v);
-                    if self
-                        .document
-                        .retention
-                        .panel
-                        .as_ref()
-                        .is_some_and(|panel| panel.node == self.node)
-                    {
-                        self.document.retention.pending = true;
-                        return;
-                    }
                 }
             }
             Property::Scroll => {
@@ -186,7 +180,23 @@ impl<'a> Motion<'a> {
                 self.store(e);
             }
         }
-        self.document.mark_repaint();
+        // Keep the stacking context and its paint ranges only while a
+        // transform still establishes it. Opacity changes affect item colors.
+        if p != Property::Opacity
+            && self
+                .document
+                .retention
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.node == self.node)
+            && ((p == Property::Translate && v != (0., 0.))
+                || self.document.translations.contains_key(&self.node)
+                || self.effects().transformed())
+        {
+            self.document.retention.pending = true;
+        } else {
+            self.document.mark_repaint();
+        }
     }
 
     fn direct(mut self, p: Property, v: Pair) -> Self {

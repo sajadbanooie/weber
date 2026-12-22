@@ -728,6 +728,27 @@ fn range_drag_uses_track_geometry() {
         assert_eq!(resized, 320.);
         assert_eq!(w.hit_test((x + fraction * resized + 30., y)), Some(thumb));
     }
+    // Warm up hover, then stay within one step while each sample is presented.
+    let mut builds = 0;
+    for i in 0..20 {
+        w.dispatch(Event::MouseMove(ui::MouseData {
+            target: Some(track),
+            x: x + 30. + 0.75 * 320. + i as f32 * 0.05,
+            y,
+            button: ui::MouseButton::Left,
+            buttons: 1,
+            modifiers: ui::Modifiers::NONE,
+            detail: 1,
+            related_target: None,
+        }));
+        w.pump();
+        w.scene();
+        if i == 0 {
+            builds = w.document().scene_build_count();
+        }
+        assert_eq!(w.document().scene_build_count(), builds);
+        assert_eq!(value_of(&mut w, host), "75");
+    }
 }
 
 #[test]

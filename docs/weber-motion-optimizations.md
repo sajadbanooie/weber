@@ -1,10 +1,10 @@
 # Weber proposal — Motion optimizations by interaction
 
-**Draft for review · 22 December 2026**
+**Proposal and implementation notes · 23 December 2026**
 
 Start with scrolling, slider dragging and text selection. These exercise three different kinds of work on existing Weber controls. Scrolling moves content through a clip, a slider changes an observable value, and selection changes which text pixels are highlighted. Each can reuse different parts of the previous frame.
 
-The [interactive rendering proposal](weber-interactive-rendering.md) describes the eight implementation phases. This companion specifies how to apply them to individual interactions. The optimizations below are proposed behavior, including examples for future widgets and gestures.
+The [interactive rendering proposal](weber-interactive-rendering.md) describes the eight implementation phases. This companion specifies how to apply them to individual interactions. The implementation notes cover existing controls. The examples for future widgets and gestures remain proposals.
 
 ## Choose work by what changed
 
@@ -23,7 +23,9 @@ The [interactive rendering proposal](weber-interactive-rendering.md) describes t
 
 ## 1. Scrolling, sticky elements and floating controls
 
-Both [page and container scrolling](../crates/ui/src/lib.rs) currently call `mark_dirty()` when the offset changes. Start by counting cascades and layouts during a scroll-only trace. Reuse styles first. Once scroll offsets are separate from flow geometry, update only the affected scroll chain and its positioned descendants.
+[Page and container scrolling](../crates/ui/src/lib.rs) now use `mark_scroll`. A single container can reposition its own subtree using its cached parent context. Scrolling the page, changing multiple scroll roots before a geometry read, or encountering ambiguous boxes triggers a full position pass. Neither path requires a cascade or reflow while styles and flow geometry are stable.
+
+Wheel targeting still reads current positions for every event. When the root has no deferred positioned boxes, hit testing skips the search for that layer across scrolls. A scrollbar drag preserves the original grab offset and reads the current track and range on each move.
 
 - **Wheel and trackpad.** Apply relative deltas in order. At the top edge, a delta of −20 followed by +10 should leave the scroller 10 pixels down. Summing first would incorrectly leave it at zero.
 - **Scrollbar thumb.** Map the latest absolute pointer position to the current scroll range, preserving the original grab offset. Refresh the range if content or viewport dimensions change mid-drag.
@@ -34,7 +36,7 @@ Both [page and container scrolling](../crates/ui/src/lib.rs) currently call `mar
 
 ## 2. Continuous controls and live resizing
 
-For the [range control](../crates/widgets/src/controls.rs), convert the pointer position to a clamped, stepped value before scheduling paint. Preserve the existing unchanged-value check. Cache the track's local bounds while geometry is valid and use the current inverse transform for pointer mapping. Apply the same approach to seek bars and two-axis color pickers.
+For the [range control](../crates/widgets/src/controls.rs), convert the pointer position to a clamped, stepped value before scheduling paint. Preserve the existing unchanged-value check. `Document::box_fraction` caches the most recently queried track's child indices until layout changes. It reads current bounds and applies live inverse transforms on each sample. Apply the same approach to seek bars and two-axis color pickers.
 
 A [splitter](../crates/widgets/src/splitter.rs) changes available space. Live resizing must reflow content when widths change. An optional preview mode could move only a divider until release, but that changes when users see text wrap. Keep live resizing as the default. Preserve input events, keyboard behavior and accessibility values in both paths. Honor style invalidation caused by observable attributes and listeners.
 
@@ -44,7 +46,7 @@ A [splitter](../crates/widgets/src/splitter.rs) changes available space. Live re
 
 Reuse shaped runs and line geometry to compute the spans that entered or left a selection. Update both foreground and highlight colors where needed. A caret blink can reuse its last painted bounds. Moving focus may change CSS geometry, so process focus styles before deciding whether a ring-only repaint is safe.
 
-The [selection path](../crates/ui/src/window.rs) currently drives edge autoscroll from mouse movement. For continuous autoscroll, retain the latest pointer position and advance scrolling using elapsed frame time while the pointer remains outside the scrollport. Recompute the endpoint after scrolling, even if the device is stationary. Stop on release, cancellation, loss of the selection target or a clamped edge with no remaining motion.
+The [selection path](../crates/ui/src/window.rs) takes an immediate step on edge entry, then uses elapsed time and the latest pointer position. Each pixel of overshoot adds 60 CSS pixels per second up to 2,400 per axis. The endpoint follows newly exposed text even with a stationary pointer. Release, cancellation, focus loss in the desktop shell, loss of the anchor or reaching the scroll limit ends continuous frames.
 
 **Test** a stationary pointer beyond the edge for one second at two frame rates. Verify comparable travel, identical selected text within rounding tolerance and no further frames after release. Include reversed selections and a line rewrap during the gesture.
 
@@ -60,7 +62,7 @@ Move the insertion marker only when the target changes. Commit the model reorder
 
 Store the content point beneath the initial gesture centroid using the inverse of the starting transform. On every sample, choose the translation that maps that same point to the current centroid after scaling and rotation. Derive each transform from the gesture baseline to avoid drift. Rebase when the pointer count changes. Reject singular transforms before inverse hit testing.
 
-Reuse local scene geometry during a visual zoom. Refresh scale-sensitive raster content when necessary. A zoom that changes CSS viewport or text metrics must also take the viewport or layout path. For a swipe, constrain translation to the active axis and let release velocity determine the settling motion.
+One eligible panel now reuses scene geometry for translation, uniform scale and rotation, including anchored gestures. Changes to opacity, clipping, horizontal track effects or nested transforms use ordinary scene construction. Refresh scale-sensitive raster content when necessary. A zoom that changes CSS viewport or text metrics must also take the viewport or layout path. For a swipe, constrain translation to the active axis and let release velocity determine the settling motion.
 
 **Test** a pinch and rotation inside a scrolled, transformed parent. Verify that the anchor stays under the fingers and that lifting one finger causes no jump. Hit-test a small target after returning to the original scale.
 
@@ -81,6 +83,21 @@ During live resize, apply the latest dimensions for presentation while preservin
 **Test** moving within one display, crossing displays at constant logical size and resizing through a media breakpoint. Verify sharp text, accurate pointer mapping and correct popup alignment.
 
 ## Validation and rollout
+
+### Local CPU measurements
+
+Five alternating release runs compared commit `4b55722` and the updated implementation on the same machine using the same fixtures. Each cell reports the median of five p95 timings. These tests end at CPU scene assembly and exclude GPU work, presentation and display latency.
+
+| Trace | Baseline | Updated |
+|---|---:|---:|
+| Eight wheel events with hit testing and dispatch | 1.535 ms | 0.868 ms |
+| Same wheel burst including scene construction | 2.012 ms | 1.261 ms |
+| Uniform scale and rotation of a 300-row panel | 130.006 µs | 1.371 µs |
+| Translation of a 300-row panel | 1.264 µs | 0.798 µs |
+
+The wheel fixture has 100 rows in the scrollport and 1,000 unrelated rows. Translation already used retained geometry. Its timings overlapped across runs, so the comparison does not establish a translation speedup. Run the traces with `cargo test --release -p ui --test retention --test scroll timing -- --ignored --nocapture --test-threads=1`.
+
+### Further validation
 
 Compare each optimized trace with the same interaction forced through full recomputation. Record event order, final model values, hit targets and headless pixels. Count cascades, layouts, position updates, scene builds and painted area separately. Report p95 input-to-present latency and peak cache memory on the same hardware.
 

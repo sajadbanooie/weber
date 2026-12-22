@@ -236,6 +236,9 @@ pub struct Document {
     layout_dirty: bool,
     layout: Option<layout::PositionedLayout>,
     scroll_dirty: bool,
+    scroll_target: Option<NodeId>,
+    fraction_path: Option<(NodeId, Vec<usize>)>,
+    root_flow_only: bool,
     position_update_count: u64,
     /// Set when only a restyle may be needed (state pseudos) — see
     /// [`Document::mark_restyle`].
@@ -332,6 +335,9 @@ impl Document {
             layout_overrides: HashMap::new(),
             layout_dirty: false,
             scroll_dirty: false,
+            scroll_target: None,
+            fraction_path: None,
+            root_flow_only: false,
             position_update_count: 0,
             layout: None,
             restyle_only: false,
@@ -527,9 +533,16 @@ impl Document {
         self.update_styles_and_layout(self.last_viewport);
     }
 
-    fn mark_scroll(&mut self) {
+    fn mark_scroll(&mut self, target: Option<NodeId>) {
+        // Mixed scroll roots (including the page) require a full position pass.
+        self.scroll_target = if !self.scroll_dirty || self.scroll_target == target {
+            target
+        } else {
+            None
+        };
+        // Scroll changes coordinates, never the order of deferred layers.
         self.scroll_dirty = true;
-        self.mark_repaint();
+        self.invalidate_scene();
     }
 
     fn mark_layout(&mut self) {
@@ -549,6 +562,11 @@ impl Document {
     /// Scene-only repaint (selection, caret, component repaint
     /// requests): neither styles nor layout change.
     pub(crate) fn mark_repaint(&mut self) {
+        self.root_flow_only = false;
+        self.invalidate_scene();
+    }
+
+    fn invalidate_scene(&mut self) {
         self.retention.panel = None;
         self.retention.pending = false;
         self.scene = None;
@@ -973,7 +991,7 @@ impl Document {
             self.scroll.viewport_offset = (cx, cy);
             let root = self.doc.root();
             self.pending_events.push(Event::Scroll { target: root });
-            self.mark_scroll();
+            self.mark_scroll(None);
         }
     }
 
@@ -1051,14 +1069,14 @@ impl Document {
         let own = self
             .layout
             .as_ref()
-            .and_then(|lb| find_box(lb, node))
+            .and_then(|lb| lb.scroll_box(node).or_else(|| find_box(lb, node)))
             .map_or((0.0, 0.0), |b| (b.width, b.height));
         let (ox, oy) = self.scroll_offset(node);
         let (cx, cy) = self.scroll.clamp(node, x, y, own);
         if (cx, cy) != (ox, oy) {
             self.scroll.offsets.insert(node, (cx, cy));
             self.pending_events.push(Event::Scroll { target: node });
-            self.mark_scroll();
+            self.mark_scroll(Some(node));
         }
     }
 
@@ -1506,6 +1524,8 @@ impl Document {
             sizing.swap(&mut self.styles, node);
         }
         self.layout_dirty = false;
+        self.fraction_path = None;
+        self.root_flow_only = false;
         self.layout = Some(layout);
         self.relayout_count += 1;
     }
@@ -1541,10 +1561,12 @@ impl Document {
         self.adopt_viewport(viewport);
         self.update_styles_and_layout(viewport);
         if self.scroll_dirty {
-            self.layout
-                .as_mut()
-                .unwrap()
-                .reposition(&self.styles, &self.scroll);
+            let layout = self.layout.as_mut().unwrap();
+            if let Some(node) = self.scroll_target {
+                layout.reposition_container(node, &self.styles, &self.scroll);
+            } else {
+                layout.reposition(&self.styles, &self.scroll);
+            }
             self.scroll_dirty = false;
             self.position_update_count += 1;
         }
@@ -1607,7 +1629,16 @@ impl Document {
     pub fn hit_test(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<NodeId> {
         self.relayout_if_needed(viewport);
         let layout = self.layout.as_ref()?;
-        hit_node(layout, &self.visual_styles(), point, &self.doc)
+        let mut flow_only = self.root_flow_only;
+        let result = hit_context(
+            layout,
+            &self.visual_styles(),
+            point,
+            &self.doc,
+            &mut flow_only,
+        );
+        self.root_flow_only = flow_only;
+        result
     }
 
     /// Map a viewport point to fractions of a box, including all ancestor
@@ -1618,23 +1649,41 @@ impl Document {
         point: (f32, f32),
         viewport: (f32, f32),
     ) -> Option<(f32, f32)> {
-        fn visit(
-            lb: &LayoutBox,
-            node: NodeId,
-            point: (f32, f32),
-            styles: &VisualStyles,
-        ) -> Option<(f32, f32)> {
-            let (x, y) = unxf_point(lb, styles, point)?;
+        fn locate(lb: &LayoutBox, node: NodeId, path: &mut Vec<usize>) -> bool {
             if lb.node == Some(node) {
-                return (lb.width > 0. && lb.height > 0.)
-                    .then(|| ((x - lb.x) / lb.width, (y - lb.y) / lb.height));
+                return true;
             }
-            lb.children
-                .iter()
-                .find_map(|child| visit(child, node, (x, y), styles))
+            for (i, child) in lb.children.iter().enumerate() {
+                path.push(i);
+                if locate(child, node, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
         }
         self.relayout_if_needed(viewport);
-        visit(self.layout.as_ref()?, node, point, &self.visual_styles())
+        let mut lb = &**self.layout.as_ref()?;
+        if self
+            .fraction_path
+            .as_ref()
+            .is_none_or(|(id, _)| *id != node)
+        {
+            let mut path = Vec::new();
+            if !locate(lb, node, &mut path) {
+                return None;
+            }
+            self.fraction_path = Some((node, path));
+        }
+        // Only child indices survive a scroll or transform. Read live geometry.
+        let styles = self.visual_styles();
+        let mut local = point;
+        for &i in &self.fraction_path.as_ref()?.1 {
+            local = unxf_point(lb, &styles, local)?;
+            lb = &lb.children[i];
+        }
+        let (x, y) = unxf_point(lb, &styles, local)?;
+        (lb.width > 0. && lb.height > 0.).then(|| ((x - lb.x) / lb.width, (y - lb.y) / lb.height))
     }
 
     fn visual_styles(&self) -> VisualStyles<'_> {
@@ -1667,8 +1716,18 @@ impl Document {
             self.retention.pending = false;
             if self.last_viewport == viewport && fragments.is_empty() {
                 let panel = self.retention.panel.as_ref().unwrap();
+                let mut local = self
+                    .effects
+                    .get(&panel.node)
+                    .map_or([1., 0., 0., 1., 0., 0.], |effect| {
+                        effect.panel_matrix().expect("eligible retained transform")
+                    });
+                if let Some(&(x, y)) = self.translations.get(&panel.node) {
+                    local[4] += x;
+                    local[5] += y;
+                }
                 self.retention.assembled_items +=
-                    panel.assemble(self.scene.as_mut().unwrap(), self.translations[&panel.node]);
+                    panel.assemble(self.scene.as_mut().unwrap(), local);
             } else {
                 self.mark_repaint();
             }
@@ -1698,13 +1757,19 @@ impl Document {
                 }
             }
             let mut painters = std::mem::take(&mut self.canvas_painters);
-            let candidate = if self.translations.len() == 1
+            let candidate = if self.translations.len() <= 1
                 && painters.is_empty()
                 && fragments.is_empty()
                 && sel.is_none()
                 && caret.is_none()
             {
-                self.translations.keys().next().copied()
+                self.translations.keys().next().copied().or_else(|| {
+                    if self.effects.len() != 1 {
+                        return None;
+                    }
+                    let (&id, effect) = self.effects.iter().next()?;
+                    effect.transformed().then_some(id)
+                })
             } else {
                 None
             };
@@ -2100,6 +2165,16 @@ fn hit_node(
     point: (f32, f32),
     doc: &dom::Document,
 ) -> Option<NodeId> {
+    hit_context(lb, styles, point, doc, &mut false)
+}
+
+fn hit_context(
+    lb: &LayoutBox,
+    styles: &VisualStyles,
+    point: (f32, f32),
+    doc: &dom::Document,
+    flow_only: &mut bool,
+) -> Option<NodeId> {
     // Into the box's local space (its CSS transform, inverted).
     let point = unxf_point(lb, styles, point)?;
     // Check clipping after inversion, including for deferred positioned boxes.
@@ -2109,7 +2184,10 @@ fn hit_node(
     // Stacking-context level: the hoisted positioned layer first
     // (topmost = highest z / latest deferred), then in-flow content.
     let mut deferred: Vec<(i32, &LayoutBox)> = Vec::new();
-    collect_context_deferred(lb, styles, &mut deferred);
+    if !*flow_only {
+        collect_context_deferred(lb, styles, &mut deferred);
+        *flow_only = deferred.is_empty();
+    }
     deferred.sort_by_key(|d| d.0); // stable: deferral order within a z
     for (_, b) in deferred.iter().rev() {
         let hit = if is_stacking_context(b, styles) || clips_overflow(b, styles) {
@@ -2613,7 +2691,7 @@ fn drain_deferred(
                 styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, inner,
             );
             if let Some(panel) = panel {
-                cx.panel = panel.finish(scene, styles.translation(lb).unwrap());
+                cx.panel = panel.finish(scene, box_transform(lb, styles).unwrap());
             }
         } else {
             build_layers(

@@ -1379,7 +1379,10 @@ fn resize_and_scale_changes_match_fresh_rendering() {
         let mut reference = WgpuBackend::new_headless(w, h);
         reference.set_scale_factor(scale as f32);
         reference.present(fresh.scene());
-        assert!(pixels == reference.read_pixels(), "width {width}, scale {scale}");
+        assert!(
+            pixels == reference.read_pixels(),
+            "width {width}, scale {scale}"
+        );
         let offset = ((h / 2 - 1) * w + w / 2 - 1) as usize * 4;
         let channel = if width >= 100 { 2 } else { 0 };
         assert_eq!(pixels[offset + channel], 255);
@@ -1411,14 +1414,19 @@ fn translated_panel_matches_full_rebuild() {
                     .set_attribute(panel, "style", "overflow:hidden"),
                 _ => {}
             }
-            w.visual(panel).translate(5. + step as f32 * 4., 10.);
+            w.visual(panel)
+                .translate(5. + step as f32 * 4., 10.)
+                .scale(1. + step as f32 * 0.02)
+                .rotate(step as f32 * 2.);
         }
         // Clearing and restoring the override forces normal stacking and paint.
         let panel = reference.document().by_id("panel").unwrap();
         reference.visual(panel).clear();
         reference
             .visual(panel)
-            .translate(5. + step as f32 * 4., 10.);
+            .translate(5. + step as f32 * 4., 10.)
+            .scale(1. + step as f32 * 0.02)
+            .rotate(step as f32 * 2.);
         let before = cached.document().scene_reused_item_count();
         gpu.present(cached.scene());
         let pixels = gpu.read_pixels();

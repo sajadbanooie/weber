@@ -220,6 +220,7 @@ fn drag_past_the_edge_autoscrolls_extends_and_clips() {
     window.scene();
     let list = window.document().by_id("list").unwrap();
 
+    window.advance_time(std::time::Duration::ZERO);
     let first = text_box(&mut window, "item 00");
     // Start the drag on the first line.
     down(&mut window, at_offset(&first, 0), false);
@@ -250,9 +251,12 @@ fn drag_past_the_edge_autoscrolls_extends_and_clips() {
     assert_eq!(a, anchor, "anchor preserved (its text may be clipped away)");
     assert_ne!(f.node, a.node, "selection extended to newly revealed text");
 
-    // Drag further out: scrolls more, anchor still intact.
+    // Repeated samples do not accelerate the frame clock.
     let passes = window.document().relayout_count();
     drag(&mut window, below);
+    assert_eq!(window.document().scroll_offset(list).1, 30.);
+    window.advance_time(std::time::Duration::from_secs_f64(1. / 60.));
+    window.scene();
     assert_eq!(window.document().relayout_count(), passes);
     assert_eq!(window.document().scroll_offset(list).1, 60.0);
     let focus = selection(&mut window).unwrap().1;
@@ -282,4 +286,47 @@ fn drag_past_the_edge_autoscrolls_extends_and_clips() {
     );
     let _ = hl;
     up(&mut window, below);
+    assert!(!window.wants_frame());
+}
+
+#[test]
+fn stationary_selection_is_frame_rate_independent_and_stops() {
+    use std::time::Duration;
+    fn trace(hz: u32) -> (f32, String) {
+        let mut w = Window::from_html(&format!(
+            "<style>body{{margin:0}} #list{{height:60px;overflow:auto}}</style><div id=list>{}</div>",
+            (0..100)
+                .map(|i| format!("<div>line {i}</div>"))
+                .collect::<String>()
+        ));
+        w.advance_time(Duration::ZERO);
+        w.scene();
+        let list = w.document().by_id("list").unwrap();
+        let first = text_box(&mut w, "line 0");
+        down(&mut w, at_offset(&first, 0), false);
+        drag(&mut w, (10., 65.));
+        for _ in 0..hz {
+            assert!(w.wants_frame());
+            w.advance_time(Duration::from_secs_f64(1. / f64::from(hz)));
+            w.scene();
+        }
+        let offset = w.document().scroll_offset(list).1;
+        let text = w.document().selected_text((800., 600.)).unwrap();
+        assert!((offset - 305.).abs() < 0.01);
+        assert!(text.contains("line 10"));
+        w.advance_time(Duration::from_secs(30));
+        w.scene();
+        w.advance_time(Duration::from_millis(17));
+        w.scene();
+        assert!(!w.wants_frame());
+        drag(&mut w, (10., -5.));
+        assert!(w.wants_frame());
+        w.cancel_drag();
+        assert!(!w.wants_frame());
+        (offset, text)
+    }
+    let a = trace(60);
+    let b = trace(120);
+    assert!((a.0 - b.0).abs() < 0.01);
+    assert_eq!(a.1, b.1);
 }

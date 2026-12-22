@@ -28,11 +28,14 @@ fn nested_scroll_matches_full_layout_in_both_directions() {
     let popup = d.by_id("popup").unwrap();
     let fixed = d.by_id("fixed").unwrap();
     let mut gpu = WgpuBackend::new_headless(240, 180);
-    for delta in [12.25, 45.5, 37., -50., -44.75] {
+    for (i, delta) in [12.25, 45.5, 37., -50., -44.75].into_iter().enumerate() {
         let counts = (d.style_pass_count(), d.relayout_count());
         d.scroll_by(inner, 0., delta);
-        d.scroll_by(outer, 0., delta / 5.);
-        d.scroll_page_by(0., delta / 10.);
+        // Alternate isolated inner scrolls with the mixed-root fallback.
+        if i % 2 == 0 {
+            d.scroll_by(outer, 0., delta / 5.);
+            d.scroll_page_by(0., delta / 10.);
+        }
         let y = 30. - d.scroll_offset(outer).1 - d.page_scroll().1;
         let point = (14., y + (35. - d.scroll_offset(inner).1).max(4.) + 9.);
         let snapshot = |d: &mut ui::Document| {

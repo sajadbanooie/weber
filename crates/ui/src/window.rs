@@ -178,16 +178,18 @@ pub struct ListenerId(pub usize);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TimerId(pub u64);
 
-/// State of an in-progress scrollbar drag: the grab point within the
-/// thumb and the geometry mapping pointer position to scroll offset.
+/// Preserve the grab point while the track and scroll range change.
 #[derive(Clone, Copy)]
 struct ScrollbarDrag {
     container: Option<NodeId>,
     vertical: bool,
     grab: f32,
-    track_start: f32,
-    travel: f32,
-    max_offset: f32,
+}
+
+struct SelectionScroll {
+    point: (f32, f32),
+    last: Duration,
+    anchor: NodeId,
 }
 
 struct ListenerEntry {
@@ -246,6 +248,7 @@ pub struct Window {
     /// A mouse drag selection is in progress (left button went down
     /// on document text and hasn't been released).
     selecting: bool,
+    selection_scroll: Option<SelectionScroll>,
     /// A scrollbar drag is in progress (press landed on a scrollbar).
     scrollbar_drag: Option<ScrollbarDrag>,
     /// A left press awaiting its post-delivery double-click check
@@ -307,6 +310,7 @@ impl Window {
             hovered: None,
             active: None,
             selecting: false,
+            selection_scroll: None,
             pending_dblclick: None,
             last_mousedown: None,
             scrollbar_drag: None,
@@ -1170,6 +1174,13 @@ impl Window {
 
     // ---- event dispatch ----------------------------------------------------
 
+    /// End engine-owned drags on loss of platform pointer input.
+    pub fn cancel_drag(&mut self) {
+        self.selecting = false;
+        self.selection_scroll = None;
+        self.scrollbar_drag = None;
+    }
+
     /// Queue an input event for delivery. Default actions (focus on
     /// mousedown, Tab navigation, wheel scrolling) run AFTER
     /// listeners, and only if no listener called
@@ -1210,12 +1221,11 @@ impl Window {
                     }
                 }
             }
-            Event::MouseUp(_) => {
+            Event::MouseUp(_) | Event::PointerCancel(_) => {
                 if self.active.take().is_some() {
                     self.document.mark_restyle();
                 }
-                self.selecting = false;
-                self.scrollbar_drag = None;
+                self.cancel_drag();
             }
             _ => {}
         }
@@ -1226,6 +1236,7 @@ impl Window {
         match &event {
             Event::MouseDown(d) if d.button == MouseButton::Left => {
                 let point = (d.x, d.y);
+                self.cancel_drag();
                 // A modal `<dialog>` blocks text selection behind it.
                 let allowed = self.point_allows_selection(point);
                 // A press on a scrollbar starts a thumb drag instead
@@ -1261,16 +1272,39 @@ impl Window {
             Event::MouseMove(d) if self.scrollbar_drag.is_some() => {
                 let drag = self.scrollbar_drag.unwrap();
                 let pointer = if drag.vertical { d.y } else { d.x };
-                let value = if drag.travel > 0.0 {
-                    (pointer - drag.track_start - drag.grab) / drag.travel * drag.max_offset
-                } else {
-                    0.0
+                let doc = &mut self.document;
+                doc.relayout_if_needed(self.viewport);
+                let current = match drag.container {
+                    None => doc.page_scrollbar(drag.vertical, self.viewport),
+                    Some(id) => doc
+                        .layout
+                        .as_ref()
+                        .and_then(|layout| {
+                            layout
+                                .scroll_box(id)
+                                .or_else(|| crate::find_box(layout, id))
+                        })
+                        .and_then(|lb| {
+                            crate::Scrollbar::for_container(lb, &doc.styles, &doc.scroll)
+                                .into_iter()
+                                .flatten()
+                                .find(|sb| sb.vertical == drag.vertical)
+                        }),
                 };
-                self.document
-                    .scroll_abs(drag.container, drag.vertical, value);
+                if let Some(sb) = current {
+                    let i = usize::from(drag.vertical);
+                    let travel = sb.track[i + 2] - sb.thumb[i + 2];
+                    if travel > 0. {
+                        let value = (pointer - sb.track[i] - drag.grab) / travel * sb.max_offset;
+                        doc.scroll_abs(drag.container, drag.vertical, value);
+                    }
+                } else {
+                    self.scrollbar_drag = None;
+                }
             }
             Event::MouseMove(d) if self.selecting => {
                 let point = (d.x, d.y);
+                let previous = self.selection_scroll.take();
                 // Dragging a selection outside a modal can't extend
                 // past the backdrop.
                 if !self.point_allows_selection(point) {
@@ -1282,7 +1316,11 @@ impl Window {
                 } else {
                     // Dragged off the text: auto-scroll the region
                     // toward the pointer and extend at its edge.
-                    select_event_at = self.autoscroll_selection(point);
+                    if let Some(previous) = previous {
+                        self.selection_scroll = Some(SelectionScroll { point, ..previous });
+                    } else {
+                        select_event_at = self.autoscroll_selection(point, self.now(), 1.);
+                    }
                 }
             }
             _ => {}
@@ -1320,8 +1358,18 @@ impl Window {
     /// text that scrolls out of view stays selected (offsets are in
     /// text coordinates, not pixels). Returns the Select event target
     /// when the selection changed.
-    fn autoscroll_selection(&mut self, point: (f32, f32)) -> Option<NodeId> {
+    fn autoscroll_selection(
+        &mut self,
+        point: (f32, f32),
+        now: Duration,
+        frames: f32,
+    ) -> Option<NodeId> {
         let (anchor, _) = self.document.selection()?;
+        if !crate::visual_connected(self.document.dom(), anchor.node)
+            || !self.modal_allows_target(anchor.node)
+        {
+            return None;
+        }
         let container = self.document.scrollable_ancestor(anchor.node);
         let vp = self.viewport;
         let region = match container {
@@ -1332,7 +1380,7 @@ impl Window {
             }
             None => [0.0, 0.0, vp.0, vp.1],
         };
-        let step = |overshoot: f32| overshoot.clamp(-40.0, 40.0);
+        let step = |overshoot: f32| overshoot.clamp(-40.0, 40.0) * frames;
         let dx = if point.0 > region[0] + region[2] {
             step(point.0 - (region[0] + region[2]))
         } else if point.0 < region[0] {
@@ -1350,9 +1398,39 @@ impl Window {
         if dx == 0.0 && dy == 0.0 {
             return None;
         }
+        if region[2] < 1. || region[3] < 1. {
+            return None;
+        }
+        let offset = |doc: &crate::Document| {
+            container.map_or_else(|| doc.page_scroll(), |n| doc.scroll_offset(n))
+        };
+        let before = offset(&self.document);
         match container {
             Some(n) => self.document.scroll_by(n, dx, dy),
             None => self.document.scroll_page_by(dx, dy),
+        }
+        let after = offset(&self.document);
+        let (w, h) = match container {
+            Some(id) => self
+                .document
+                .scroll
+                .extents
+                .get(&id)
+                .copied()
+                .unwrap_or_default(),
+            None => self.document.scroll.page_extent,
+        };
+        let can_move = |pos: f32, delta: f32, limit: f32| {
+            (delta > 0. && pos < limit) || (delta < 0. && pos > 0.)
+        };
+        if before != after
+            && (can_move(after.0, dx, w - region[2]) || can_move(after.1, dy, h - region[3]))
+        {
+            self.selection_scroll = Some(SelectionScroll {
+                point,
+                last: now,
+                anchor: anchor.node,
+            });
         }
         // Extend at the clamped edge point — the content just moved
         // under it, revealing further text to select.
@@ -1395,9 +1473,6 @@ impl Window {
             container: sb.container,
             vertical: sb.vertical,
             grab,
-            track_start,
-            travel,
-            max_offset: sb.max_offset,
         });
         true
     }
@@ -2218,9 +2293,35 @@ impl Window {
         self.document.advance_animations(now, self.viewport);
         let pending = self.document.pending_events.len();
         self.document.tick_motion(now);
+        let mut selected = false;
+        if let Some(SelectionScroll {
+            point,
+            last,
+            anchor,
+        }) = self.selection_scroll.take()
+            && self
+                .document
+                .selection()
+                .is_some_and(|(a, _)| a.node == anchor)
+            && self.point_allows_selection(point)
+        {
+            let elapsed = now.saturating_sub(last);
+            if elapsed.is_zero() {
+                self.selection_scroll = Some(SelectionScroll {
+                    point,
+                    last,
+                    anchor,
+                });
+            } else if let Some(target) =
+                self.autoscroll_selection(point, now, elapsed.as_secs_f32() * 60.)
+            {
+                self.event_queue.push(Event::Select { target });
+                selected = true;
+            }
+        }
         // A release may reach the scroll limit on the last scheduled frame.
         // Deliver its notification even if no further input arrives.
-        if self.document.pending_events.len() > pending {
+        if selected || self.document.pending_events.len() > pending {
             self.pump();
         }
         // Paint hooks: when the scene is stale, lay out first (the
@@ -2250,7 +2351,7 @@ impl Window {
     /// transitions/animations, or pending animation-frame callbacks) —
     /// the embedder should keep repainting while true.
     pub fn wants_frame(&self) -> bool {
-        self.document.animating() || !self.raf_queue.is_empty()
+        self.selection_scroll.is_some() || self.document.animating() || !self.raf_queue.is_empty()
     }
 
     /// Resolve a point (CSS pixels) to the deepest node containing

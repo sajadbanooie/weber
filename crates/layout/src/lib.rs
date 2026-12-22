@@ -175,9 +175,16 @@ pub fn layout_tree(
 /// One tree plus its unscrolled, pre-positioning origins in paint order.
 /// The tree is read-only outside layout so the preorder stays aligned.
 pub struct PositionedLayout {
+    scroll_roots: HashMap<NodeId, ScrollRoot>,
     root: LayoutBox,
     origins: Vec<(f32, f32)>,
     viewport: (f32, f32),
+}
+
+struct ScrollRoot {
+    path: Vec<usize>,
+    origin: usize,
+    context: Option<PositionContext>,
 }
 
 impl std::ops::Deref for PositionedLayout {
@@ -239,7 +246,24 @@ impl PositionedLayout {
             0.,
         );
         float_pass(&mut root, doc, styles, &mut ifcs, &floats);
-        fn capture(lb: &mut LayoutBox, styles: &StyleMap, origins: &mut Vec<(f32, f32)>) {
+        fn capture(
+            lb: &mut LayoutBox,
+            styles: &StyleMap,
+            origins: &mut Vec<(f32, f32)>,
+            scroll: &ScrollState,
+            roots: &mut HashMap<NodeId, ScrollRoot>,
+            path: &mut Vec<usize>,
+        ) {
+            if let Some(id) = lb.node.filter(|id| scroll.extents.contains_key(id)) {
+                roots
+                    .entry(id)
+                    .and_modify(|r| r.origin = usize::MAX)
+                    .or_insert_with(|| ScrollRoot {
+                        path: path.clone(),
+                        origin: origins.len(),
+                        context: None,
+                    });
+            }
             origins.push((lb.x, lb.y));
             if lb.node.and_then(|n| styles.get(n)).is_some() {
                 lb.children.sort_by_key(|c| {
@@ -249,19 +273,63 @@ impl PositionedLayout {
                         .unwrap_or(0)
                 });
             }
-            for child in &mut lb.children {
-                capture(child, styles, origins);
+            for (i, child) in lb.children.iter_mut().enumerate() {
+                path.push(i);
+                capture(child, styles, origins, scroll, roots, path);
+                path.pop();
             }
         }
         let mut origins = Vec::new();
-        capture(&mut root, styles, &mut origins);
+        let mut scroll_roots = HashMap::new();
+        capture(
+            &mut root,
+            styles,
+            &mut origins,
+            scroll,
+            &mut scroll_roots,
+            &mut Vec::new(),
+        );
+        scroll_roots.retain(|_, r| r.origin != usize::MAX);
         let mut layout = Self {
+            scroll_roots,
             root,
             origins,
             viewport,
         };
         layout.reposition(styles, scroll);
         layout
+    }
+
+    /// A unique scroll container can reuse its parent's positioning context.
+    /// Full passes and outer scrolls refresh all nested contexts.
+    pub fn reposition_container(&mut self, node: NodeId, styles: &StyleMap, scroll: &ScrollState) {
+        let Some(root) = self.scroll_roots.get(&node) else {
+            return self.reposition(styles, scroll);
+        };
+        let Some(context) = root.context else {
+            return self.reposition(styles, scroll);
+        };
+        let mut lb = &mut self.root;
+        for &i in &root.path {
+            lb = &mut lb.children[i];
+        }
+        apply_positioning(
+            lb,
+            styles,
+            scroll,
+            self.viewport,
+            context,
+            &mut self.origins[root.origin..].iter(),
+            &mut self.scroll_roots,
+        );
+    }
+
+    pub fn scroll_box(&self, node: NodeId) -> Option<&LayoutBox> {
+        let mut lb = &self.root;
+        for &i in &self.scroll_roots.get(&node)?.path {
+            lb = &lb.children[i];
+        }
+        Some(lb)
     }
 
     /// Recompute viewport coordinates without measuring, shaping or sorting.
@@ -287,6 +355,7 @@ impl PositionedLayout {
             self.viewport,
             context,
             &mut self.origins.iter(),
+            &mut self.scroll_roots,
         );
     }
 }
@@ -523,13 +592,15 @@ fn apply_positioning(
     viewport: (f32, f32),
     mut ctx: PositionContext,
     origins: &mut std::slice::Iter<'_, (f32, f32)>,
+    roots: &mut HashMap<NodeId, ScrollRoot>,
 ) {
+    let incoming = ctx;
     let &(x, y) = origins.next().expect("origin for each layout box");
     lb.x = x + ctx.shift.0;
     lb.y = y + ctx.shift.1;
     let Some(style) = lb.node.and_then(|n| styles.get(n)) else {
         for child in &mut lb.children {
-            apply_positioning(child, styles, scroll, viewport, ctx, origins);
+            apply_positioning(child, styles, scroll, viewport, ctx, origins, roots);
         }
         return;
     };
@@ -644,6 +715,9 @@ fn apply_positioning(
             // direct sticky children travels with the scrollable overflow.
             port = padding_box;
             if let Some(id) = lb.node {
+                if let Some(root) = roots.get_mut(&id) {
+                    root.context = Some(incoming);
+                }
                 let (x, y) = scroll.offsets.get(&id).copied().unwrap_or_default();
                 let (w, h) = scroll.extents.get(&id).copied().unwrap_or_default();
                 ctx.shift.0 -= x;
@@ -664,7 +738,7 @@ fn apply_positioning(
         ctx.port = port;
         ctx.bounds = bounds;
         for child in &mut lb.children {
-            apply_positioning(child, styles, scroll, viewport, ctx, origins);
+            apply_positioning(child, styles, scroll, viewport, ctx, origins, roots);
         }
     }
 }

@@ -175,3 +175,29 @@ fn fixed_children_follow_only_their_fixed_containing_block() {
     assert_eq!(box_xy(&mut w, "viewport"), (10., 8.));
     assert_eq!(box_xy(&mut w, "local"), (10., 23.));
 }
+
+#[test]
+fn nested_scroll_contexts_match_full_layout_after_outer_and_mixed_scrolls() {
+    let mut w = scroller(
+        "<div id=inner><div id=s></div><div id=f></div><div id=rows></div></div><div id=tail></div>",
+        "#inner{height:80px;overflow:auto;transform:translateX(1px)} #s{top:3px}
+        #f{position:fixed;top:10px;width:10px;height:10px} #rows,#tail{height:500px}",
+    );
+    let outer = w.document().by_id("sc").unwrap();
+    let inner = w.document().by_id("inner").unwrap();
+    let trace = [(12., 0.), (0., 25.), (8., 7.), (0., -15.)];
+    let run = |w: &mut Window, full: bool| {
+        trace.map(|(dy, nested)| {
+            w.document().scroll_by(outer, 0., dy);
+            w.document().scroll_by(inner, 0., nested);
+            if full {
+                let _ = w.document().dom_mut();
+            }
+            ["s", "f", "rows"].map(|id| box_xy(w, id))
+        })
+    };
+    let actual = run(&mut w, false);
+    w.document().scroll_abs(Some(outer), true, 0.);
+    w.document().scroll_abs(Some(inner), true, 0.);
+    assert_eq!(actual, run(&mut w, true));
+}

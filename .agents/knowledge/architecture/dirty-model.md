@@ -46,7 +46,9 @@ uniform scale or clockwise rotation in degrees. Changing the anchor
 preserves the displayed transform. Translation is applied last. Opacity
 multiplies CSS opacity. Range controls use `horizontal(shift, scale)`
 relative to box width and `Document::box_fraction` for inverse mapping.
-Observable input value changes still follow normal attribute invalidation.
+The last queried box path is cached until relayout. Each sample still reads
+live bounds and inverse transforms. Observable input value changes still
+follow normal attribute invalidation.
 
 The animation builder starts on drop (250 ms, CSS ease by default).
 `spring()` selects a critically damped release. `momentum` and
@@ -56,13 +58,13 @@ cancels the release. `Window::scene` advances drivers from elapsed window
 time, including virtual time, and delivers scroll events before painting.
 See `crates/ui/src/motion.rs` and `crates/ui/tests/motion.rs`.
 
-## Reusing a translated panel
+## Reusing a transformed panel
 
-A single nonzero visual translation can establish a reusable stacking
+A single transient translation, uniform scale or rotation can establish a reusable stacking
 context in `drain_deferred`. The initial build records four ranges into
 the document's existing scene and the parent transform. Subsequent moves
 coalesce until the next scene read. Assembly replaces each item's matrix
-from the parent and latest displacement, preserving local geometry and
+from the parent and latest gesture matrix, preserving local geometry and
 global paint order. Hit testing reads the live override independently.
 
 `crates/ui/src/retention.rs` bounds this metadata to 128 bytes per document.
@@ -73,7 +75,7 @@ scroll, resource replacement and removal. Clipped or filtered subtrees,
 nested CSS transforms, custom painting, surfaces, selection, caret and
 ambiguous ordering use normal construction. The headless comparison in
 `crates/paint-wgpu/tests/offscreen.rs` forces rebuilds by clearing and
-restoring the translation. Run its ignored `panel_frame_timing` test in
+restoring the gesture. Run its ignored `panel_frame_timing` test in
 release mode with `--nocapture` to compare frames including GPU readback.
 
 ## Overlay damage and presentation
@@ -175,6 +177,17 @@ Page and container deltas clamp in order and queue a Scroll event for
 each change. A pending content or size change refreshes the ranges first.
 The next geometry read or scene build updates positions from the original
 box origins, including sticky constraints and fixed containing blocks.
+A single uniquely indexed scroller reuses its incoming positioning context
+and preorder origin index. Repositioning refreshes nested contexts. Mixed
+roots, page movement and ambiguous paths use the full position pass.
+Hit testing can reuse the absence of a deferred root layer across scrolls,
+never a prior event target. Scrollbar drags resolve current geometry by
+container and axis while preserving the original grab offset.
+
+Selection edge scrolling takes one immediate step, then `Window::scene`
+advances from elapsed time while `wants_frame()` is true. Embedders should
+call `Window::cancel_drag` on loss of platform pointer input.
+
 A full layout consumes pending scroll work. Track scroll-only passes with
 `Document::position_update_count()`. See `crates/ui/tests/scroll.rs` and
 `crates/paint-wgpu/tests/scroll.rs` for work counts and pixel comparisons.
