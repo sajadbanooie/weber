@@ -119,6 +119,29 @@ Separate scene reuse from partial presentation. Reuse unchanged scene content wh
 
 **Acceptance test.** Compare every frame against a full redraw while blinking a caret, dragging a selection across text and moving a shadowed tooltip over overlapping content. Hide the tooltip and resize the surface. Check for stale pixels and measure repainted area and frame time.
 
+### Phase 8 implementation and measurements
+
+The wgpu experiment is opt-in with `WEBER_DAMAGE=1`. It retains one frame of
+ordered quads and uses a single conservative damage rectangle. The existing
+scene builder and backend trait are unchanged. The pixel test compares every
+overlay frame against full rendering on a persistent texture and through the
+desktop copy path, including removal, scale changes and target recreation.
+
+Run `cargo test --release -p paint-wgpu --lib measure_overlays -- --ignored --nocapture`
+to replay 150 measured frames after warm-up at 960 × 480 physical pixels and
+3× scale. One local headless run gave the following results.
+
+| Drawing path | Mean scene area repainted | Median | p95 |
+|---|---:|---:|---:|
+| Full redraw | 100% | 0.880 ms | 1.089 ms |
+| Persistent target | 3.53% | 0.700 ms | 1.009 ms |
+| Persistent target plus full surface copy | 3.53% | 1.126 ms | 1.437 ms |
+
+Times include backend preparation, tracking and GPU completion for prebuilt
+scenes. They exclude UI work, swapchain acquisition and display latency.
+The copy touches the whole output and outweighed the savings on this trace,
+so normal rendering still uses full redraws.
+
 ## Rollout and measurement
 
 Record a baseline before phase 1. Replay identical drag, scroll, resize, animation and overlay traces in release builds on the same hardware, viewport and scale factor. Count full and incremental style passes, layouts, position updates and scene builds. Track retained bytes and damaged area. Report median and p95 frame time alongside input-to-present latency. Use deterministic UI tests for work counts and headless rendering tests for visual equivalence.

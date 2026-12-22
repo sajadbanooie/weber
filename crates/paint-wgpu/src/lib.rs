@@ -17,12 +17,33 @@ use cosmic_text::{
 };
 use paint::{PaintBackend, Scene, TextItem};
 
+mod damage;
+use damage::{History, Region};
+
+enum DrawOp {
+    Backdrop {
+        offset: u32,
+        clip: Option<paint::Clip>,
+    },
+    /// A rect run: instance range + rect indices (clips).
+    Rects { start: u32, rects: Vec<u32> },
+    /// One image: instance offset + image index.
+    Image { offset: u32, image: u32 },
+    /// One gradient: instance offset + gradient index.
+    Gradient { offset: u32, gradient: u32 },
+    /// A text run: shaped glyphs starting at `start`.
+    Text {
+        start: u32,
+        glyphs: Vec<(Instance, CacheKey)>,
+    },
+}
+
 const MAX_INSTANCES: u64 = 4096;
 
 /// One instanced quad: rects, images, and text glyphs all use it;
 /// shaders read the fields they care about.
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
@@ -511,6 +532,11 @@ enum Target {
 }
 
 pub struct WgpuBackend {
+    history: Option<History>,
+    #[cfg(test)]
+    damage: Option<Region>,
+    #[cfg(test)]
+    simulate_surface: bool,
     target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -910,12 +936,28 @@ impl WgpuBackend {
             sampler,
             text_sampler,
             scale: 1.0,
+            history: (std::env::var_os("WEBER_DAMAGE").as_deref() == Some("1".as_ref()))
+                .then(History::default),
+            #[cfg(test)]
+            damage: None,
+            #[cfg(test)]
+            simulate_surface: false,
         }
     }
 
     /// CSS→physical pixel scale. Scene geometry stays in CSS pixels.
     pub fn set_scale_factor(&mut self, scale: f32) {
-        self.scale = scale.max(0.01);
+        let scale = scale.max(0.01);
+        if self.scale != scale {
+            self.reset_history();
+            self.scale = scale;
+        }
+    }
+
+    fn reset_history(&mut self) {
+        if let Some(history) = &mut self.history {
+            *history = History::default();
+        }
     }
 
     /// A backend that renders into an offscreen texture — for tests
@@ -1497,6 +1539,7 @@ impl PaintBackend for WgpuBackend {
         if (width, height) != (self.config.width, self.config.height) {
             self.backdrop = None;
         }
+        self.reset_history();
         self.config.width = width;
         self.config.height = height;
         match &mut self.target {
@@ -1585,6 +1628,7 @@ impl PaintBackend for WgpuBackend {
                 }
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                     surface.configure(&self.device, &self.config);
+                    self.reset_history();
                     return;
                 }
                 Err(e) => panic!("surface error: {e}"),
@@ -1606,23 +1650,6 @@ impl PaintBackend for WgpuBackend {
         // per-run write would be overwritten by the next run's.
         let mut rect_instances: Vec<Instance> = Vec::new();
         let mut textured_instances: Vec<Instance> = Vec::new();
-        enum DrawOp {
-            Backdrop {
-                offset: u32,
-                clip: Option<paint::Clip>,
-            },
-            /// A rect run: instance range + rect indices (clips).
-            Rects { start: u32, rects: Vec<u32> },
-            /// One image: instance offset + image index.
-            Image { offset: u32, image: u32 },
-            /// One gradient: instance offset + gradient index.
-            Gradient { offset: u32, gradient: u32 },
-            /// A text run: shaped glyphs starting at `start`.
-            Text {
-                start: u32,
-                glyphs: Vec<(Instance, CacheKey)>,
-            },
-        }
         let mut ops = Vec::new();
         let mut k = 0;
         while k < scene.order.len() {
@@ -1760,6 +1787,37 @@ impl PaintBackend for WgpuBackend {
             }
             k = e;
         }
+        let damage = self.history.as_mut().and_then(|history| {
+            if rect_instances.len() >= MAX_INSTANCES as usize {
+                *history = History::default();
+                return None;
+            }
+            history.update(
+                scene,
+                &ops,
+                &rect_instances,
+                &textured_instances,
+                self.scale,
+                (self.config.width, self.config.height),
+            )
+        });
+        #[cfg(test)]
+        {
+            self.damage = damage;
+        }
+        // Load preserves the rest of the attachment. An opaque white quad
+        // inside the scissor restores the normal clear color before replay.
+        let white = rect_instances.len() as u32;
+        if damage.is_some() {
+            rect_instances.push(Instance::plain(
+                [-1., -1.],
+                [
+                    self.config.width as f32 / self.scale + 2.,
+                    self.config.height as f32 / self.scale + 2.,
+                ],
+                [1.; 4],
+            ));
+        }
         if !rect_instances.is_empty() {
             self.queue.write_buffer(
                 &self.rect_instance_buffer,
@@ -1775,17 +1833,32 @@ impl PaintBackend for WgpuBackend {
             );
         }
 
-        // A surface need only support rendering. Keep the frame sampleable
-        // offscreen only when a backdrop interrupts normal paint order.
+        // Swapchain contents are undefined on acquisition. Preserve our own
+        // attachment and copy it to each new surface, even on unchanged frames.
+        let preserve = self.history.is_some() && matches!(frame, Frame::Surface(_));
+        #[cfg(test)]
+        let preserve = preserve || self.simulate_surface;
         let needs_blur = ops.iter().any(|op| matches!(op, DrawOp::Backdrop { .. }));
-        if needs_blur && self.backdrop.is_none() {
+        if (preserve || needs_blur) && self.backdrop.is_none() {
             self.backdrop = Some(self.backdrop());
         }
-        let backdrop = self.backdrop.as_ref().filter(|_| needs_blur);
+        let backdrop = self.backdrop.as_ref().filter(|_| preserve || needs_blur);
         let target = backdrop.map_or(&view, |b| &b.frame);
         let clear = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
-        {
-            let mut pass = color_pass(&mut encoder, target, clear);
+        if damage.is_none_or(|r| r.area() > 0) {
+            let load = if damage.is_some() {
+                wgpu::LoadOp::Load
+            } else {
+                clear
+            };
+            let mut pass = color_pass(&mut encoder, target, load);
+            if let Some(Region(x, y, right, bottom)) = damage {
+                pass.set_scissor_rect(x, y, right - x, bottom - y);
+                pass.set_pipeline(&self.rect_pipeline);
+                pass.set_bind_group(0, &self.rect_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
+                pass.draw(0..6, white..white + 1);
+            }
             for op in &ops {
                 match op {
                     DrawOp::Backdrop { offset, clip } => {
@@ -1801,6 +1874,7 @@ impl PaintBackend for WgpuBackend {
                         pass = color_pass(&mut encoder, target, wgpu::LoadOp::Load);
                         if apply_scissor(
                             &mut pass,
+                            damage,
                             *clip,
                             self.scale,
                             self.config.width,
@@ -1830,6 +1904,7 @@ impl PaintBackend for WgpuBackend {
                             }
                             if apply_scissor(
                                 &mut pass,
+                                damage,
                                 clip,
                                 self.scale,
                                 self.config.width,
@@ -1848,6 +1923,7 @@ impl PaintBackend for WgpuBackend {
                         };
                         if !apply_scissor(
                             &mut pass,
+                            damage,
                             img.clip,
                             self.scale,
                             self.config.width,
@@ -1877,6 +1953,7 @@ impl PaintBackend for WgpuBackend {
                         };
                         if !apply_scissor(
                             &mut pass,
+                            damage,
                             g.clip,
                             self.scale,
                             self.config.width,
@@ -1906,6 +1983,7 @@ impl PaintBackend for WgpuBackend {
                             };
                             if !apply_scissor(
                                 &mut pass,
+                                damage,
                                 if inst._clip_on > 0.5 {
                                     Some(inst.clip)
                                 } else {
@@ -2022,33 +2100,25 @@ fn leak_once(s: String) -> &'static str {
 /// to a 1×1 corner would both fail validation and leak pixels).
 fn apply_scissor(
     pass: &mut wgpu::RenderPass<'_>,
+    damage: Option<Region>,
     clip: Option<paint::Clip>,
     scale: f32,
     surface_w: u32,
     surface_h: u32,
 ) -> bool {
-    match clip {
-        Some([x, y, w, h]) => {
-            let sx = (x * scale).max(0.0) as u32;
-            let sy = (y * scale).max(0.0) as u32;
-            // Right/bottom edges clamped into the target. When the
-            // intersection is empty (fully outside), sx >= ex or
-            // sy >= ey and we skip; otherwise sx < ex <= surface_w,
-            // so the rect is contained.
-            let ex = ((x + w) * scale).max(0.0).min(surface_w as f32) as u32;
-            let ey = ((y + h) * scale).max(0.0).min(surface_h as f32) as u32;
-            let (sw, sh) = (ex.saturating_sub(sx), ey.saturating_sub(sy));
-            if sw == 0 || sh == 0 {
-                return false;
-            }
-            pass.set_scissor_rect(sx, sy, sw, sh);
-            true
-        }
-        None => {
-            pass.set_scissor_rect(0, 0, surface_w, surface_h);
-            true
-        }
+    let Region(mut left, mut top, mut right, mut bottom) =
+        damage.unwrap_or(Region(0, 0, surface_w, surface_h));
+    if let Some([x, y, w, h]) = clip {
+        left = left.max((x * scale) as u32);
+        top = top.max((y * scale) as u32);
+        right = right.min(((x + w) * scale) as u32);
+        bottom = bottom.min(((y + h) * scale) as u32);
     }
+    if left >= right || top >= bottom {
+        return false;
+    }
+    pass.set_scissor_rect(left, top, right - left, bottom - top);
+    true
 }
 
 impl WgpuBackend {

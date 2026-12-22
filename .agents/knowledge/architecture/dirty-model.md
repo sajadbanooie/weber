@@ -76,6 +76,25 @@ ambiguous ordering use normal construction. The headless comparison in
 restoring the translation. Run its ignored `panel_frame_timing` test in
 release mode with `--nocapture` to compare frames including GPU readback.
 
+## Overlay damage and presentation
+
+Set `WEBER_DAMAGE=1` before creating a wgpu backend to try partial drawing.
+This is independent of UI invalidation and panel reuse. The backend still
+prepares the scene. It retains one ordered snapshot of rendered quads,
+including glyph keys, texture identities, transforms and clips. After
+matching the common prefix and suffix, it unions old and new transformed
+bounds in physical pixels. Shadows and outlines already have their own
+geometry. Removal therefore restores the last painted area.
+
+The backend clears that region to white and replays paint order with each
+scissor intersected against it. An unchanged frame skips scene drawing.
+Headless targets preserve pixels directly. Desktop targets retain a private
+frame and copy it to each acquired surface. Backdrop sampling, unavailable
+history, uncertain bounds, a full rect buffer or damage covering at least
+half the target require full drawing. Scale changes and target recreation
+discard history. See `crates/paint-wgpu/src/damage.rs` for the pixel tests
+and the phase 8 section of `docs/weber-interactive-rendering.md` for timing.
+
 ## Tier Details
 
 ### 1. `mark_dirty` — Full Relayout + Restyle
