@@ -1,8 +1,8 @@
-# Weber proposal — Faster dragging and resizing
+# Weber proposal — Faster motion, scrolling and resizing
 
 **Draft for review · 22 December 2026**
 
-Expose temporary visual and layout changes through typed Rust APIs. Let Weber decide when it can reuse computed styles, layout and scene data. Start with a draggable panel and a live splitter. Use those workloads to decide whether retaining scene fragments justifies the added memory and complexity.
+Expose temporary visual and layout changes through typed Rust APIs. Let Weber decide when it can reuse computed styles, layout geometry, visual positions and scene data. Start with a draggable panel, a live splitter and a scrolling list. Use those workloads to decide whether retaining scene fragments justifies the added memory and complexity.
 
 The cache should hold the latest valid work for each document. A drag rarely revisits an exact coordinate, and storing a style map for every window size would grow memory throughout the gesture.
 
@@ -10,7 +10,9 @@ The cache should hold the latest valid work for each document. A drag rarely rev
 
 | Change | Style computation | Layout | Scene |
 |---|---|---|---|
-| Panel translation | Reuse current styles | Reuse | Rebuild initially, reuse eligible fragments in phase 5 |
+| Panel translation | Reuse current styles | Reuse | Rebuild initially, reuse eligible fragments in phase 6 |
+| Scroll offset | Reuse current styles | Update positions and clips only | Rebuild or reuse fragments |
+| Caret blink | Reuse current styles | Reuse | Repaint affected region when safe in phase 8 |
 | Live pane width | Reuse current styles | Reflow | Rebuild |
 | Window size, proven independent styles | Reuse current styles | Reflow | Rebuild |
 | Window size, changed or unknown CSS dependencies | Run cascade | Reflow | Rebuild |
@@ -56,7 +58,17 @@ Trace the existing event pump and redraw path first. Add batching only where rep
 
 **Acceptance test.** Issue 100 writes before a redraw. With no intervening reads, expect one scene build and at most one layout pass. Insert a geometry read midway and verify it sees the intermediate size. Ensure a final release or cancellation cannot be overwritten by a queued move.
 
-## 4. Viewport-aware style reuse
+## 4. Scroll-specific invalidation
+
+Today, `Document::scroll_page_by` and `Document::scroll_by` in `crates/ui/src/lib.rs` call `mark_dirty()` when offsets change. Layout currently incorporates scroll offsets into box coordinates. Switching directly to repaint would leave those coordinates stale.
+
+Introduce `mark_scroll()` for wheel, trackpad, keyboard, scrollbar dragging and selection autoscroll. First reuse current styles while running the existing layout path. Then separate stable layout geometry from scroll-dependent positions in `crates/layout/src/lib.rs`. Derive positions from the original boxes and current offsets on each update to avoid cumulative drift. Recompute sticky constraints, respect fixed containing blocks and update scrollbar thumbs, clips and anchored popups. Painting, text selection and hit testing must agree on the resulting geometry.
+
+Apply relative deltas in order, clamping each against the current scroll range. Coalesce rendering while preserving scroll notifications and any invalidation caused by listeners. Fall back to layout when content or viewport changes invalidate the cached extents.
+
+**Acceptance test.** Scroll nested containers in both directions through sticky thresholds. Compare pixels, hit targets, scrollbar positions and selection endpoints with full layout. Include fixed children, edge autoscroll and a listener that changes content. With stable geometry and styles, the final path should run zero cascades and zero flex or grid layout passes.
+
+## 5. Viewport-aware style reuse
 
 Route both `Window::set_viewport` and platform resize dispatch in `crates/ui/src/window.rs` through the same invalidation decision. Listeners must still observe the new dimensions immediately.
 
@@ -66,18 +78,49 @@ For example, shrinking from 1200 to 900 CSS pixels can reuse styles when the onl
 
 Keep dependency tracking inside the style engine. Use a full cascade when proof is unavailable, dependencies have changed or a broader restyle is pending. Preserve compatibility with alternate engines and avoid required changes to `StyleEngine`. Consider per-node dependency tracking only after measuring the conservative version.
 
+Moving a window without changing its size or scale should preserve the scene. When crossing monitors, check the new scale factor, logical viewport and scale-dependent raster resources before reuse.
+
 **Acceptance test.** Replay a resize in both directions across a breakpoint. Compare against forced full recomputation for media queries, viewport units, percentages, inherited values and resize listeners that mutate the DOM. Check that the independent case skips cascade while updating layout.
 
-## 5. Retain reusable scene subtrees
+## 6. Retain reusable scene subtrees
 
-Proceed if profiling shows scene construction remains a material cost after phases 1–4. Cache eligible subtrees in local coordinates and apply the current parent transform when assembling the scene. Begin with a static panel whose only change is translation. Keep the existing `Scene` output and `PaintBackend` contract.
+Proceed if profiling shows scene construction remains a material cost after phases 1–5. Cache eligible subtrees in local coordinates and apply the current parent transform when assembling the scene. Begin with a static panel whose only change is translation. Keep the existing `Scene` output and `PaintBackend` contract.
 
 Invalidate fragments when content, layout, descendant paint, resources or relevant ancestor effects change. Rebuild normally for unsupported clips, filters, custom painting or ordering dependencies. Bound memory per document, evict unused entries and release removed subtrees. Track assembly and copying costs separately because reuse may still require visiting every paint item.
 
 **Acceptance test.** Compare headless pixels and hit targets with reuse enabled and disabled. Exercise overlapping panels, scrolling, clipped children and content mutation during drag. Require a measurable frame-time improvement and bounded memory before enabling retention by default.
 
+## 7. Unified motion and animation API
+
+Evolve the phase 1 prototype into one public entry point for direct manipulation and time-driven motion. Keep `visual` experimental until the naming decision so callers have one API to learn. Both modes write the same transient values and follow the same composition and cleanup rules.
+
+```rust
+// Pan and pinch around a gesture anchor.
+window.motion(surface).translate(dx, dy).scale(zoom);
+
+// Animate a released panel to its resting position.
+window.motion(panel).animate()
+    .translate(target_x, target_y)
+    .duration(Duration::from_millis(250))
+    .ease(Easing::EaseOut);
+```
+
+Use Weber's animation clock and frame scheduling. A new gesture takes control at the currently displayed value, cancelling the previous driver for that property. Retarget from the current sample. Stop requesting frames when motion settles or the node disappears. Start with timed easing. Add springs and momentum after interruption and cancellation are deterministic. Route inertial scrolling through phase 4 so it respects scroll limits and notifications.
+
+Use visual updates for slider thumbs, color picker handles, swipe gestures and drag previews. Keep input values and accessibility state current. Reordering list items still requires layout when their flow positions change. For pan, pinch and rotation, preserve the content point under the gesture anchor.
+
+**Acceptance test.** Advance the virtual clock through a release, interrupt halfway with a new drag and verify continuity. Check cancellation, removal and idle frame scheduling. Verify that pinch zoom keeps the anchor stable and that hit testing follows the transformed content.
+
+## 8. Overlay and damage-region caching
+
+Track changed screen regions internally for carets, focus rings, selection highlights, slider thumbs, resize handles and floating elements such as tooltips and dropdowns. Include both previous and current painted bounds, expanded for shadows, outlines and filter effects. On removal include the last visible bounds. Repaint intersecting content in paint order so exposed pixels are restored.
+
+Separate scene reuse from partial presentation. Reuse unchanged scene content where possible, but restrict drawing to damaged regions only when the renderer can preserve unaffected pixels. Fall back to a full redraw for uncertain bounds, unsupported effects, surface recreation or widespread damage. Keep the existing backend contract and measure the cost of tracking regions before enabling this path by default.
+
+**Acceptance test.** Compare every frame against a full redraw while blinking a caret, dragging a selection across text and moving a shadowed tooltip over overlapping content. Hide the tooltip and resize the surface. Check for stale pixels and measure repainted area and frame time.
+
 ## Rollout and measurement
 
-Record a baseline before phase 1. Replay identical pointer and resize traces in release builds on the same hardware, viewport and scale factor. Count full and incremental style passes, layouts, scene builds and retained bytes. Report median and p95 frame time alongside input-to-present latency. Use deterministic UI tests for work counts and headless rendering tests for visual equivalence.
+Record a baseline before phase 1. Replay identical drag, scroll, resize, animation and overlay traces in release builds on the same hardware, viewport and scale factor. Count full and incremental style passes, layouts, position updates and scene builds. Track retained bytes and damaged area. Report median and p95 frame time alongside input-to-present latency. Use deterministic UI tests for work counts and headless rendering tests for visual equivalence.
 
 Ship each phase independently once its correctness checks pass. Keep cache controls internal. Review the public API after the panel and splitter prototypes establish whether callers need a scoped gesture handle for automatic cleanup.
