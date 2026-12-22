@@ -32,6 +32,26 @@ and accessibility turns. It resets that flag when redraw starts so animations
 can request the following frame. IME focus and composition follow input
 synchronously. The shell positions the IME cursor using the rendered layout.
 
+## Reusing a translated panel
+
+A single nonzero visual translation can establish a reusable stacking
+context in `drain_deferred`. The initial build records four ranges into
+the document's existing scene and the parent transform. Subsequent moves
+coalesce until the next scene read. Assembly replaces each item's matrix
+from the parent and latest displacement, preserving local geometry and
+global paint order. Hit testing reads the live override independently.
+
+`crates/ui/src/retention.rs` bounds this metadata to 128 bytes per document.
+There is no second scene or item copying. Compare `scene_reused_item_count()`
+with `scene_build_count()` to measure assembly work separately. Clearing
+the override or any ordinary invalidation drops the ranges, including on
+scroll, resource replacement and removal. Clipped or filtered subtrees,
+nested CSS transforms, custom painting, surfaces, selection, caret and
+ambiguous ordering use normal construction. The headless comparison in
+`crates/paint-wgpu/tests/offscreen.rs` forces rebuilds by clearing and
+restoring the translation. Run its ignored `panel_frame_timing` test in
+release mode with `--nocapture` to compare frames including GPU readback.
+
 ## Tier Details
 
 ### 1. `mark_dirty` — Full Relayout + Restyle

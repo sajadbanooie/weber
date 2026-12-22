@@ -1357,3 +1357,95 @@ fn translated_preview_matches_css_and_clears_without_stale_pixels() {
     gpu.present(window.scene());
     assert!(original == gpu.read_pixels());
 }
+
+#[test]
+fn translated_panel_matches_full_rebuild() {
+    let html = "<style>body{margin:0;height:300px} #panel{width:80px;height:40px;background:red}
+        #over{position:absolute;z-index:2;left:40px;top:15px;width:25px;height:25px;background:blue}
+        #child{background:lime;width:100px;height:12px}</style>
+        <div id=panel><div id=child></div>Hello</div><div id=over></div>";
+    let mut cached = ui::Window::from_html(html);
+    let mut reference = ui::Window::from_html(html);
+    let mut gpu = WgpuBackend::new_headless(160, 96);
+    for w in [&mut cached, &mut reference] {
+        w.set_viewport(160., 96.);
+        w.pump();
+    }
+    for step in 0..8 {
+        for w in [&mut cached, &mut reference] {
+            let panel = w.document().by_id("panel").unwrap();
+            let child = w.document().by_id("child").unwrap();
+            match step {
+                2 => w.document().set_text_content(child, "New"),
+                4 => w.document().scroll_page_by(0., 8.),
+                6 => w
+                    .document()
+                    .set_attribute(panel, "style", "overflow:hidden"),
+                _ => {}
+            }
+            w.visual(panel).translate(5. + step as f32 * 4., 10.);
+        }
+        // Clearing and restoring the override forces normal stacking and paint.
+        let panel = reference.document().by_id("panel").unwrap();
+        reference.visual(panel).clear();
+        reference
+            .visual(panel)
+            .translate(5. + step as f32 * 4., 10.);
+        let before = cached.document().scene_reused_item_count();
+        gpu.present(cached.scene());
+        let pixels = gpu.read_pixels();
+        gpu.present(reference.scene());
+        assert!(pixels == gpu.read_pixels(), "step {step}");
+        assert_eq!(
+            cached.document().scene_reused_item_count() > before,
+            matches!(step, 1 | 3 | 5)
+        );
+        assert_eq!(reference.document().scene_reused_item_count(), 0);
+        for point in [(10., 12.), (50., 20.), (75., 10.), (115., 8.)] {
+            assert_eq!(
+                cached.hit_test(point),
+                reference.hit_test(point),
+                "step {step}, {point:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "release headless frame timing"]
+fn panel_frame_timing() {
+    let html = format!(
+        "<style>#panel{{width:200px}} .row{{height:10px;background:red}}</style><div id=panel>{}</div>",
+        "<div class=row></div>".repeat(1000)
+    );
+    let mut windows = [(); 2].map(|_| {
+        let mut w = ui::Window::from_html(&html);
+        w.set_viewport(320., 240.);
+        let panel = w.document().by_id("panel").unwrap();
+        (w, panel)
+    });
+    let mut gpu = WgpuBackend::new_headless(320, 240);
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in 0..220 {
+        for mode in [i % 2, 1 - i % 2] {
+            let (w, panel) = &mut windows[mode];
+            let panel = *panel;
+            if mode == 0 {
+                w.visual(panel).clear();
+            }
+            let start = std::time::Instant::now();
+            w.visual(panel).translate(1. + (i % 80) as f32, 1.);
+            gpu.present(w.scene());
+            std::hint::black_box(gpu.read_pixels());
+            if i >= 20 {
+                samples[mode].push(start.elapsed());
+            }
+        }
+    }
+    assert_eq!(windows[0].0.document().scene_reused_item_count(), 0);
+    assert!(windows[1].0.document().scene_reused_item_count() >= 219_000);
+    for (mode, mut times) in samples.into_iter().enumerate() {
+        times.sort();
+        eprintln!("reuse {mode} median {:?} p95 {:?}", times[100], times[190]);
+    }
+}

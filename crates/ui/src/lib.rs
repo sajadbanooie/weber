@@ -14,6 +14,7 @@
 mod animate;
 mod focus;
 mod parse;
+mod retention;
 mod table;
 pub mod template;
 pub mod window;
@@ -240,6 +241,7 @@ pub struct Document {
     scene_build_count: u64,
     style_pass_count: u64,
     scene: Option<Scene>,
+    retention: retention::Retention,
     /// Focus/hover as of the last restyle, fed to the style engine
     /// for `:focus` / `:hover`.
     style_state: StyleState,
@@ -330,6 +332,7 @@ impl Document {
             scene_build_count: 0,
             style_pass_count: 0,
             scene: None,
+            retention: Default::default(),
             style_state: StyleState::default(),
             images: std::collections::HashMap::new(),
             fonts: HashMap::new(),
@@ -353,6 +356,7 @@ impl Document {
     /// once, up front, for intrinsic sizing.
     pub fn provide_image(&mut self, key: impl Into<String>, bytes: Vec<u8>) {
         provide_image(&mut self.images, key, bytes);
+        self.mark_dirty();
     }
 
     /// Provide font bytes for a `@font-face src: url("key")` source
@@ -361,6 +365,7 @@ impl Document {
     /// it hasn't seen). Registration is idempotent by content hash.
     pub fn provide_font(&mut self, key: impl Into<String>, bytes: Vec<u8>) {
         self.fonts.insert(key.into(), std::sync::Arc::new(bytes));
+        self.mark_dirty();
     }
 
     /// Register the 2D painter for a `<canvas>` element. It runs at
@@ -487,7 +492,7 @@ impl Document {
 
     pub(crate) fn mark_dirty(&mut self) {
         self.layout = None;
-        self.scene = None;
+        self.mark_repaint();
     }
 
     fn adopt_viewport(&mut self, viewport: (f32, f32)) {
@@ -519,12 +524,14 @@ impl Document {
     /// properties changed.
     pub(crate) fn mark_restyle(&mut self) {
         self.restyle_only = true;
-        self.scene = None;
+        self.mark_repaint();
     }
 
     /// Scene-only repaint (selection, caret, component repaint
     /// requests): neither styles nor layout change.
     pub(crate) fn mark_repaint(&mut self) {
+        self.retention.panel = None;
+        self.retention.pending = false;
         self.scene = None;
     }
 
@@ -1494,6 +1501,11 @@ impl Document {
         self.scene_build_count
     }
 
+    /// Paint items reassembled in place across translation-only frames.
+    pub fn scene_reused_item_count(&self) -> u64 {
+        self.retention.assembled_items
+    }
+
     /// Scroll-only position passes, excluding full layouts.
     pub fn position_update_count(&self) -> u64 {
         self.position_update_count
@@ -1581,7 +1593,7 @@ impl Document {
 
     /// Is the cached scene stale (a rebuild is due)?
     pub(crate) fn scene_is_stale(&self) -> bool {
-        self.scene.is_none()
+        self.scene.is_none() || self.retention.pending
     }
 
     /// The scene to paint this frame. Rebuilds style → layout → scene
@@ -1597,6 +1609,18 @@ impl Document {
         viewport: (f32, f32),
         fragments: HashMap<NodeId, Canvas2d>,
     ) -> &Scene {
+        if self.retention.pending {
+            self.retention.pending = false;
+            if self.last_viewport == viewport && fragments.is_empty() {
+                let panel = self.retention.panel.as_ref().unwrap();
+                self.retention.assembled_items += panel.assemble(
+                    self.scene.as_mut().unwrap(),
+                    self.translations[&panel.node],
+                );
+            } else {
+                self.mark_repaint();
+            }
+        }
         if self.scene.is_none() || self.last_viewport != viewport {
             self.relayout_if_needed(viewport);
             let sel = self.ordered_selection();
@@ -1620,7 +1644,20 @@ impl Document {
                 }
             }
             let mut painters = std::mem::take(&mut self.canvas_painters);
-            let mut svg = SvgCx {
+            let candidate = if self.translations.len() == 1
+                && painters.is_empty()
+                && fragments.is_empty()
+                && sel.is_none()
+                && caret.is_none()
+            {
+                self.translations.keys().next().copied()
+            } else {
+                None
+            };
+            let mut cx = PaintCx {
+                candidate,
+                panel: None,
+                occurrences: 0,
                 cache: &mut self.svg_cache,
             };
             build_scene(
@@ -1637,9 +1674,13 @@ impl Document {
                 &mut caret,
                 &mut painters,
                 &fragments,
-                &mut svg,
+                &mut cx,
                 &mut scene,
             );
+            // A fragmented layout box could paint in multiple contexts.
+            if cx.occurrences == 1 && scene.surfaces.is_empty() {
+                self.retention.panel = cx.panel;
+            }
             self.canvas_painters = painters;
             // A caret whose text node produced no run (empty field)
             // or no box at all (an empty line): paint at the node's
@@ -1941,7 +1982,16 @@ impl Visual<'_> {
             return;
         }
         doc.translations.insert(self.node, (dx, dy));
-        doc.mark_repaint();
+        if doc
+            .retention
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.node == self.node)
+        {
+            doc.retention.pending = true;
+        } else {
+            doc.mark_repaint();
+        }
     }
 
     /// Reveal the current CSS animation sample.
@@ -2166,9 +2216,12 @@ pub(crate) type CanvasPainters = HashMap<NodeId, Box<dyn FnMut(&mut Canvas2d)>>;
 /// changes) plus the cached result (`None` = nothing visible).
 pub(crate) type SvgCache = HashMap<NodeId, (u32, u32, u64, Option<std::sync::Arc<Vec<u8>>>)>;
 
-/// The svg rasterizer's inputs for one scene build.
-pub(crate) struct SvgCx<'a> {
-    pub cache: &'a mut SvgCache,
+/// Mutable state shared by all layers in one scene build.
+struct PaintCx<'a> {
+    candidate: Option<NodeId>,
+    panel: Option<retention::Panel>,
+    occurrences: usize,
+    cache: &'a mut SvgCache,
 }
 
 /// A box's local transform (with origin sandwich and percentage
@@ -2446,7 +2499,7 @@ fn build_scene(
     caret: &mut Option<(TextPoint, [f32; 4])>,
     painters: &mut CanvasPainters,
     fragments: &HashMap<NodeId, Canvas2d>,
-    svg: &mut SvgCx,
+    cx: &mut PaintCx,
     scene: &mut Scene,
 ) {
     let mut deferred: Vec<Deferred> = Vec::new();
@@ -2464,11 +2517,11 @@ fn build_scene(
         paint::TRANSFORM_IDENTITY,
         1.0,
         fragments,
-        svg,
+        cx,
         scene,
     );
     drain_deferred(
-        styles, doc, images, scroll, sel, caret, painters, fragments, svg, scene, deferred,
+        styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, deferred,
     );
 }
 
@@ -2497,7 +2550,7 @@ fn drain_deferred(
     caret: &mut Option<(TextPoint, [f32; 4])>,
     painters: &mut CanvasPainters,
     fragments: &HashMap<NodeId, Canvas2d>,
-    svg: &mut SvgCx,
+    cx: &mut PaintCx,
     scene: &mut Scene,
     mut deferred: Vec<Deferred>,
 ) {
@@ -2505,16 +2558,24 @@ fn drain_deferred(
         deferred.sort_by_key(|d| d.0);
         let (_, lb, clip, xf, opacity) = deferred.remove(0);
         if is_stacking_context(lb, styles) || clips_overflow(lb, styles) {
+            let panel = if cx.candidate.is_some() && cx.candidate == lb.node && clip.is_none() {
+                retention::Panel::begin(lb, styles, xf, scene)
+            } else {
+                None
+            };
             // A stacking context or a clipping container: its
             // positioned descendants order within it, not here.
             let mut inner = Vec::new();
             build_layers(
                 lb, styles, doc, images, scroll, clip, sel, caret, &mut inner, painters, xf,
-                opacity, fragments, svg, scene,
+                opacity, fragments, cx, scene,
             );
             drain_deferred(
-                styles, doc, images, scroll, sel, caret, painters, fragments, svg, scene, inner,
+                styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, inner,
             );
+            if let Some(panel) = panel {
+                cx.panel = panel.finish(scene, styles.translation(lb).unwrap());
+            }
         } else {
             build_layers(
                 lb,
@@ -2530,7 +2591,7 @@ fn drain_deferred(
                 xf,
                 opacity,
                 fragments,
-                svg,
+                cx,
                 scene,
             );
         }
@@ -2557,9 +2618,12 @@ fn build_layers<'a>(
     xf: style::Transform2D,
     opacity: f32,
     fragments: &HashMap<NodeId, Canvas2d>,
-    svg: &mut SvgCx,
+    cx: &mut PaintCx,
     scene: &mut Scene,
 ) {
+    if cx.candidate.is_some() && cx.candidate == lb.node {
+        cx.occurrences += 1;
+    }
     // This box's own transform composes onto the accumulated one.
     let xf = match box_transform(lb, styles) {
         Some(m) => style::transform_mul(xf, m),
@@ -2667,7 +2731,7 @@ fn build_layers<'a>(
                     std::hash::Hasher::finish(&h)
                 };
                 let key = (lb.width.to_bits(), lb.height.to_bits(), xml_hash);
-                let hit = svg
+                let hit = cx
                     .cache
                     .get(&node)
                     .filter(|(w, h, xh, _)| (*w, *h, *xh) == key)
@@ -2677,7 +2741,7 @@ fn build_layers<'a>(
                     None => {
                         let rendered =
                             svg::rasterize_xml(&xml, lb.width, lb.height).map(std::sync::Arc::new);
-                        svg.cache
+                        cx.cache
                             .insert(node, (key.0, key.1, key.2, rendered.clone()));
                         rendered
                     }
@@ -2913,10 +2977,10 @@ fn build_layers<'a>(
         let mut inner = Vec::new();
         build_layers(
             child, styles, doc, images, scroll, child_clip, sel, caret, &mut inner, painters, xf,
-            opacity, fragments, svg, scene,
+            opacity, fragments, cx, scene,
         );
         drain_deferred(
-            styles, doc, images, scroll, sel, caret, painters, fragments, svg, scene, inner,
+            styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, inner,
         );
     }
     for child in &lb.children {
@@ -2929,15 +2993,15 @@ fn build_layers<'a>(
             let mut inner = Vec::new();
             build_layers(
                 child, styles, doc, images, scroll, child_clip, sel, caret, &mut inner, painters,
-                xf, opacity, fragments, svg, scene,
+                xf, opacity, fragments, cx, scene,
             );
             drain_deferred(
-                styles, doc, images, scroll, sel, caret, painters, fragments, svg, scene, inner,
+                styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, inner,
             );
         } else {
             build_layers(
                 child, styles, doc, images, scroll, child_clip, sel, caret, deferred, painters, xf,
-                opacity, fragments, svg, scene,
+                opacity, fragments, cx, scene,
             );
         }
     }
