@@ -12,6 +12,10 @@
 //! `Scene` and hand it to whatever `PaintBackend` they chose.
 
 mod animate;
+mod motion;
+pub use motion::{Animation, Easing, Motion};
+/// Experimental compatibility alias for the original translation preview.
+pub type Visual<'a> = Motion<'a>;
 mod focus;
 mod parse;
 mod retention;
@@ -226,6 +230,8 @@ pub struct Document {
     engine: Box<dyn StyleEngine>,
     styles: StyleMap,
     translations: HashMap<NodeId, (f32, f32)>,
+    effects: HashMap<NodeId, motion::Effects>,
+    drivers: Vec<motion::Driver>,
     layout_overrides: HashMap<NodeId, Sizing>,
     layout_dirty: bool,
     layout: Option<layout::PositionedLayout>,
@@ -321,6 +327,8 @@ impl Document {
             engine: engine(&css),
             styles: StyleMap::default(),
             translations: HashMap::new(),
+            effects: HashMap::new(),
+            drivers: Vec::new(),
             layout_overrides: HashMap::new(),
             layout_dirty: false,
             scroll_dirty: false,
@@ -471,7 +479,7 @@ impl Document {
         if self.layout.is_none()
             || self.restyle_only
             || self.styled_hover != self.style_state.hovered
-            || !self.animating()
+            || !self.animator.active()
         {
             return;
         }
@@ -487,7 +495,7 @@ impl Document {
 
     /// A transition or animation is mid-flight: the next frame differs.
     pub fn animating(&self) -> bool {
-        self.animator.active()
+        self.animator.active() || self.motion_active()
     }
 
     pub(crate) fn mark_dirty(&mut self) {
@@ -1022,14 +1030,20 @@ impl Document {
     /// Scroll a container by a delta, clamped to its content extent.
     /// Refresh stale ranges before applying the delta.
     pub fn scroll_by(&mut self, node: NodeId, dx: f32, dy: f32) {
+        self.cancel_scroll_motion(node);
         self.ensure_scroll_ranges();
+        let (ox, oy) = self.scroll_offset(node);
+        self.apply_scroll(node, ox + dx, oy + dy);
+    }
+
+    fn apply_scroll(&mut self, node: NodeId, x: f32, y: f32) {
         let own = self
             .layout
             .as_ref()
             .and_then(|lb| find_box(lb, node))
             .map_or((0.0, 0.0), |b| (b.width, b.height));
         let (ox, oy) = self.scroll_offset(node);
-        let (cx, cy) = self.scroll.clamp(node, ox + dx, oy + dy, own);
+        let (cx, cy) = self.scroll.clamp(node, x, y, own);
         if (cx, cy) != (ox, oy) {
             self.scroll.offsets.insert(node, (cx, cy));
             self.pending_events.push(Event::Scroll { target: node });
@@ -1436,6 +1450,7 @@ impl Document {
         self.register_font_faces();
         // Discard per-node resources for detached subtrees.
         let doc = &self.doc;
+        self.effects.retain(|n, _| visual_connected(doc, *n));
         self.translations.retain(|n, _| visual_connected(doc, *n));
         self.layout_overrides
             .retain(|n, _| visual_connected(doc, *n));
@@ -1584,9 +1599,37 @@ impl Document {
         hit_node(layout, &self.visual_styles(), point, &self.doc)
     }
 
+    /// Map a viewport point to fractions of a box, including all ancestor
+    /// transforms. Fractions outside the box support captured drag gestures.
+    pub fn box_fraction(
+        &mut self,
+        node: NodeId,
+        point: (f32, f32),
+        viewport: (f32, f32),
+    ) -> Option<(f32, f32)> {
+        fn visit(
+            lb: &LayoutBox,
+            node: NodeId,
+            point: (f32, f32),
+            styles: &VisualStyles,
+        ) -> Option<(f32, f32)> {
+            let (x, y) = unxf_point(lb, styles, point)?;
+            if lb.node == Some(node) {
+                return (lb.width > 0. && lb.height > 0.)
+                    .then(|| ((x - lb.x) / lb.width, (y - lb.y) / lb.height));
+            }
+            lb.children
+                .iter()
+                .find_map(|child| visit(child, node, (x, y), styles))
+        }
+        self.relayout_if_needed(viewport);
+        visit(self.layout.as_ref()?, node, point, &self.visual_styles())
+    }
+
     fn visual_styles(&self) -> VisualStyles<'_> {
         VisualStyles {
             css: &self.styles,
+            effects: &self.effects,
             translations: &self.translations,
         }
     }
@@ -1664,6 +1707,7 @@ impl Document {
                 self.layout.as_ref().unwrap(),
                 &VisualStyles {
                     css: &self.styles,
+                    effects: &self.effects,
                     translations: &self.translations,
                 },
                 &self.doc,
@@ -1958,53 +2002,10 @@ impl LayoutOverride<'_> {
     }
 }
 
-/// Temporary presentation changes for one element, independent of CSS and layout.
-pub struct Visual<'a> {
-    document: &'a mut Document,
-    node: NodeId,
-}
-
-impl Visual<'_> {
-    /// Replace the displacement in parent CSS pixels, after the animated
-    /// CSS transform. Zero clears the preview. Ignore non-finite inputs.
-    pub fn translate(self, dx: f32, dy: f32) {
-        if !dx.is_finite() || !dy.is_finite() {
-            return;
-        }
-        if (dx, dy) == (0.0, 0.0) {
-            return self.clear();
-        }
-        let doc = self.document;
-        if doc.translations.get(&self.node) == Some(&(dx, dy))
-            || !doc.doc.is_element(self.node)
-            || !visual_connected(&doc.doc, self.node)
-        {
-            return;
-        }
-        doc.translations.insert(self.node, (dx, dy));
-        if doc
-            .retention
-            .panel
-            .as_ref()
-            .is_some_and(|p| p.node == self.node)
-        {
-            doc.retention.pending = true;
-        } else {
-            doc.mark_repaint();
-        }
-    }
-
-    /// Reveal the current CSS animation sample.
-    pub fn clear(self) {
-        if self.document.translations.remove(&self.node).is_some() {
-            self.document.mark_repaint();
-        }
-    }
-}
-
 // Borrow the sampled styles and sparse overrides together for both traversals.
 struct VisualStyles<'a> {
     css: &'a StyleMap,
+    effects: &'a HashMap<NodeId, motion::Effects>,
     translations: &'a HashMap<NodeId, (f32, f32)>,
 }
 
@@ -2016,6 +2017,15 @@ impl std::ops::Deref for VisualStyles<'_> {
 }
 
 impl VisualStyles<'_> {
+    fn moving(&self, lb: &LayoutBox) -> bool {
+        lb.node.is_some_and(|n| {
+            self.effects
+                .get(&n)
+                .is_some_and(|e| e.transformed() || e.opacity != 1.)
+                || self.translations.contains_key(&n)
+        })
+    }
+
     fn translation(&self, lb: &LayoutBox) -> Option<(f32, f32)> {
         self.translations.get(&lb.node?).copied()
     }
@@ -2027,7 +2037,7 @@ fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
     };
     // Transformed boxes stack like positioned z-auto ones (they are
     // stacking contexts per CSS Transforms §3).
-    if (st.has_transform() || styles.translation(lb).is_some()) && st.z_index.unwrap_or(0) == 0 {
+    if (st.has_transform() || styles.moving(lb)) && st.z_index.unwrap_or(0) == 0 {
         return Layer::Pos(0);
     }
     let positioned = st.position != style::Position::Static;
@@ -2046,7 +2056,7 @@ fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
 fn is_stacking_context(lb: &LayoutBox, styles: &VisualStyles) -> bool {
     lb.node.and_then(|n| styles.get(n)).is_some_and(|st| {
         st.has_transform()
-            || styles.translation(lb).is_some()
+            || styles.moving(lb)
             || st.position == style::Position::Sticky
             || (st.position != style::Position::Static && st.z_index.is_some())
     })
@@ -2229,20 +2239,27 @@ struct PaintCx<'a> {
 fn box_transform(lb: &LayoutBox, styles: &VisualStyles) -> Option<style::Transform2D> {
     let st = lb.node.and_then(|n| styles.get(n))?;
     let displacement = styles.translation(lb);
-    let Some(m) = st.transform_matrix(lb.width, lb.height) else {
-        return displacement.map(|(dx, dy)| [1., 0., 0., 1., dx, dy]);
-    };
-    let ox = lb.x
-        + st.transform_origin
-            .0
-            .resolve(lb.width, st.font_size, lb.width * 0.5);
-    let oy = lb.y
-        + st.transform_origin
-            .1
-            .resolve(lb.height, st.font_size, lb.height * 0.5);
-    let to = [1.0, 0.0, 0.0, 1.0, ox, oy];
-    let back = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
-    let mut result = style::transform_mul(style::transform_mul(to, m), back);
+    let css = st.transform_matrix(lb.width, lb.height).map(|m| {
+        let ox = lb.x
+            + st.transform_origin
+                .0
+                .resolve(lb.width, st.font_size, lb.width * 0.5);
+        let oy = lb.y
+            + st.transform_origin
+                .1
+                .resolve(lb.height, st.font_size, lb.height * 0.5);
+        let to = [1.0, 0.0, 0.0, 1.0, ox, oy];
+        let back = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
+        style::transform_mul(style::transform_mul(to, m), back)
+    });
+    let effect = styles.effects.get(&lb.node?);
+    if css.is_none() && displacement.is_none() && effect.is_none_or(|e| !e.transformed()) {
+        return None;
+    }
+    let mut result = css.unwrap_or([1., 0., 0., 1., 0., 0.]);
+    if let Some(e) = effect {
+        result = style::transform_mul(e.box_matrix(lb.x, lb.width), result);
+    }
     if let Some((dx, dy)) = displacement {
         result[4] += dx;
         result[5] += dy;
@@ -2634,7 +2651,10 @@ fn build_layers<'a>(
     let opacity = opacity
         * lb.node
             .and_then(|n| styles.get(n))
-            .map_or(1.0, |st| st.opacity);
+            .map_or(1.0, |st| st.opacity)
+        * lb.node
+            .and_then(|n| styles.effects.get(&n))
+            .map_or(1., |e| e.opacity);
     // A clipping container establishes the clip for its DESCENDANTS
     // (the content box). Its own background/borders paint to the
     // border box and keep the incoming clip.

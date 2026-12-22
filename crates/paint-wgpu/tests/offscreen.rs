@@ -1449,3 +1449,34 @@ fn panel_frame_timing() {
         eprintln!("reuse {mode} median {:?} p95 {:?}", times[100], times[190]);
     }
 }
+
+#[test]
+fn anchored_motion_matches_css_at_midpoint() {
+    use std::time::Duration;
+    let build = |css: &str| {
+        let mut w = ui::Window::from_html(&format!(
+            r#"<div id="p" style="position:absolute;left:20px;top:20px;width:40px;height:20px;background:red;{css}"></div>"#
+        ));
+        w.set_viewport(96., 80.);
+        w.advance_time(Duration::ZERO);
+        w
+    };
+    let mut gpu = WgpuBackend::new_headless(96, 80);
+    let mut w = build("");
+    let p = w.document().by_id("p").unwrap();
+    w.motion(p)
+        .anchor(40., 30.)
+        .animate()
+        .translate(16., 16.)
+        .rotate(180.)
+        .scale(2.)
+        .opacity(0.)
+        .duration(Duration::from_millis(200))
+        .ease(ui::Easing::Linear);
+    w.advance_time(Duration::from_millis(100));
+    gpu.present(w.scene());
+    let sample = gpu.read_pixels();
+    let mut reference = build("transform:translate(8px,8px) rotate(90deg) scale(1.5);opacity:0.5");
+    gpu.present(reference.scene());
+    assert!(sample == gpu.read_pixels());
+}

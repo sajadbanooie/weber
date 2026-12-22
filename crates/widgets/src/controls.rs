@@ -28,6 +28,7 @@ pub(crate) struct Range {
     host: NodeId,
     track: NodeId,
     fill: NodeId,
+    handle: NodeId,
     dragging: bool,
 }
 
@@ -38,20 +39,31 @@ impl Range {
         doc.set_attribute(track, "part", "track");
         doc.set_default_style(
             track,
-            "display:block; width:100%; min-width:100px; height:6px; margin:10px 0; \
+            "display:block; position:relative; width:100%; min-width:100px; height:6px; margin:10px 0; \
              background:#bbb; border-radius:3px;",
         );
         let fill = doc.create_element("div");
         doc.set_attribute(fill, "part", "fill");
+        doc.set_default_style(
+            fill,
+            "display:block; width:100%; height:6px; background:#06c; border-radius:3px;",
+        );
+        // A zero-height carrier follows the track width without scaling the thumb.
+        let handle = doc.create_element("div");
+        doc.set_default_style(
+            handle,
+            "position:absolute; left:0; top:0; width:100%; height:0;",
+        );
         let thumb = doc.create_element("div");
         doc.set_attribute(thumb, "part", "thumb");
         doc.set_default_style(
             thumb,
-            "position:absolute; right:-7px; top:-4px; width:14px; height:14px; \
+            "position:absolute; left:-7px; top:-4px; width:14px; height:14px; \
              border-radius:7px; background:#06c;",
         );
-        doc.append(fill, thumb);
+        doc.append(handle, thumb);
         doc.append(track, fill);
+        doc.append(track, handle);
         let el = doc.dom().element(host).unwrap();
         if el.attr("data-default-value").is_none() {
             let initial = el.attr("value").unwrap_or("").to_owned();
@@ -61,6 +73,7 @@ impl Range {
             host,
             track,
             fill,
+            handle,
             dragging: false,
         };
         control.render(window);
@@ -72,26 +85,22 @@ impl Range {
         let el = doc.dom().element(self.host).unwrap();
         let scale = Scale::new(el, true);
         let value = scale.adjust(scale.position(el.attr("value").unwrap_or("")), 0);
-        let percent = if scale.max > scale.min {
-            (scale.position(&value) - scale.min) / (scale.max - scale.min) * 100.
+        let fraction = if scale.max > scale.min {
+            (scale.position(&value) - scale.min) / (scale.max - scale.min)
         } else {
             0.
         };
-        doc.set_attribute(self.host, "value", &value);
-        doc.set_default_style(
-            self.fill,
-            &format!(
-                "display:block; position:relative; width:{percent}%; height:6px; \
-                      background:#06c; border-radius:3px;"
-            ),
-        );
+        if el.attr("value") != Some(value.as_str()) {
+            doc.set_attribute(self.host, "value", &value);
+        }
+        window.motion(self.fill).horizontal(0., fraction as f32);
+        window.motion(self.handle).horizontal(fraction as f32, 1.);
     }
 
-    fn point(&self, window: &mut Window, x: f32) -> Option<f64> {
+    fn point(&self, window: &mut Window, x: f32, y: f32) -> Option<f64> {
         let vp = window.viewport();
-        let track = crate::find_box(window.document().layout_tree(vp), self.track)?;
-        let (left, width) = (track.x, track.width);
-        (width > 0.).then(|| f64::from(((x - left) / width).clamp(0., 1.)))
+        let (fraction, _) = window.document().box_fraction(self.track, (x, y), vp)?;
+        Some(f64::from(fraction.clamp(0., 1.)))
     }
 }
 
@@ -125,11 +134,15 @@ impl Component for Range {
             }
             Event::MouseDown(d) if d.button == MouseButton::Left => {
                 self.dragging = true;
-                let Some(t) = self.point(w, d.x) else { return };
+                let Some(t) = self.point(w, d.x, d.y) else {
+                    return;
+                };
                 scale.adjust(scale.min * (1. - t) + scale.max * t, 0)
             }
             Event::MouseMove(d) if self.dragging => {
-                let Some(t) = self.point(w, d.x) else { return };
+                let Some(t) = self.point(w, d.x, d.y) else {
+                    return;
+                };
                 scale.adjust(scale.min * (1. - t) + scale.max * t, 0)
             }
             _ => return,

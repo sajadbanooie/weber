@@ -21,7 +21,8 @@ pub(super) struct Panel {
 }
 
 fn simple(lb: &LayoutBox, styles: &VisualStyles) -> bool {
-    !super::clips_overflow(lb, styles)
+    !lb.node.is_some_and(|n| styles.effects.contains_key(&n))
+        && !super::clips_overflow(lb, styles)
         && lb
             .node
             .and_then(|n| styles.pseudo(n))

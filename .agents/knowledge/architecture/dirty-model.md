@@ -32,6 +32,30 @@ and accessibility turns. It resets that flag when redraw starts so animations
 can request the following frame. IME focus and composition follow input
 synchronously. The shell positions the IME cursor using the rendered layout.
 
+## Gesture and animation motion
+
+`Window::motion(node)` controls a transient layer after CSS sampling.
+`visual` is a compatibility alias. Direct writes and animation targets
+replace drivers per property. A drag can read `translation()` on press
+and add pointer deltas to that baseline. Writing the same displacement
+takes control without repainting. `cancel()` freezes all drivers on the
+node and `clear()` removes the layer, revealing current CSS.
+
+Call `anchor(x, y)` with a parent-space point before applying pan,
+uniform scale or clockwise rotation in degrees. Changing the anchor
+preserves the displayed transform. Translation is applied last. Opacity
+multiplies CSS opacity. Range controls use `horizontal(shift, scale)`
+relative to box width and `Document::box_fraction` for inverse mapping.
+Observable input value changes still follow normal attribute invalidation.
+
+The animation builder starts on drop (250 ms, CSS ease by default).
+`spring()` selects a critically damped release. `momentum` and
+`scroll_momentum` take caller-supplied CSS pixels per second. Scroll
+samples use the normal clamping and notification path. Direct scrolling
+cancels the release. `Window::scene` advances drivers from elapsed window
+time, including virtual time, and delivers scroll events before painting.
+See `crates/ui/src/motion.rs` and `crates/ui/tests/motion.rs`.
+
 ## Reusing a translated panel
 
 A single nonzero visual translation can establish a reusable stacking

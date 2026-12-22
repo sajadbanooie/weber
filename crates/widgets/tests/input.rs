@@ -694,13 +694,27 @@ fn range_drag_uses_track_geometry() {
     let b = find(w.document().layout_tree(vp), track).unwrap();
     let (x, y, width) = (b.x, b.y + 3., b.width);
     assert!(width > 0.);
-    for (event, fraction, expected) in [
-        (Event::MouseDown as fn(ui::MouseData) -> Event, 0.25, "25"),
-        (Event::MouseMove, 0.75, "75"),
+    w.add_event_listener(host, move |w, ev| {
+        if matches!(ev.event, Event::Input(_)) {
+            w.set_attribute(host, "style", "display:block;width:320px");
+            w.motion(host).translate(30., 0.);
+        }
+    });
+    let carrier = w.document().dom().children(track)[1];
+    let thumb = w.document().dom().children(carrier)[0];
+    for (event, fraction, expected, shift) in [
+        (
+            Event::MouseDown as fn(ui::MouseData) -> Event,
+            0.25,
+            "25",
+            0.,
+        ),
+        (Event::MouseMove, 0.75, "75", 30.),
     ] {
+        let width = find(w.document().layout_tree(vp), track).unwrap().width;
         w.dispatch(event(ui::MouseData {
             target: Some(track),
-            x: x + fraction * width,
+            x: x + fraction * width + shift,
             y,
             button: ui::MouseButton::Left,
             buttons: 1,
@@ -710,6 +724,9 @@ fn range_drag_uses_track_geometry() {
         }));
         w.pump();
         assert_eq!(value_of(&mut w, host), expected);
+        let resized = find(w.document().layout_tree(vp), track).unwrap().width;
+        assert_eq!(resized, 320.);
+        assert_eq!(w.hit_test((x + fraction * resized + 30., y)), Some(thumb));
     }
 }
 

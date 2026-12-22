@@ -366,12 +366,19 @@ impl Window {
         }
     }
 
-    /// Temporarily move an element without changing its CSS or layout.
-    pub fn visual(&mut self, node: NodeId) -> crate::Visual<'_> {
-        crate::Visual {
+    /// Control transient presentation or animate it on the window clock.
+    pub fn motion(&mut self, node: NodeId) -> crate::Motion<'_> {
+        let now = self.now();
+        crate::Motion {
             document: &mut self.document,
             node,
+            now,
         }
+    }
+
+    /// Experimental compatibility spelling for [Window::motion].
+    pub fn visual(&mut self, node: NodeId) -> crate::Visual<'_> {
+        self.motion(node)
     }
 
     pub fn viewport(&self) -> (f32, f32) {
@@ -2207,7 +2214,15 @@ impl Window {
         self.activate_scripts();
         self.sync_style_state();
         self.run_animation_frame_callbacks();
-        self.document.advance_animations(self.now(), self.viewport);
+        let now = self.now();
+        self.document.advance_animations(now, self.viewport);
+        let pending = self.document.pending_events.len();
+        self.document.tick_motion(now);
+        // A release may reach the scroll limit on the last scheduled frame.
+        // Deliver its notification even if no further input arrives.
+        if self.document.pending_events.len() > pending {
+            self.pump();
+        }
         // Paint hooks: when the scene is stale, lay out first (the
         // hooks see their host's content-box size), then collect the
         // fragments of components that custom-paint.
