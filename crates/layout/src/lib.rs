@@ -19,6 +19,7 @@
 //! - single writing mode, LTR
 
 pub mod shaper;
+pub mod table;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1857,9 +1858,7 @@ fn is_replaced(doc: &Document, node: NodeId) -> bool {
 
 /// Build a `<table>`: the table model mapped onto taffy grid. `tr`s
 /// are rows, their `td`/`th` children are cells; `thead`/`tbody`/
-/// `tfoot`/`tr` make no boxes. v1: no colspan/rowspan, no
-/// border-collapse, columns size to content (`auto` tracks), and
-/// `border-spacing` is a fixed 2px gap.
+/// `tfoot`/`tr` make no boxes. Separate borders use a 2px gutter.
 #[allow(clippy::too_many_arguments)]
 fn build_table(
     tree: &mut TaffyTree<Option<NodeId>>,
@@ -1875,36 +1874,8 @@ fn build_table(
     markers: &mut HashMap<NodeId, String>,
     floats: &mut Vec<FloatEntry>,
 ) -> taffy::NodeId {
-    fn collect_rows(doc: &Document, node: NodeId, rows: &mut Vec<NodeId>) {
-        for &c in doc.children(node) {
-            match doc.element(c) {
-                Some(el) if el.tag == "tr" => rows.push(c),
-                Some(el) if el.tag == "table" => {} // nested table: its own rows
-                Some(_) => collect_rows(doc, c, rows),
-                None => {}
-            }
-        }
-    }
-    let mut rows = Vec::new();
-    collect_rows(doc, node, &mut rows);
-
-    let mut cells: Vec<(usize, usize, NodeId)> = Vec::new();
-    let mut max_cols = 0;
-    for (i, tr) in rows.iter().enumerate() {
-        let mut col = 0;
-        for &c in doc.children(*tr) {
-            let is_cell = doc
-                .element(c)
-                .is_some_and(|el| el.tag == "td" || el.tag == "th");
-            let hidden = styles.get(c).is_some_and(|s| s.display == Display::None);
-            if is_cell && !hidden {
-                cells.push((i, col, c));
-                col += 1;
-            }
-        }
-        max_cols = max_cols.max(col);
-    }
-
+    let table = table::Table::new(doc, styles, node);
+    let collapse = style.is_some_and(|s| s.border_collapse) && table.columns > 0;
     let mut tstyle = taffy_style(style, vp);
     tstyle.display = taffy::Display::Grid;
     tstyle.grid_template_columns = vec![
@@ -1913,26 +1884,48 @@ fn build_table(
             16.0,
             vp,
         ));
-        max_cols
+        table.columns
     ];
+    if collapse {
+        tstyle.border = border_rect(table.inset);
+        tstyle.padding = Rect::zero();
+    }
+    let gap = if collapse { 0.0 } else { 2.0 };
     tstyle.gap = Size {
-        width: taffy::LengthPercentage::Length(2.0),
-        height: taffy::LengthPercentage::Length(2.0),
+        width: taffy::LengthPercentage::Length(gap),
+        height: taffy::LengthPercentage::Length(gap),
     };
     let mut children = Vec::new();
-    for (row, col, cell) in cells {
+    for cell in table.cells {
         let tn = build_node(
-            tree, doc, styles, cell, content, vp, intrinsics, scroll, ifcs, markers, floats,
+            tree, doc, styles, cell.node, content, vp, intrinsics, scroll, ifcs, markers, floats,
         );
         let mut ts = tree.style(tn).cloned().expect("cell style");
+        // A cell fills its slots even when the table distributes extra space.
+        // Explicit cell dimensions constrain the track's minimum size.
+        for (size, minimum) in [
+            (&mut ts.size.width, &mut ts.min_size.width),
+            (&mut ts.size.height, &mut ts.min_size.height),
+        ] {
+            *minimum = match (*size, *minimum) {
+                (Dimension::Auto, min) => min,
+                (Dimension::Length(a), Dimension::Length(b)) => Dimension::Length(a.max(b)),
+                (Dimension::Percent(a), Dimension::Percent(b)) => Dimension::Percent(a.max(b)),
+                (value, _) => value,
+            };
+            *size = Dimension::Auto;
+        }
         ts.grid_row = taffy::Line {
-            start: grid_placement(style_core::LinePlacement::Line((row + 1) as i16)),
-            end: taffy::GridPlacement::Auto,
+            start: grid_placement(style_core::LinePlacement::Line((cell.row + 1) as i16)),
+            end: taffy::GridPlacement::Span(cell.rows as u16),
         };
         ts.grid_column = taffy::Line {
-            start: grid_placement(style_core::LinePlacement::Line((col + 1) as i16)),
-            end: taffy::GridPlacement::Auto,
+            start: grid_placement(style_core::LinePlacement::Line((cell.col + 1) as i16)),
+            end: taffy::GridPlacement::Span(cell.cols as u16),
         };
+        if collapse {
+            ts.border = border_rect(cell.inset);
+        }
         tree.set_style(tn, ts).expect("cell placement");
         children.push(tn);
     }
@@ -2077,13 +2070,13 @@ fn padding_rect(s: &ComputedStyle, vp: (f32, f32)) -> Rect<taffy::LengthPercenta
     }
 }
 
-fn border_rect(s: &ComputedStyle) -> Rect<taffy::LengthPercentage> {
+fn border_rect(width: Sides<f32>) -> Rect<taffy::LengthPercentage> {
     let b = |v: f32| taffy::LengthPercentage::Length(v);
     Rect {
-        left: b(s.border_width.left),
-        right: b(s.border_width.right),
-        top: b(s.border_width.top),
-        bottom: b(s.border_width.bottom),
+        left: b(width.left),
+        right: b(width.right),
+        top: b(width.top),
+        bottom: b(width.bottom),
     }
 }
 
@@ -2378,7 +2371,7 @@ fn taffy_style(style: Option<&ComputedStyle>, vp: (f32, f32)) -> TaffyStyle {
         max_size: min_max(&s.max_width, &s.max_height, Dimension::Auto, vp),
         margin: margin_rect(s, vp),
         padding: padding_rect(s, vp),
-        border: border_rect(s),
+        border: border_rect(s.border_width),
         ..Default::default()
     }
 }

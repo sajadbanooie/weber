@@ -720,6 +720,7 @@ impl StyleEngine for StyloEngine {
                 style.line_height = parent_style.line_height;
                 style.text_align = parent_style.text_align;
                 style.white_space = parent_style.white_space;
+                style.border_collapse = parent_style.border_collapse;
                 style.font_style = parent_style.font_style;
                 style.text_decoration = parent_style.text_decoration;
                 style.letter_spacing = parent_style.letter_spacing;

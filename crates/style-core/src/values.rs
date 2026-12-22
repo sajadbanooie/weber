@@ -738,6 +738,8 @@ pub enum BorderStyle {
     Dotted,
     /// No border on this side (width forced to 0).
     None,
+    /// Suppresses competing collapsed table borders.
+    Hidden,
     /// Rendered as solid for now.
     Other,
 }
@@ -863,6 +865,8 @@ pub struct ComputedStyle {
     pub margin: Sides<Length>,
     /// Per-side padding.
     pub padding: Sides<Length>,
+    /// Inherited CSS border-collapse model for tables.
+    pub border_collapse: bool,
     /// Per-side border widths (px).
     pub border_width: Sides<f32>,
     /// Per-side border colors.
@@ -1006,6 +1010,7 @@ impl Default for ComputedStyle {
             max_height: Length::Auto,
             margin: Sides::new(Length::ZERO),
             padding: Sides::new(Length::ZERO),
+            border_collapse: false,
             border_width: Sides::new(0.0),
             border_color: Sides::new(Color::BLACK),
             border_style: Sides::new(BorderStyle::Solid),
@@ -1092,6 +1097,7 @@ impl ComputedStyle {
             && self.max_height == other.max_height
             && self.margin == other.margin
             && self.padding == other.padding
+            && self.border_collapse == other.border_collapse
             && self.border_width == other.border_width
             && self.border_style == other.border_style
             && self.border_radius == other.border_radius

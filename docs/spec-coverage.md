@@ -518,9 +518,12 @@ markers are unselectable pseudo-content painted left of the item
 (no `list-style-type`, no `start`/`value` attributes). Tables: the
 table model maps onto grid — `tr`s are rows, their `td`/`th` children
 are cells, `thead`/`tbody`/`tfoot`/`tr` make no boxes, nested tables
-own their rows; columns size to content (`auto` tracks), fixed 2px
-gap for border-spacing; `th` is bold/centered via UA styles. v1 gaps:
-no colspan/rowspan, no border-collapse, no per-table border model.
+own their rows. Columns size to content (`auto` tracks). Cells support
+`colspan` and `rowspan`, including `rowspan="0"` through the end of the
+row group. UA styles make `th` bold and centered. The default separate
+model uses a fixed 2px gap. Inherited `border-collapse: collapse` resolves
+table and cell borders per shared segment. Row, row-group and column
+borders and configurable `border-spacing` remain unsupported.
 `<canvas>`: a replaced element (inline per UA) sized by its
 `width`/`height` attributes (300×150 default, CSS overrides); the app
 registers a 2D painter (`Document::set_canvas_painter`) — a

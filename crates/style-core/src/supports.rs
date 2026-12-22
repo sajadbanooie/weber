@@ -29,6 +29,7 @@ pub const SUPPORTED_PROPERTIES: &[&str] = &[
     "border-bottom-left-radius",
     "border-bottom-right-radius",
     "border-bottom-width",
+    "border-collapse",
     "border-color",
     "border-left-color",
     "border-left-width",

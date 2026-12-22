@@ -270,3 +270,99 @@ fn text_wraps_to_its_flex_item() {
     let lines: std::collections::HashSet<i32> = scene.texts.iter().map(|t| t.y as i32).collect();
     assert!(lines.len() > 1, "wrapped inside the flex row: {lines:?}");
 }
+
+#[test]
+fn table_spans_reserve_slots_and_stop_at_row_groups() {
+    let mut window = Window::from_html(
+        r#"<table><tbody>
+        <tr><th id="a" colspan="2" rowspan="0">A</th><td id="b">B</td></tr>
+        <tr><td id="c">C</td></tr></tbody>
+        <tbody><tr><td id="d" colspan="0">D</td><td id="e">E</td><td id="f">F</td></tr>
+        </tbody></table>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let cell = |id| find_box(&layout, window.document().by_id(id).unwrap()).unwrap();
+    let [a, b, c, d, e, f] = ["a", "b", "c", "d", "e", "f"].map(cell);
+    assert_eq!(a.x, d.x);
+    assert_eq!(a.x + a.width, e.x + e.width);
+    assert_eq!(a.y + a.height, c.y + c.height);
+    assert_eq!(b.x, c.x);
+    assert_eq!(c.x, f.x);
+    assert_eq!(d.x + d.width + 2., e.x);
+}
+
+#[test]
+fn collapsed_table_resolves_each_part_of_a_spanning_edge() {
+    let mut window = Window::from_html(
+        r#"<style>table {border-collapse:collapse} td {border:2px solid red}
+        #b {border-left:6px solid blue} #c {border-left-style:hidden}</style>
+        <table><tr><td id="a" rowspan="2">A</td><td id="b">B</td></tr>
+        <tr><td id="c">C</td></tr></table>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let cell = |id| find_box(&layout, window.document().by_id(id).unwrap()).unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(cell);
+    assert_eq!(a.x + a.width, b.x);
+    assert_eq!(b.y + b.height, c.y);
+    assert_eq!(a.height, b.height + c.height);
+    let scene = window.scene().clone();
+    let shared: Vec<_> = scene
+        .rects
+        .iter()
+        .filter(|r| r.x + r.width / 2. == b.x && r.height > 6.)
+        .collect();
+    assert_eq!(shared.len(), 1, "hidden suppresses the lower segment");
+    let line = shared[0];
+    assert_eq!((line.width, line.y, line.height), (6., b.y, b.height));
+    assert!(line.color[2] > 0.9 && line.color[0] < 0.1);
+}
+
+#[test]
+fn nested_tables_inherit_and_can_reset_border_collapse() {
+    let mut window = Window::from_html(
+        r#"<table style="border-collapse: collapse"><tr><td>
+          <table><tr><td id="a" style="border-right: 4px solid red">A</td>
+          <td id="b" style="border-left: 2px solid blue">B</td></tr></table>
+          <table style="border-collapse: separate"><tr><td id="c">C</td><td id="d">D</td></tr></table>
+        </td></tr></table>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let cell = |id| find_box(&layout, window.document().by_id(id).unwrap()).unwrap();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(cell);
+    assert_eq!(a.x + a.width, b.x);
+    assert_eq!(c.x + c.width + 2., d.x);
+    assert!(
+        window
+            .scene()
+            .rects
+            .iter()
+            .any(|r| r.x == b.x - 2. && r.width == 4. && r.color[0] > 0.9)
+    );
+}
+
+#[test]
+fn collapsed_table_shares_its_perimeter_with_sized_cells() {
+    let mut window = Window::from_html(
+        r#"<style>table {border-collapse: collapse; border: 6px solid blue; width: 300px}
+        td {width: 50px; border: 2px solid red}</style>
+        <table id="t"><tr><td id="a">A</td><td id="b">B</td></tr></table>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let cell = |id| find_box(&layout, window.document().by_id(id).unwrap()).unwrap();
+    let [t, a, b] = ["t", "a", "b"].map(cell);
+    assert_eq!(t.x + 3., a.x);
+    assert_eq!(a.x + a.width, b.x);
+    assert_eq!(b.x + b.width + 3., t.x + t.width);
+    let scene = window.scene().clone();
+    let red: Vec<_> = scene
+        .rects
+        .iter()
+        .filter(|r| r.color[0] > 0.9 && r.color[2] < 0.1)
+        .collect();
+    assert_eq!(red.len(), 1);
+    assert_eq!(red[0].width, 2.);
+}

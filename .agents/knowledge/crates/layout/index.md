@@ -91,7 +91,7 @@ Holds shaped paragraph data keyed to a taffy leaf.
 | Floats | Left/right floats with clearance, line-shortening |
 | Sticky positioning | `position: sticky` relative to scroll containers |
 | Relative/Absolute/Fixed | Absolute/fixed removed from flow; relative offset applied manually |
-| Tables | Simple table model: `tr` → rows, `td`/`th` → cells; 2px gutters |
+| Tables | `table::Table` assigns grid slots for `colspan` and row-group-limited `rowspan`. Separate borders use 2px gutters. Collapsed borders split at cell corners and reserve half the winning width on each side. UI uses the same model to paint shared edges after cell backgrounds. |
 | IFC | `white-space` handling, `vertical-align`, `text-align`, measure-time reshaping |
 | Replaced elements | `<img>`, `<canvas>`, `<svg>`, `<iframe>` as leaves with intrinsics |
 

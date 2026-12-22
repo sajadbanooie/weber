@@ -14,6 +14,7 @@
 mod animate;
 mod focus;
 mod parse;
+mod table;
 pub mod template;
 pub mod window;
 
@@ -1656,8 +1657,22 @@ fn paint_side_borders(
             style.border_width.left,
         ),
     ];
+    paint_segments(scene, sides, clip, xf, opacity);
+}
+
+fn paint_segments(
+    scene: &mut Scene,
+    sides: impl IntoIterator<Item = (style::BorderStyle, style::Color, f32, bool, f32, f32, f32, f32)>,
+    clip: Option<paint::Clip>,
+    xf: style::Transform2D,
+    opacity: f32,
+) {
     for (bs, color, w, horizontal, x, y, len, thick) in sides {
-        if w <= 0.0 || color.a == 0 || matches!(bs, style::BorderStyle::None) {
+        if w <= 0.0
+            || len <= 0.0
+            || color.a == 0
+            || matches!(bs, style::BorderStyle::None | style::BorderStyle::Hidden)
+        {
             continue;
         }
         let color = fade(color_u8(color.r, color.g, color.b, color.a), opacity);
@@ -2311,9 +2326,17 @@ fn build_layers<'a>(
             (lb.height - b.top - b.bottom).max(0.0),
         ])
     });
+    let mut collapsed_table = false;
     if let Some(node) = lb.node {
         if let Some(el) = doc.element(node) {
-            let style = styles.get(node).cloned().unwrap_or_default();
+            let mut style = styles.get(node).cloned().unwrap_or_default();
+            collapsed_table = el.tag == "table" && style.border_collapse && !lb.children.is_empty();
+            if collapsed_table
+                || ((el.tag == "td" || el.tag == "th") && table::collapsed(doc, styles, node))
+            {
+                style.border_width = style::Sides::new(0.0);
+                style.border_radius = style::Corners::default();
+            }
             // `::backdrop` for a modal `<dialog>`: full-viewport layer
             // behind the dialog, painted under its background.
             if el.tag == "dialog" && el.attr("open").is_some() && el.attr("modal").is_some() {
@@ -2794,6 +2817,9 @@ fn build_layers<'a>(
                 opacity, fragments, svg, scene,
             );
         }
+    }
+    if collapsed_table {
+        table::paint(scene, lb, doc, styles, xf_clip(clip, &xf), xf, opacity);
     }
     if let Some(run) = &lb.text {
         // Inline boxes: backgrounds of inline ancestor elements paint

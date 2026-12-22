@@ -371,10 +371,27 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             "text-decoration-color" => {
                 style.text_decoration.color = Color::parse(value);
             }
-            "border-width" | "border-top-width" => style.border_width.top = parse_px(value),
+            "border-width" => {
+                let widths: Vec<_> = value.split_whitespace().map(parse_px).collect();
+                if let [top, ..] = widths.as_slice() {
+                    let right = widths.get(1).unwrap_or(top);
+                    style.border_width = Sides {
+                        top: *top,
+                        right: *right,
+                        bottom: *widths.get(2).unwrap_or(top),
+                        left: *widths.get(3).unwrap_or(right),
+                    };
+                }
+            }
+            "border-top-width" => style.border_width.top = parse_px(value),
             "border-right-width" => style.border_width.right = parse_px(value),
             "border-bottom-width" => style.border_width.bottom = parse_px(value),
             "border-left-width" => style.border_width.left = parse_px(value),
+            "border-collapse" => match value {
+                "collapse" => style.border_collapse = true,
+                "separate" | "initial" => style.border_collapse = false,
+                _ => {}
+            },
             "border-color" => {
                 style.border_color = parse_color_sides(value);
             }
@@ -408,7 +425,8 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     .map(|v| match v {
                         "dashed" => crate::BorderStyle::Dashed,
                         "dotted" => crate::BorderStyle::Dotted,
-                        "none" | "hidden" => crate::BorderStyle::None,
+                        "none" => crate::BorderStyle::None,
+                        "hidden" => crate::BorderStyle::Hidden,
                         "solid" => crate::BorderStyle::Solid,
                         _ => crate::BorderStyle::Other,
                     })
@@ -427,26 +445,19 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     3 => (s(0), s(1), s(2), s(1)),
                     _ => (s(0), s(1), s(2), s(3)),
                 };
-                let set = match name {
+                match name {
                     "border-style" => {
                         style.border_style = crate::Sides::new(top);
                         style.border_style.right = right;
                         style.border_style.bottom = bottom;
                         style.border_style.left = left;
-                        return;
                     }
-                    "border-top-style" => {
-                        style.border_style.top = top;
-                        style.border_style.right = top;
-                        style.border_style.bottom = top;
-                        style.border_style.left = top;
-                    }
+                    "border-top-style" => style.border_style.top = top,
                     "border-right-style" => style.border_style.right = right,
                     "border-bottom-style" => style.border_style.bottom = bottom,
                     "border-left-style" => style.border_style.left = left,
                     _ => unreachable!(),
                 };
-                let _ = set;
                 // `none` kills the side's width.
                 for side in ["top", "right", "bottom", "left"] {
                     let st = match side {
@@ -455,7 +466,7 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                         "bottom" => style.border_style.bottom,
                         _ => style.border_style.left,
                     };
-                    if st == crate::BorderStyle::None {
+                    if matches!(st, crate::BorderStyle::None | crate::BorderStyle::Hidden) {
                         match side {
                             "top" => style.border_width.top = 0.0,
                             "right" => style.border_width.right = 0.0,
@@ -465,16 +476,43 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     }
                 }
             }
-            // Shorthand, loosely: "2px solid red" / "1px #333".
-            // Style keywords (solid/dashed/…) are accepted and ignored.
-            "border" => {
-                for token in value.split_whitespace() {
-                    if let Some(px) = token.strip_suffix("px").and_then(|p| p.parse::<f32>().ok()) {
-                        style.border_width = Sides::new(px);
-                    } else if let Some(c) = Color::parse(token) {
-                        style.border_color = Sides::new(c);
+            // Inline styles reach us without Stylo's shorthand expansion.
+            "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+                let mut width = None;
+                let mut color = style.color;
+                let mut kind = crate::BorderStyle::Solid;
+                for token in split_top_level(value) {
+                    match token.as_str() {
+                        "none" => kind = crate::BorderStyle::None,
+                        "hidden" => kind = crate::BorderStyle::Hidden,
+                        "dashed" => kind = crate::BorderStyle::Dashed,
+                        "dotted" => kind = crate::BorderStyle::Dotted,
+                        "0" => width = Some(0.0),
+                        t if t.ends_with("px") => width = Some(parse_px(t)),
+                        t => {
+                            if let Some(c) = Color::parse(t) {
+                                color = c;
+                            }
+                        }
                     }
                 }
+                let width = if matches!(kind, crate::BorderStyle::None | crate::BorderStyle::Hidden) {
+                    0.0
+                } else {
+                    width.unwrap_or(3.0)
+                };
+                fn set<T: Copy>(sides: &mut Sides<T>, side: &str, value: T) {
+                    match side {
+                        "border-top" => sides.top = value,
+                        "border-right" => sides.right = value,
+                        "border-bottom" => sides.bottom = value,
+                        "border-left" => sides.left = value,
+                        _ => *sides = Sides::new(value),
+                    }
+                }
+                set(&mut style.border_width, name, width);
+                set(&mut style.border_color, name, color);
+                set(&mut style.border_style, name, kind);
             }
             "border-radius" => {
                 style.border_radius = parse_corners(value);
