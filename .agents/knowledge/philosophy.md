@@ -90,6 +90,7 @@ Weber is built around four core principles that guide every design decision, fro
 
 **What this means**:
 
+- **Prefer built-in date, color, and file dialogs**: Weber renders these pickers with its own widgets so apps get a consistent interface across platforms.
 - **Platform abstraction is a first-class concern**: The `Clipboard` trait, `IframeSurface` trait, and `WinitMapper` are all seams for platform-specific implementations.
 - **The `ui` crate is the portable layer**: It owns the `Window`, `Document`, event machinery, focus, selection, scrolling, and timers — but deliberately does not depend on wgpu, winit, or any GPU types. Those live in `paint-wgpu` and `ui-winit` optional features.
 - **The `app` crate's `.shell()` is optional**: Apps can use `.shell()` for a winit/wgpu desktop session, or skip it and write their own event loop using just `window()`.

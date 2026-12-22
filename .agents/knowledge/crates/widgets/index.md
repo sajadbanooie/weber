@@ -57,7 +57,11 @@ these shortcuts read the host value directly.
 the host attribute holds the sanitized value used by forms. Blur drops
 the draft. Number and range share `Scale` for stepping.
 
-`controls.rs` implements range and file widgets. File activation emits
-`file-request` for the embedder. Call `widgets::set_file_name` after a
-selection and keep the file handle in the app. The string-based form
-data carries only the basename. Form reset clears the selection.
+`controls.rs` implements range and file widgets. Weber prefers built-in
+dialogs for date, color, and file inputs. `picker.rs` reuses one modal
+per window. The dialog keeps a provisional selection until confirmation,
+then restores focus to the originating input. Activation is an engine
+default action so app listeners can cancel it. A file input first emits
+`file-request`; a confirmed selection from the built-in browser emits
+`file-selected` with the selected path. Form data includes only the
+basename, and reset clears it.

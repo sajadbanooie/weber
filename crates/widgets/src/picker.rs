@@ -1,5 +1,5 @@
 //! In-app modal pickers. A window reuses one dialog and its row/cell nodes.
-use crate::input_types::{date, days, kind, month};
+use crate::input_types::{date, date_parts, days, kind, month};
 use dom::NodeId;
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::SystemTime};
 use ui::{Event, InputData, InputKind, Window};
@@ -133,6 +133,13 @@ fn rgb(s: &str) -> Option<[u8; 3]> {
     ])
 }
 
+fn within_date_bounds(value: &str, min: &str, max: &str) -> bool {
+    date_parts(value).is_some_and(|date| {
+        date_parts(min).is_none_or(|min| date >= min)
+            && date_parts(max).is_none_or(|max| date <= max)
+    })
+}
+
 impl Choice {
     fn new(w: &mut Window, host: NodeId) -> Option<Self> {
         let doc = w.document().dom();
@@ -157,10 +164,10 @@ impl Choice {
                 } else {
                     format!("{y:04}-{m:02}-{d:02}")
                 };
-                if selected < min {
+                if !min.is_empty() && date_parts(&selected) < date_parts(&min) {
                     selected = min.clone()
                 }
-                if !max.is_empty() && selected > max {
+                if !max.is_empty() && date_parts(&selected) > date_parts(&max) {
                     selected = max.clone()
                 }
                 let (year, month) = month(selected.rsplit_once('-')?.0)?;
@@ -268,7 +275,7 @@ impl Choice {
                             continue;
                         }
                         let value = format!("{y:04}-{m:02}-{d:02}");
-                        if &value < min || (!max.is_empty() && &value > max) {
+                        if !within_date_bounds(&value, min, max) {
                             let mut cell = Cell::label(d.to_string());
                             cell.style = "color:#aab2bf;".into();
                             row.push(cell);
@@ -376,7 +383,7 @@ impl Choice {
             Self::File(f) => f.selected.is_some(),
             Self::Date {
                 selected, min, max, ..
-            } => selected >= min && (max.is_empty() || selected <= max),
+            } => within_date_bounds(selected, min, max),
             Self::Color(_) => true,
         };
         let ok = if matches!(self, Self::File(_)) {
@@ -626,15 +633,11 @@ impl Choice {
         }
         let value = match self {
             Self::Date { selected, .. } => {
-                if el
-                    .attr("min")
-                    .filter(|s| date(s))
-                    .is_some_and(|min| selected.as_str() < min)
-                    || el
-                        .attr("max")
-                        .filter(|s| date(s))
-                        .is_some_and(|max| selected.as_str() > max)
-                {
+                if !within_date_bounds(
+                    &selected,
+                    el.attr("min").unwrap_or(""),
+                    el.attr("max").unwrap_or(""),
+                ) {
                     return;
                 }
                 selected

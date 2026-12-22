@@ -262,11 +262,20 @@ address in a `multiple` email list. `number` supports arrow stepping.
 
 **Partial — specialized inputs.** `date`, `month`, `week`, `time` and
 `datetime-local` use editable ISO-style strings with syntax and calendar
-checks. `color` shows a swatch and accepts `#rrggbb`. Native pickers and
-temporal stepping are pending. `file` emits a composed `file-request`
-event. The embedder opens its picker and calls
-`widgets::set_file_name(window, host, name)` for a single selection.
-The widget displays and submits the basename. The app owns file contents.
+checks. `date` opens Weber’s calendar with month and year navigation
+and honors `min` and `max`. `color` accepts `#rrggbb` and opens Weber’s
+swatch and RGB dialog. Click the field or press F4 or Alt+Down to open
+either picker. Apply commits the value, and Escape or Cancel dismisses
+the dialog.
+
+The built-in `file` dialog browses local directories starting at the
+app’s working directory and selects one file. It opens on click,
+Enter, or Space. A composed `file-request` event lets apps cancel the
+default dialog or provide a filename through `widgets::set_file_name`.
+A successful built-in selection emits `file-selected` with the path as
+its detail. String form data carries the basename, and file contents
+remain the app’s responsibility. Multi-file selection and temporal
+stepping are pending.
 
 `<input type=submit|reset|button|image>` render as buttons (the
 `value` attribute is the label); `type=hidden` is inert but still

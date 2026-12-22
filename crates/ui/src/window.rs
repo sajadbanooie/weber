@@ -427,7 +427,9 @@ impl Window {
     // even when the original click came from a control's shadow tree.
     fn request_picker(&mut self, target: NodeId, file_only: bool) {
         let dom = self.document.dom();
-        let Some(el) = dom.element(target) else { return };
+        let Some(el) = dom.element(target) else {
+            return;
+        };
         if el.tag != "input" || el.attr("disabled").is_some() || dom.is_inert(target) {
             return;
         }
@@ -435,7 +437,8 @@ impl Window {
         if ty.eq_ignore_ascii_case("file") {
             let old = el.attr("value").unwrap_or("").to_owned();
             self.emit_custom(target, "file-request", Some(old), true);
-        } else if !file_only && el.attr("readonly").is_none()
+        } else if !file_only
+            && el.attr("readonly").is_none()
             && (ty.eq_ignore_ascii_case("date") || ty.eq_ignore_ascii_case("color"))
         {
             self.emit_custom(target, "show-picker", None, false);
@@ -1460,20 +1463,36 @@ impl Window {
                 self.move_focus(!data.modifiers.shift);
             }
             Event::KeyDown(data)
-                if !data.repeat && (data.key == "F4"
-                    || (data.modifiers.alt && data.key == "ArrowDown")) =>
+                if !data.repeat
+                    && (data.key == "F4" || (data.modifiers.alt && data.key == "ArrowDown")) =>
             {
                 self.request_picker(self.focused, false);
             }
-            Event::KeyDown(data) if !data.repeat && matches!(data.key.as_str(), "Enter" | " ")
-                && self.document.dom().element(self.focused).is_some_and(|el|
-                    el.tag == "input" && el.attr("type").is_some_and(|ty| ty.eq_ignore_ascii_case("file"))) =>
+            Event::KeyDown(data)
+                if !data.repeat
+                    && matches!(data.key.as_str(), "Enter" | " ")
+                    && self.document.dom().element(self.focused).is_some_and(|el| {
+                        el.tag == "input"
+                            && el
+                                .attr("type")
+                                .is_some_and(|ty| ty.eq_ignore_ascii_case("file"))
+                    }) =>
             {
                 self.request_picker(self.focused, true);
             }
             // Existing file-request listeners may cancel or satisfy the request.
-            Event::Custom { name, target, detail: Some(old), .. } if name == "file-request" => {
-                if self.document.dom().element(*target).is_some_and(|el| el.attr("value").unwrap_or("") == old) {
+            Event::Custom {
+                name,
+                target,
+                detail: Some(old),
+                ..
+            } if name == "file-request" => {
+                if self
+                    .document
+                    .dom()
+                    .element(*target)
+                    .is_some_and(|el| el.attr("value").unwrap_or("") == old)
+                {
                     self.emit_custom(*target, "show-picker", None, false);
                 }
             }
@@ -1852,9 +1871,10 @@ impl Window {
             if self.document.dom().is_inert(t) {
                 return;
             }
-            // A modal `<dialog>` makes everything outside it inert:
-            // no events (or default actions) for outside targets.
-            if !self.modal_allows_target(t) {
+            // Opening a modal moves focus inside it. The previous control
+            // still needs its queued blur events to clear editing state.
+            if !self.modal_allows_target(t) && !matches!(event, Event::Blur(_) | Event::FocusOut(_))
+            {
                 return;
             }
         }

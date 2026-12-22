@@ -27,14 +27,19 @@ pub(crate) fn month(s: &str) -> Option<(u64, u8)> {
 }
 
 pub(crate) fn date(s: &str) -> bool {
-    let Some((ym, d)) = s.rsplit_once('-') else {
-        return false;
-    };
-    let Some((y, m)) = month(ym) else {
-        return false;
-    };
-    let last = days(y, m);
-    digits(d, 2) && (1..=last).contains(&d.parse().unwrap_or(0))
+    date_parts(s).is_some()
+}
+
+pub(crate) fn date_parts(s: &str) -> Option<(u64, u8, u8)> {
+    let (ym, day) = s.rsplit_once('-')?;
+    let (year, month) = month(ym)?;
+    if !digits(day, 2) {
+        return None;
+    }
+    let day = day.parse().ok()?;
+    (1..=days(year, month))
+        .contains(&day)
+        .then_some((year, month, day))
 }
 
 pub(crate) fn days(y: u64, m: u8) -> u8 {
