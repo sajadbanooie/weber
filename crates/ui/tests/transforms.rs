@@ -132,3 +132,24 @@ fn transformed_boxes_paint_above_later_siblings() {
     let a = window.document().by_id("a").unwrap();
     assert_eq!(window.hit_test((20.0, 45.0)), Some(a));
 }
+
+#[test]
+fn individual_transforms_move_hit_testing_with_paint() {
+    let mut window = Window::from_html(
+        r#"<div id="d" style="width: 40px; height: 40px; background: red;
+           scale: 50%; translate: 100px 100px;"></div>"#,
+    );
+    window.pump();
+    let d = window.document().by_id("d").unwrap();
+    let b = find_box(&window.document().layout_tree((800., 600.)), d).unwrap();
+    let center = (b.x + 120., b.y + 120.);
+    assert_eq!(window.hit_test(center), Some(d));
+    assert_ne!(window.hit_test((center.0 + 15., center.1)), Some(d));
+    let scene = window.scene();
+    let rect = scene
+        .rects
+        .iter()
+        .find(|r| r.color == [1., 0., 0., 1.])
+        .unwrap();
+    assert_eq!(rect.transform[0], 0.5);
+}

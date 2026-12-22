@@ -42,6 +42,74 @@ fn parse_sides(value: &str) -> Sides<Length> {
     }
 }
 
+/// Layout currently uses horizontal, left-to-right writing throughout.
+fn physical_property(name: &str) -> &str {
+    match name {
+        "block-size" => "height",
+        "border-block-end" => "border-bottom",
+        "border-block-end-color" => "border-bottom-color",
+        "border-block-end-style" => "border-bottom-style",
+        "border-block-end-width" => "border-bottom-width",
+        "border-block-start" => "border-top",
+        "border-block-start-color" => "border-top-color",
+        "border-block-start-style" => "border-top-style",
+        "border-block-start-width" => "border-top-width",
+        "border-end-end-radius" => "border-bottom-right-radius",
+        "border-end-start-radius" => "border-bottom-left-radius",
+        "border-inline-end" => "border-right",
+        "border-inline-end-color" => "border-right-color",
+        "border-inline-end-style" => "border-right-style",
+        "border-inline-end-width" => "border-right-width",
+        "border-inline-start" => "border-left",
+        "border-inline-start-color" => "border-left-color",
+        "border-inline-start-style" => "border-left-style",
+        "border-inline-start-width" => "border-left-width",
+        "border-start-end-radius" => "border-top-right-radius",
+        "border-start-start-radius" => "border-top-left-radius",
+        "inline-size" => "width",
+        "inset-block-end" => "bottom",
+        "inset-block-start" => "top",
+        "inset-inline-end" => "right",
+        "inset-inline-start" => "left",
+        "margin-block-end" => "margin-bottom",
+        "margin-block-start" => "margin-top",
+        "margin-inline-end" => "margin-right",
+        "margin-inline-start" => "margin-left",
+        "max-block-size" => "max-height",
+        "max-inline-size" => "max-width",
+        "min-block-size" => "min-height",
+        "min-inline-size" => "min-width",
+        "overflow-block" => "overflow-y",
+        "overflow-inline" => "overflow-x",
+        "padding-block-end" => "padding-bottom",
+        "padding-block-start" => "padding-top",
+        "padding-inline-end" => "padding-right",
+        "padding-inline-start" => "padding-left",
+        _ => name,
+    }
+}
+
+// Inline styles and scoped declaration lists bypass Stylo shorthand expansion.
+fn logical_pair(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "border-block" => ("border-top", "border-bottom"),
+        "border-block-color" => ("border-top-color", "border-bottom-color"),
+        "border-block-style" => ("border-top-style", "border-bottom-style"),
+        "border-block-width" => ("border-top-width", "border-bottom-width"),
+        "border-inline" => ("border-left", "border-right"),
+        "border-inline-color" => ("border-left-color", "border-right-color"),
+        "border-inline-style" => ("border-left-style", "border-right-style"),
+        "border-inline-width" => ("border-left-width", "border-right-width"),
+        "inset-block" => ("top", "bottom"),
+        "inset-inline" => ("left", "right"),
+        "margin-block" => ("margin-top", "margin-bottom"),
+        "margin-inline" => ("margin-left", "margin-right"),
+        "padding-block" => ("padding-top", "padding-bottom"),
+        "padding-inline" => ("padding-left", "padding-right"),
+        _ => return None,
+    })
+}
+
 /// Apply `decl: value` pairs onto a computed style — the engines'
 /// shared value layer.
 pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
@@ -59,7 +127,77 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             // until substituted — never applied raw).
             continue;
         }
+        if let Some((start, end)) = logical_pair(name) {
+            if matches!(name, "border-block" | "border-inline") {
+                apply_declarations(
+                    style,
+                    &[(start.into(), value.into()), (end.into(), value.into())],
+                );
+            } else {
+                let parts = split_top_level(value);
+                if let [a] | [a, _] = parts.as_slice() {
+                    apply_declarations(
+                        style,
+                        &[
+                            (start.into(), a.clone()),
+                            (end.into(), parts.get(1).unwrap_or(a).clone()),
+                        ],
+                    );
+                }
+            }
+            continue;
+        }
+        let name = physical_property(name);
         match name {
+            "box-sizing" => match value {
+                "content-box" => style.content_box = true,
+                "border-box" => style.content_box = false,
+                _ => {}
+            },
+            "aspect-ratio" => {
+                if value == "auto" {
+                    style.aspect_ratio = None;
+                } else {
+                    let (w, h) = value.split_once('/').unwrap_or((value, "1"));
+                    if let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>()) {
+                        if w > 0.0 && h > 0.0 && (w / h).is_finite() {
+                            style.aspect_ratio = Some(w / h);
+                        }
+                    }
+                }
+            }
+            "translate" => {
+                let parts = split_top_level(value);
+                match parts.as_slice() {
+                    [x] if x == "none" => style.translate = None,
+                    [x] => style.translate = Some((parse_length(x), Length::ZERO)),
+                    [x, y] => style.translate = Some((parse_length(x), parse_length(y))),
+                    _ => {}
+                }
+            }
+            "rotate" => {
+                if value == "none" {
+                    style.rotate = None;
+                } else if let Some(a) = parse_angle_deg(value.strip_prefix("z ").unwrap_or(value)) {
+                    style.rotate = Some(a.to_radians());
+                }
+            }
+            "scale" => {
+                let factor = |v: &str| match v.strip_suffix('%') {
+                    Some(p) => p.parse::<f32>().ok().map(|n| n / 100.0),
+                    None => v.parse::<f32>().ok(),
+                };
+                let mut parts = value.split_whitespace();
+                if value == "none" {
+                    style.scale = None;
+                } else if let Some(x) = parts.next().and_then(factor) {
+                    if let Some(y) = parts.next().map_or(Some(x), factor) {
+                        if parts.next().is_none() {
+                            style.scale = Some((x, y));
+                        }
+                    }
+                }
+            }
             "display" => {
                 style.display = match value {
                     "none" => Display::None,
@@ -71,20 +209,62 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                 };
             }
             // Not inherited per CSS (applies to inline-level boxes).
-            "vertical-align" => {
-                style.vertical_align = match value {
-                    "baseline" => crate::VerticalAlign::Baseline,
-                    "sub" => crate::VerticalAlign::Sub,
-                    "super" => crate::VerticalAlign::Super,
-                    "text-top" => crate::VerticalAlign::TextTop,
-                    "text-bottom" => crate::VerticalAlign::TextBottom,
-                    "middle" => crate::VerticalAlign::Middle,
-                    "top" => crate::VerticalAlign::Top,
-                    "bottom" => crate::VerticalAlign::Bottom,
-                    other => crate::VerticalAlign::Length(parse_length(other)),
+            "vertical-align" | "alignment-baseline" | "baseline-shift" => {
+                use crate::VerticalAlign as V;
+                if name != "baseline-shift" {
+                    style.alignment_baseline = match value {
+                        "text-top" => V::TextTop,
+                        "text-bottom" => V::TextBottom,
+                        "middle" => V::Middle,
+                        _ => V::Baseline,
+                    };
+                }
+                if name != "alignment-baseline" {
+                    style.baseline_shift = match value {
+                        "sub" => V::Sub,
+                        "super" => V::Super,
+                        "top" => V::Top,
+                        "bottom" => V::Bottom,
+                        "baseline" | "text-top" | "text-bottom" | "middle" => V::Baseline,
+                        other => match parse_length(other) {
+                            Length::Px(0.0) | Length::Percent(0.0) => V::Baseline,
+                            length => V::Length(length),
+                        },
+                    };
+                }
+                // The shaper can apply one vertical shift per run.
+                style.vertical_align = if style.baseline_shift == V::Baseline {
+                    style.alignment_baseline.clone()
+                } else {
+                    style.baseline_shift.clone()
                 };
             }
             // ---- flexbox ----
+            "flex-flow" => {
+                let mut direction = "row";
+                let mut wrap = "nowrap";
+                for token in value.split_whitespace() {
+                    match token {
+                        "wrap" | "wrap-reverse" | "nowrap" => wrap = token,
+                        _ => direction = token,
+                    }
+                }
+                apply_declarations(
+                    style,
+                    &[
+                        ("flex-direction".into(), direction.into()),
+                        ("flex-wrap".into(), wrap.into()),
+                    ],
+                );
+            }
+            "place-content" => {
+                let mut parts = value.split_whitespace();
+                if let Some(first) = parts.next() {
+                    style.align_content = parse_item_align(first);
+                    style.justify_content =
+                        parse_content_distribution(parts.next().unwrap_or(first));
+                }
+            }
             "flex-direction" => {
                 style.flex_direction = match value {
                     "row-reverse" => crate::FlexDirection::RowReverse,
@@ -199,6 +379,13 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     "columndense" => crate::GridFlow::ColumnDense,
                     _ => crate::GridFlow::Row,
                 };
+            }
+            "grid-area" => {
+                let mut lines = value.split('/').map(parse_placement);
+                let mut next = || lines.next().unwrap_or(crate::LinePlacement::Auto);
+                let (row, col) = (next(), next());
+                style.grid_row = (row, next());
+                style.grid_column = (col, next());
             }
             "grid-column" => style.grid_column = parse_line_pair(value),
             "grid-row" => style.grid_row = parse_line_pair(value),
@@ -539,6 +726,13 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             "box-shadow" => style.box_shadow = parse_box_shadows(value, style),
             "text-shadow" => style.text_shadow = parse_text_shadows(value, style),
             // ---- SVG presentation properties ----
+            "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "stroke-linecap" | "stroke-linejoin"
+            | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" => {
+                style.svg_attributes.retain(|(key, _)| key != name);
+                style
+                    .svg_attributes
+                    .push((name.to_owned(), value.to_owned()));
+            }
             "fill" => {
                 if value == "none" {
                     style.fill = Some(Color::TRANSPARENT);
@@ -1085,18 +1279,7 @@ fn parse_transform(value: &str) -> Vec<crate::TransformOp> {
         return Vec::new();
     }
     let mut ops = Vec::new();
-    let angle = |v: &str| -> f32 {
-        let v = v.trim();
-        if let Some(d) = v.strip_suffix("deg") {
-            d.trim().parse::<f32>().unwrap_or(0.0).to_radians()
-        } else if let Some(r) = v.strip_suffix("rad") {
-            r.trim().parse().unwrap_or(0.0)
-        } else if let Some(t) = v.strip_suffix("turn") {
-            t.trim().parse::<f32>().unwrap_or(0.0) * std::f32::consts::TAU
-        } else {
-            v.parse::<f32>().unwrap_or(0.0).to_radians()
-        }
-    };
+    let angle = |v: &str| parse_angle_deg(v).unwrap_or(0.0).to_radians();
     let mut rest = value;
     while let Some(open) = rest.find('(') {
         let name = rest[..open].trim();
@@ -1601,6 +1784,8 @@ fn parse_angle_deg(v: &str) -> Option<f32> {
     let v = v.trim();
     if let Some(d) = v.strip_suffix("deg") {
         d.trim().parse::<f32>().ok()
+    } else if let Some(g) = v.strip_suffix("grad") {
+        g.trim().parse::<f32>().ok().map(|n| n * 0.9)
     } else if let Some(r) = v.strip_suffix("rad") {
         r.trim().parse::<f32>().ok().map(|n| n.to_degrees())
     } else if let Some(t) = v.strip_suffix("turn") {

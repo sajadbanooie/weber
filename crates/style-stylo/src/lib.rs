@@ -251,7 +251,9 @@ fn parse_rules_inner(
                     s
                 },
                 important: importance == Importance::Important,
-                typed: decl.clone(),
+                // Preserve typed unit conversion for logical sizes and edges.
+                // Weber currently lays out horizontal LTR text only.
+                typed: decl.to_physical(style::logical_geometry::WritingMode::empty()),
             })
             .collect();
         for selector in style_rule.selectors.slice() {
@@ -339,6 +341,51 @@ impl StyloEngine {
         engine.rebuild_keyframes_filter();
         engine.refresh_has_pseudo();
         engine
+    }
+
+    /// Sorted, unique property names without a Weber value handler.
+    /// Scans parsed rules (including inactive rules and shorthand resets),
+    /// keyframes, shadow scopes and inline styles on demand. Declarations
+    /// rejected by Stylo before the cascade are outside this report.
+    pub fn unsupported_properties(&self, doc: &Document) -> Vec<String> {
+        let mut missing = std::collections::BTreeSet::new();
+        let mut check = |name: &str| {
+            if !style_core::property_supported(name) {
+                missing.insert(name.to_owned());
+            }
+        };
+        for rule in self.rules.iter().chain(self.scoped.values().flatten()) {
+            for decl in &rule.decls {
+                check(&decl.name);
+            }
+        }
+        for (_, declarations) in self
+            .document_part
+            .iter()
+            .chain(self.scoped_part.values().flatten())
+            .chain(self.scoped_slotted.values().flatten())
+        {
+            for (name, _) in declarations {
+                check(name);
+            }
+        }
+        for entry in self.keyframes_all.values() {
+            for (_, declarations) in &entry.frames {
+                for (name, _) in declarations {
+                    check(name);
+                }
+            }
+        }
+        let mut nodes = doc.tree_roots();
+        while let Some(node) = nodes.pop() {
+            nodes.extend_from_slice(doc.children(node));
+            if let Some(inline) = doc.element(node).and_then(|el| el.attr("style")) {
+                for (name, _) in parse_declarations(inline) {
+                    check(&name);
+                }
+            }
+        }
+        missing.into_iter().collect()
     }
 
     /// Recompute the pseudo-selector scan (new engine or new scoped

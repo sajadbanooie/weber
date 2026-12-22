@@ -186,8 +186,9 @@ parsed, not rendered). Shadows carry the box's transform and the
 accumulated opacity.
 
 **Missing:**
-- The remaining ~150 properties reach the cascade but are dropped at
-  the value layer. Transitions and animations still have a limited
+- See the [value-layer inventory](spec-coverage-css.md#unsupported-stylo-longhands)
+  for all 159 unhandled longhands in this Stylo build.
+  Transitions and animations still have a limited
   set of animatable properties and timing functions. `will-change`
   is unsupported.
 - Solid, dashed and dotted borders support independent side widths and

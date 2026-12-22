@@ -61,3 +61,14 @@ The widget handles focus and events without rewriting inline styles.
   color_matrix_filters_reach_style_core` — cascade → `ComputedStyle`.
 
 Full filter notes: `../../css/css-filters.md`.
+
+## Property coverage
+
+Keep `supports::SUPPORTED_PROPERTIES` aligned with `decls::apply_declarations`.
+The [CSS inventory](../../../../docs/spec-coverage-css.md#unsupported-stylo-longhands)
+is checked against compiled Stylo longhands by the `style-stylo` test
+`property_coverage`. Use `StyloEngine::unsupported_properties(&doc)` for
+a per-document audit. Logical properties assume horizontal LTR in both
+Stylo typed extraction and the shared inline declaration path. Use
+`ComputedStyle::has_transform()` for stacking and containing blocks so
+individual transforms count even when the transform list is empty.

@@ -355,3 +355,21 @@ fn absolute_in_static_inline_block_keeps_auto_axis_and_uses_viewport() {
     let abs = find(atom, window.document().by_id("abs").unwrap()).unwrap();
     assert_eq!((abs.x, abs.y, abs.width), (atom.x, 300.0, 200.0));
 }
+
+#[test]
+fn logical_sizes_content_box_and_preferred_ratio_reach_layout() {
+    let mut window = Window::from_html(
+        r#"<div id="box"></div><div id="ratio"></div>
+        <style>
+          #box { box-sizing: content-box; inline-size: 100px; block-size: 40px;
+                 padding-inline: 5px 10px; border-block: 2px solid red; }
+          #ratio { width: 120px; aspect-ratio: 3 / 2; }
+        </style>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let b = find(&layout, window.document().by_id("box").unwrap()).unwrap();
+    assert_eq!((b.width, b.height), (115., 44.));
+    let r = find(&layout, window.document().by_id("ratio").unwrap()).unwrap();
+    assert_eq!((r.width, r.height), (120., 80.));
+}

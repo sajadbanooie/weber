@@ -18,7 +18,7 @@ fn overrides(st: &style_core::ComputedStyle, name: &str) -> bool {
         "stroke-opacity" => st.stroke_opacity.is_some(),
         "stroke-width" => st.stroke_width.is_some(),
         "color" => true, // computed color always exists
-        _ => false,
+        _ => st.svg_attributes.iter().any(|(key, _)| key == name),
     }
 }
 
@@ -86,6 +86,22 @@ pub fn rasterize_xml(xml: &str, width: f32, height: f32) -> Option<Vec<u8>> {
     Some(png)
 }
 
+fn write_attribute(out: &mut String, name: &str, value: &str) {
+    out.push(' ');
+    out.push_str(name);
+    out.push_str("=\"");
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// Serialize a DOM subtree back to XML (the `<svg>` element and its
 /// descendants). Text nodes are escaped; elements self-close when
 /// childless.
@@ -108,22 +124,13 @@ fn serialize(doc: &Document, styles: &StyleMap, node: NodeId, out: &mut String) 
                 if styles.get(node).is_some_and(|st| overrides(st, name)) {
                     continue; // computed style overrides this attribute
                 }
-                out.push(' ');
-                out.push_str(name);
-                out.push_str("=\"");
-                for c in value.chars() {
-                    match c {
-                        '&' => out.push_str("&amp;"),
-                        '<' => out.push_str("&lt;"),
-                        '>' => out.push_str("&gt;"),
-                        '"' => out.push_str("&quot;"),
-                        _ => out.push(c),
-                    }
-                }
-                out.push('"');
+                write_attribute(out, name, value);
             }
             // Computed style → presentation attributes (CSS wins).
             if let Some(st) = styles.get(node) {
+                for (name, value) in &st.svg_attributes {
+                    write_attribute(out, name, value);
+                }
                 let write = |out: &mut String, name: &str, value: String| {
                     out.push(' ');
                     out.push_str(name);
@@ -170,4 +177,28 @@ fn serialize(doc: &Document, styles: &StyleMap, node: NodeId, out: &mut String) 
         }
         _ => {}
     }
+}
+
+#[test]
+fn css_geometry_and_strokes_replace_attributes_and_render() {
+    let mut doc = Document::new();
+    let svg = doc.create_element("svg");
+    doc.set_attribute(svg, "xmlns", "http://www.w3.org/2000/svg");
+    doc.set_attribute(svg, "width", "32");
+    doc.set_attribute(svg, "height", "32");
+    let circle = doc.create_element("circle");
+    doc.append_child(svg, circle);
+    doc.set_attribute(circle, "r", "0");
+    let mut styles = StyleMap::default();
+    style_core::apply_declarations(
+        styles.ensure(circle),
+        &style_core::parse_declarations(
+            "cx: 16px; cy: 16px; r: 8px; stroke: red; stroke-dasharray: 2 3; stroke-linecap: round",
+        ),
+    );
+    let xml = serialize_svg(&doc, &styles, svg);
+    assert!(!xml.contains(" r=\"0\""));
+    assert!(xml.contains("stroke-linecap=\"round\""));
+    assert!(xml.contains("stroke-dasharray=\"2 3\""));
+    assert!(rasterize_xml(&xml, 32., 32.).is_some());
 }

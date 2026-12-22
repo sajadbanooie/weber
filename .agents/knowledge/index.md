@@ -45,7 +45,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 ### Spec Coverage (the "what's done/partial/missing" source)
 
 - `docs/spec-coverage.md` — Long-term spec compliance goals (the main spec coverage document)
-- `docs/spec-coverage-css.md` — CSS + selectors coverage (Done/Partial/Missing per area)
+- `docs/spec-coverage-css.md` — CSS + selectors coverage and the checked inventory of unsupported Stylo longhands
 - `docs/spec-coverage-html.md` — HTML parsing + rendering + elements/forms coverage
 - `docs/spec-coverage-js.md` — JavaScript/scripting coverage (by design: no JS engine; Rust equivalents)
 

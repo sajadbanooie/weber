@@ -855,6 +855,10 @@ pub enum Clear {
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
     pub display: Display,
+    /// Explicit content-box sizing. Weber defaults to border-box.
+    pub content_box: bool,
+    /// Preferred width divided by height, or None for auto.
+    pub aspect_ratio: Option<f32>,
     pub width: Length,
     pub height: Length,
     pub min_width: Length,
@@ -891,6 +895,10 @@ pub struct ComputedStyle {
     /// `transform` as a function list (empty = `none`); compose to a
     /// matrix with [`ComputedStyle::transform_matrix`].
     pub transform_ops: Vec<TransformOp>,
+    /// Individual 2D transforms compose before the transform list.
+    pub translate: Option<(Length, Length)>,
+    pub rotate: Option<f32>,
+    pub scale: Option<(f32, f32)>,
     /// `transform-origin` (default 50% 50%).
     pub transform_origin: (Length, Length),
     /// `opacity` (1 = opaque).
@@ -918,6 +926,8 @@ pub struct ComputedStyle {
     pub stroke: Option<Color>,
     pub stroke_opacity: Option<f32>,
     pub stroke_width: Option<f32>,
+    /// SVG geometry and stroke values interpreted by the SVG renderer.
+    pub svg_attributes: Vec<(String, String)>,
     pub background: Color,
     /// `background-image` when it is a CSS gradient. Backends paint it
     /// over the background color and under content. `None` = no image.
@@ -954,6 +964,9 @@ pub struct ComputedStyle {
     pub content: ContentValue,
     /// `vertical-align` (inline-level boxes; not inherited).
     pub vertical_align: VerticalAlign,
+    /// Keep the two independently cascaded components for subsequent resets.
+    pub alignment_baseline: VerticalAlign,
+    pub baseline_shift: VerticalAlign,
     // ---- flexbox ----
     /// `flex-direction`.
     pub flex_direction: FlexDirection,
@@ -1002,6 +1015,8 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         ComputedStyle {
             display: Display::Block,
+            content_box: false,
+            aspect_ratio: None,
             width: Length::Auto,
             height: Length::Auto,
             min_width: Length::ZERO,
@@ -1022,6 +1037,9 @@ impl Default for ComputedStyle {
             inset: Sides::new(Length::Auto),
             z_index: None,
             transform_ops: Vec::new(),
+            translate: None,
+            rotate: None,
+            scale: None,
             transform_origin: (Length::Percent(50.0), Length::Percent(50.0)),
             opacity: 1.0,
             filter: Vec::new(),
@@ -1036,6 +1054,7 @@ impl Default for ComputedStyle {
             stroke: None,
             stroke_opacity: None,
             stroke_width: None,
+            svg_attributes: Vec::new(),
             background: Color::TRANSPARENT,
             background_image: None,
             color: Color::BLACK,
@@ -1052,6 +1071,8 @@ impl Default for ComputedStyle {
             custom: std::collections::HashMap::new(),
             content: ContentValue::Normal,
             vertical_align: VerticalAlign::Baseline,
+            alignment_baseline: VerticalAlign::Baseline,
+            baseline_shift: VerticalAlign::Baseline,
             flex_direction: FlexDirection::default(),
             flex_wrap: FlexWrap::default(),
             justify_content: None,
@@ -1089,6 +1110,9 @@ impl ComputedStyle {
     /// the caller compares the ANIMATED styles anyway.
     pub fn layout_eq(&self, other: &Self) -> bool {
         self.display == other.display
+            && self.content_box == other.content_box
+            && self.aspect_ratio == other.aspect_ratio
+            && self.has_transform() == other.has_transform()
             && self.width == other.width
             && self.height == other.height
             && self.min_width == other.min_width
@@ -1152,14 +1176,33 @@ impl ComputedStyle {
         &mut self.animations
     }
 
+    /// Even an explicit identity transform establishes a containing block.
+    pub fn has_transform(&self) -> bool {
+        self.translate.is_some()
+            || self.rotate.is_some()
+            || self.scale.is_some()
+            || !self.transform_ops.is_empty()
+    }
+
     /// The composed transform matrix for a box of size (`w`, `h`),
     /// with the transform-origin sandwich applied by the caller.
     /// `None` when there is no transform.
     pub fn transform_matrix(&self, w: f32, h: f32) -> Option<Transform2D> {
-        if self.transform_ops.is_empty() {
-            None
-        } else {
-            Some(transform_compose(&self.transform_ops, w, h))
+        if !self.has_transform() {
+            return None;
         }
+        let mut matrix = transform_compose(&self.transform_ops, w, h);
+        if let Some((x, y)) = self.scale {
+            matrix = transform_mul([x, 0., 0., y, 0., 0.], matrix);
+        }
+        if let Some(angle) = self.rotate {
+            let (s, c) = angle.sin_cos();
+            matrix = transform_mul([c, s, -s, c, 0., 0.], matrix);
+        }
+        if let Some((x, y)) = &self.translate {
+            matrix[4] += x.resolve(w, self.font_size, 0.);
+            matrix[5] += y.resolve(h, self.font_size, 0.);
+        }
+        Some(matrix)
     }
 }

@@ -1664,7 +1664,7 @@ fn paint_layer(lb: &LayoutBox, styles: &StyleMap) -> Layer {
     };
     // Transformed boxes stack like positioned z-auto ones (they are
     // stacking contexts per CSS Transforms §3).
-    if !st.transform_ops.is_empty() {
+    if st.has_transform() {
         return Layer::Pos(0);
     }
     let positioned = st.position != style::Position::Static;
@@ -1682,7 +1682,7 @@ fn paint_layer(lb: &LayoutBox, styles: &StyleMap) -> Layer {
 /// Sticky boxes establish a stacking context even with z-index: auto.
 fn is_stacking_context(lb: &LayoutBox, styles: &StyleMap) -> bool {
     lb.node.and_then(|n| styles.get(n)).is_some_and(|st| {
-        !st.transform_ops.is_empty()
+        st.has_transform()
             || st.position == style::Position::Sticky
             || (st.position != style::Position::Static && st.z_index.is_some())
     })

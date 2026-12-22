@@ -654,7 +654,7 @@ fn shift_box(lb: &mut LayoutBox, dx: f32, dy: f32) {
 }
 
 fn establishes_containing_block(style: &ComputedStyle) -> bool {
-    style.position != Position::Static || !style.transform_ops.is_empty()
+    style.position != Position::Static || style.has_transform()
 }
 
 /// Line placement moves in-flow content. An absolute descendant anchored
@@ -2037,6 +2037,9 @@ fn content_width(s: &ComputedStyle, avail: f32, vp: (f32, f32)) -> f32 {
         Length::Auto => (avail - m(&s.margin.left) - m(&s.margin.right)).max(0.0),
         ref w => w.resolve_viewport(avail, font, avail, vp),
     };
+    if s.content_box && s.width != Length::Auto {
+        return outer.max(0.0);
+    }
     (outer
         - s.padding.left.resolve_viewport(avail, font, 0.0, vp)
         - s.padding.right.resolve_viewport(avail, font, 0.0, vp)
@@ -2065,6 +2068,9 @@ fn containing_height(
                 }
                 _ => 0.0,
             };
+            if s.content_box {
+                return Some(s.height.resolve_viewport(base, s.font_size, 0.0, vp));
+            }
             let padding = |l: &Length| l.resolve_viewport(avail, s.font_size, 0.0, vp);
             return Some(
                 (s.height.resolve_viewport(base, s.font_size, 0.0, vp)
@@ -2085,6 +2091,12 @@ fn containing_height(
 fn set_intrinsic_size(leaf: &mut TaffyStyle, intrinsic: (f32, f32), image: bool) {
     let auto_w = leaf.size.width == Dimension::Auto;
     let auto_h = leaf.size.height == Dimension::Auto;
+    if leaf.aspect_ratio.is_some() && (auto_w || auto_h) {
+        if auto_w && auto_h && intrinsic.0 > 0.0 {
+            leaf.size.width = Dimension::Length(intrinsic.0);
+        }
+        return;
+    }
     if image && intrinsic.0 > 0.0 && intrinsic.1 > 0.0 && auto_w != auto_h {
         leaf.aspect_ratio = Some(intrinsic.0 / intrinsic.1);
     } else {
@@ -2353,6 +2365,12 @@ fn taffy_style(style: Option<&ComputedStyle>, vp: (f32, f32)) -> TaffyStyle {
         }
     };
     TaffyStyle {
+        box_sizing: if s.content_box {
+            taffy::BoxSizing::ContentBox
+        } else {
+            taffy::BoxSizing::BorderBox
+        },
+        aspect_ratio: s.aspect_ratio,
         display: match s.display {
             Display::Flex => taffy::Display::Flex,
             Display::Grid => taffy::Display::Grid,

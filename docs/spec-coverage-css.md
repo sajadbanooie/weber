@@ -137,8 +137,9 @@ parsed, not rendered). Shadows carry the box's transform and the
 accumulated opacity.
 
 **Missing:**
-- The remaining ~150 properties reach the cascade but are dropped at
-  the value layer. Transitions and animations still have a limited
+- See the [value-layer inventory](spec-coverage-css.md#unsupported-stylo-longhands)
+  for all 159 unhandled longhands in this Stylo build.
+  Transitions and animations still have a limited
   set of animatable properties and timing functions. `will-change`
   is unsupported.
 - Solid, dashed and dotted borders support independent side widths and
@@ -198,3 +199,81 @@ alias while the font files' own metadata drives shaping details;
 - `backdrop-filter` (Partial) supports `blur()` on elements and modal `::backdrop`. The wgpu backend blurs previously painted content in two passes, respecting rounded bounds and clipping. Large radii use wider sample spacing. Other backdrop functions and isolated backdrop roots remain unsupported.
 - `filter` + `backdrop-filter` are name-level supported for `@supports`.
 - No `mix-blend-mode`, `isolation`, `mask`, `clip-path`.
+
+## CSS value handling
+
+Weber maps logical sizes, margins, padding, inset, borders, corner radii
+and overflow to the physical axes of its horizontal left-to-right layout.
+Logical and physical declarations compete in cascade order. Inline
+declarations also accept the two-edge logical shorthands, `flex-flow`,
+numeric or span-based `grid-area` and simple `place-content` pairs.
+
+- Taffy receives explicit `box-sizing` (Weber retains its border-box
+  default) and positive numeric `aspect-ratio` values. The combined
+  `auto <ratio>` form is unsupported.
+- Individual 2D `translate`, `rotate` and `scale` compose in that order
+  before `transform`, including for hit testing. Viewport translations,
+  3D components and independent animation of these longhands are missing.
+- Stylo expands `vertical-align` into longhands. Weber applies
+  `alignment-baseline` and `baseline-shift` using its existing inline
+  alignment modes. A nonzero shift takes precedence when both are set.
+  `baseline-source` remains unsupported.
+- SVG geometry (`x`, `y`, `cx`, `cy`, `r`, `rx`, `ry`) and stroke
+  dash arrays, offsets, caps, joins and miter limits pass through as
+  presentation attributes. The SVG renderer determines value support.
+
+### Unsupported Stylo longhands
+
+Of Stylo 0.23's 320 compiled longhands, 159 have no Weber value handler.
+The list includes internal and preference-gated names. Shorthands expand
+to longhands in stylesheets. A handler indicates at least partial support,
+with value and rendering limitations described above. Custom properties
+are handled separately.
+
+Call `StyloEngine::unsupported_properties(&doc)` for a sorted, deduplicated
+report on a document and its stylesheets. It includes inactive rules and
+implicit shorthand resets. It cannot report stylesheet syntax rejected
+before the cascade or unsupported values of recognized properties.
+The `property_coverage` integration test checks the inventory against Stylo.
+
+<!-- unsupported-longhands -->
+```text
+-moz-default-appearance -moz-inert -moz-min-font-size-ratio -servo-top-layer
+-webkit-text-fill-color -webkit-text-security -x-lang -x-text-scale
+animation-composition animation-range-end animation-range-start
+animation-timeline appearance backface-visibility background-attachment
+background-blend-mode background-clip background-origin background-position-x
+background-position-y background-repeat background-size baseline-source
+border-image-outset border-image-repeat border-image-slice border-image-source
+border-image-width border-spacing box-decoration-break caption-side
+caret-color clip clip-path color-scheme column-count column-span column-width
+contain container-name container-type corner-bottom-left-shape
+corner-bottom-right-shape corner-end-end-shape corner-end-start-shape
+corner-start-end-shape corner-start-start-shape corner-top-left-shape
+corner-top-right-shape counter-increment counter-reset cursor d direction
+dominant-baseline empty-cells flex-line-count font-feature-settings
+font-kerning font-language-override font-optical-sizing font-size-adjust
+font-synthesis-position font-synthesis-small-caps font-synthesis-style
+font-synthesis-weight font-variant-alternates font-variant-caps
+font-variant-east-asian font-variant-emoji font-variant-ligatures
+font-variant-numeric font-variant-position font-variation-settings font-width
+forced-color-adjust grid-template-areas hyphenate-character hyphens
+image-rendering initial-letter interactivity isolation line-break line-clamp
+list-style-image list-style-position list-style-type mask-clip mask-composite
+mask-image mask-mode mask-origin mask-position-x mask-position-y mask-repeat
+mask-size mask-type math-depth math-style mix-blend-mode object-fit
+object-position offset-path outline-color outline-offset outline-style
+outline-width overflow-clip-margin overflow-wrap overscroll-behavior-block
+overscroll-behavior-inline overscroll-behavior-x overscroll-behavior-y
+perspective perspective-origin pointer-events position-area
+position-try-fallbacks quotes ruby-align ruby-position scroll-behavior
+scrollbar-color scrollbar-width tab-size table-layout text-align-last
+text-autospace text-box-edge text-box-trim text-combine-upright
+text-decoration-inset text-decoration-style text-decoration-thickness
+text-emphasis-color text-emphasis-position text-emphasis-style text-indent
+text-justify text-orientation text-overflow text-rendering text-transform
+text-underline-offset text-underline-position text-wrap-style touch-action
+transform-style transition-behavior unicode-bidi user-select
+view-transition-class view-transition-name visibility will-change word-break
+writing-mode zoom
+```
