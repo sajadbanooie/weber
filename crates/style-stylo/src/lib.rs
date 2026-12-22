@@ -761,6 +761,7 @@ impl StyleEngine for StyloEngine {
                 && let Some(parent_style) = map.get(parent)
             {
                 style.color = parent_style.color;
+                style.caret_color = parent_style.caret_color;
                 style.font_size = parent_style.font_size;
                 style.font_family = parent_style.font_family.clone();
                 style.font_weight = parent_style.font_weight;

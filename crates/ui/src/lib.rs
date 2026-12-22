@@ -1462,7 +1462,15 @@ impl Document {
         if self.scene.is_none() {
             self.relayout_if_needed(viewport);
             let sel = self.ordered_selection();
-            let mut caret = self.caret;
+            let mut caret = self.caret.map(|(point, fallback)| {
+                let color = self
+                    .doc
+                    .parent(point.node)
+                    .and_then(|parent| self.styles.get(parent))
+                    .and_then(|style| style.caret_color)
+                    .map_or(fallback, |color| color_u8(color.r, color.g, color.b, color.a));
+                (point, color)
+            });
             let mut scene = Scene::new();
             // Ship @font-face registrations to the backend.
             for face in self.engine.font_faces().to_vec() {

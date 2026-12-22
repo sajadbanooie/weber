@@ -933,6 +933,8 @@ pub struct ComputedStyle {
     /// over the background color and under content. `None` = no image.
     pub background_image: Option<Gradient>,
     pub color: Color,
+    /// An explicit insertion caret color. Auto uses the widget's default.
+    pub caret_color: Option<Color>,
     /// Computed font size in px (em/% resolved against the parent
     /// during cascade).
     pub font_size: f32,
@@ -1058,6 +1060,7 @@ impl Default for ComputedStyle {
             background: Color::TRANSPARENT,
             background_image: None,
             color: Color::BLACK,
+            caret_color: None,
             font_size: 16.0,
             font_family: String::new(),
             font_weight: 400,

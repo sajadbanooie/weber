@@ -429,6 +429,13 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     style.color = c;
                 }
             }
+            "caret-color" => {
+                if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("initial") {
+                    style.caret_color = None;
+                } else if let Some(color) = Color::parse(value) {
+                    style.caret_color = Some(color);
+                }
+            }
             "font-size" => {
                 style.font_size = parse_length(value).resolve_font_size(style.font_size);
             }

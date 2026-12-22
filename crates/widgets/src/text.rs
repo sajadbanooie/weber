@@ -121,14 +121,7 @@ impl Input {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let field = doc.create_element("div");
-        doc.set_attribute(
-            field,
-            "style",
-            "display: block; padding: 6px; border: 1px solid #888; \
-             border-radius: 4px; background: white; min-height: 20px;",
-        );
         let text = doc.create_element("span");
-        doc.set_attribute(text, "style", "color: black;");
         doc.append(field, text);
         doc.append(root, field);
 
@@ -307,9 +300,10 @@ impl Input {
             // white-space: pre keeps trailing spaces significant and
             // the value single-line; overflow clips the spill.
             if placeholder {
-                "color: #999; white-space: pre; overflow: hidden;"
+                "color: var(--input-placeholder-color, #999); white-space: pre; overflow: hidden;"
             } else {
-                "color: black; white-space: pre; overflow: hidden;"
+                "color: var(--input-text-color, black); caret-color: var(--input-caret-color); \
+                 white-space: pre; overflow: hidden;"
             },
         );
         // Focus ring on the field box.
@@ -321,13 +315,18 @@ impl Input {
         } else {
             String::new()
         };
-        let border_color = if self.focused { "#06c" } else { "#888" };
+        let border_color = if self.focused {
+            "var(--input-focus-border-color, #06c)"
+        } else {
+            "var(--input-border-color, #888)"
+        };
         doc.set_attribute(
             self.field,
             "style",
             &format!(
                 "display: block; padding: 6px; border: 1px solid {border_color}; \
-                 border-radius: 4px; background: white; min-height: 20px; {swatch}"
+                 border-radius: 4px; background-color: var(--input-background, white); \
+                 min-height: 20px; {swatch}"
             ),
         );
 

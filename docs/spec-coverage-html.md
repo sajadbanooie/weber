@@ -233,6 +233,19 @@ extraction are exact — and it blinks on a 500ms interval while the
 field is focused. `BeforeInput`/`Input` events on the host,
 plus clipboard keys: Ctrl+C/X copy/delete the selection, Ctrl+V pastes
 (newlines flattened in `<input>`, preserved in `<textarea>`).
+
+Single-line text inputs and editable typed inputs accept these inherited CSS
+custom properties on the host or an ancestor.
+
+| Property | Controls | Default |
+|---|---|---|
+| `--input-background` | Field background color | `white` |
+| `--input-border-color` | Unfocused field border | `#888` |
+| `--input-focus-border-color` | Focused field border | `#06c` |
+| `--input-text-color` | Entered text color | `black` |
+| `--input-placeholder-color` | Placeholder and typed input hint color | `#999` |
+| `--input-caret-color` | Insertion caret color | Dark gray |
+
 `<input type=password>` shows one bullet per Unicode scalar, including
 IME preedit. It allows paste and blocks copy and cut. Changing between
 `text` and `password` preserves the value and selection.

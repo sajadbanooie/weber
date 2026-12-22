@@ -88,6 +88,7 @@ pub const SUPPORTED_PROPERTIES: &[&str] = &[
     "box-shadow",
     "box-sizing",
     "clear",
+    "caret-color",
     "color",
     "column-gap",
     "content",

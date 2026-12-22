@@ -1,5 +1,13 @@
 # Widgets
 
+## Input theming
+
+Single-line editable inputs inherit the [input theme variables](../../../../docs/spec-coverage-html.md#elements--forms)
+from their host or an ancestor. `Input::render` selects the field border
+and text color variables according to focus and placeholder state. The
+scene builder reads the text span's computed `caret-color` so theme
+changes apply while the caret is visible.
+
 ## Password inputs
 
 In `crates/widgets/src/text.rs`, `Input::render` masks the display after

@@ -87,6 +87,74 @@ fn host_becomes_focusable_and_shadow_renders() {
 }
 
 #[test]
+fn input_theme_variables_reach_the_field_and_painted_caret() {
+    let mut window = Window::from_html(
+        r#"<style>
+            :root {
+                --input-background: #fff000;
+                --input-border-color: #0000ff;
+                --input-focus-border-color: #ff0000;
+                --input-placeholder-color: #00ff00;
+                --input-text-color: #00ffff;
+                --input-caret-color: #ff00ff;
+            }
+            input.rethemed { --input-caret-color: #0000ff; }
+        </style>
+        <input placeholder="hint">"#,
+    );
+    register_input(&mut window);
+    window.pump();
+    let host = window.document().query_selector("input").unwrap();
+    let viewport = (400.0, 200.0);
+    let background = [1.0, 240.0 / 255.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+
+    let scene = window.document().scene(viewport);
+    assert!(
+        scene
+            .rects
+            .iter()
+            .any(|rect| { rect.color == background && rect.border_color == [blue; 4] })
+    );
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|text| { text.content == "hint" && text.color == [0.0, 1.0, 0.0, 1.0] })
+    );
+
+    window.focus(host);
+    window.pump();
+    type_key(&mut window, "x");
+    let scene = window.document().scene(viewport);
+    assert!(scene.rects.iter().any(|rect| {
+        rect.color == background && rect.border_color == [[1.0, 0.0, 0.0, 1.0]; 4]
+    }));
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|text| { text.content == "x" && text.color == [0.0, 1.0, 1.0, 1.0] })
+    );
+    assert!(
+        scene
+            .rects
+            .iter()
+            .any(|rect| { rect.width == 1.5 && rect.color == [1.0, 0.0, 1.0, 1.0] })
+    );
+
+    window.set_attribute(host, "class", "rethemed");
+    window.pump();
+    let scene = window.document().scene(viewport);
+    assert!(
+        scene
+            .rects
+            .iter()
+            .any(|rect| rect.width == 1.5 && rect.color == blue)
+    );
+}
+
+#[test]
 fn typing_inserts_and_emits_input_events() {
     let (mut window, host) = fixture(r#"value="""#);
     let inputs = Rc::new(RefCell::new(Vec::new()));

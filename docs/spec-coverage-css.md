@@ -246,7 +246,7 @@ background-blend-mode background-clip background-origin background-position-x
 background-position-y background-repeat background-size baseline-source
 border-image-outset border-image-repeat border-image-slice border-image-source
 border-image-width border-spacing box-decoration-break caption-side
-caret-color clip clip-path color-scheme column-count column-span column-width
+clip clip-path color-scheme column-count column-span column-width
 contain container-name container-type corner-bottom-left-shape
 corner-bottom-right-shape corner-end-end-shape corner-end-start-shape
 corner-start-end-shape corner-start-start-shape corner-top-left-shape
