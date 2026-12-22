@@ -176,14 +176,10 @@ function — rotation spins; mismatched lists fall back to a matrix
 lerp). Animations keep the document dirty per frame and the shell
 redraws continuously while any run (`Window::wants_frame`).
 
-**Done — shadows:** `box-shadow` (offset/blur/spread/color, lists,
-first-listed on top) rendered as a soft SDF edge band behind the box
-(a smoothstep over the blur radius, not a true Gaussian — a documented
-approximation; `inset` shadows render as an inward band clipped to
-the box, spread not rendered for insets); `text-shadow`
-(offset/color; inherits) as offset text copies behind the run (blur
-parsed, not rendered). Shadows carry the box's transform and the
-accumulated opacity.
+**Shadows:** Outer and inset box shadows integrate a Gaussian over the
+box, using numerical integration at rounded corners. Inset spread is
+unsupported. Text shadows blur each offset glyph run independently.
+Both use half the CSS shadow blur radius as sigma.
 
 **Missing:**
 - See the [value-layer inventory](spec-coverage-css.md#unsupported-stylo-longhands)

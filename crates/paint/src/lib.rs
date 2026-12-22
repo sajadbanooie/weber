@@ -55,9 +55,8 @@ pub struct RectItem {
     pub border_color: [[f32; 4]; 4],
     /// Affine transform applied at draw time (identity = none).
     pub transform: Transform,
-    /// Edge softness beyond antialiasing (box-shadow blur / CSS
-    /// `filter: blur()`). The quad is pre-expanded by the blur; the
-    /// shader fades the SDF edge over this band.
+    /// Gaussian sigma for filter markers. For box shadows this is the
+    /// CSS blur radius (twice sigma), included in outer quad expansion.
     pub blur: f32,
     /// Inset box-shadow: the band falls INSIDE the box edge, and the
     /// shadow clips to the box interior (painted over the box's
@@ -106,8 +105,8 @@ pub const FILTER_MATRIX_IDENTITY: [[f32; 4]; 4] = [
 /// straight-alpha sRGB `[R, G, B, A]`; filters compose left-to-right
 /// per the CSS Filter Effects spec.
 ///
-/// `blur()` contributes nothing here — it is rendered as an SDF edge
-/// band (see [`RectItem::blur`]). `drop-shadow()` and `url()` are
+/// `blur()` contributes nothing here — it uses an isolated scene
+/// group (see [`Scene::begin_blur`]). `drop-shadow()` and `url()` are
 /// parsed but not rendered (identity).
 ///
 /// Storing the pre-computed matrix keeps [`RectItem`] `Copy` (a
@@ -454,6 +453,11 @@ pub const ORDER_GRADIENT: u8 = 4;
 /// Index into rects. Blur prior content inside the unexpanded rounded
 /// box, using blur as Gaussian sigma and color alpha as effect opacity.
 pub const ORDER_BACKDROP: u8 = 5;
+/// Begin an isolated transparent group. The rect index supplies Gaussian
+/// sigma in CSS pixels and the ancestor clip for the final composite.
+pub const ORDER_BLUR_START: u8 = 6;
+/// Composite the innermost group. The index is unused.
+pub const ORDER_BLUR_END: u8 = 7;
 
 impl Scene {
     pub fn new() -> Self {
@@ -463,6 +467,18 @@ impl Scene {
     pub fn push_rect(&mut self, rect: RectItem) {
         self.order.push((ORDER_RECT, self.rects.len() as u32));
         self.rects.push(rect);
+    }
+
+    pub fn begin_blur(&mut self, sigma: f32, clip: Option<Clip>) {
+        let mut mask = RectItem::filled(0., 0., 0., 0., [0.; 4]);
+        mask.blur = sigma;
+        mask.clip = clip;
+        self.order.push((ORDER_BLUR_START, self.rects.len() as u32));
+        self.rects.push(mask);
+    }
+
+    pub fn end_blur(&mut self) {
+        self.order.push((ORDER_BLUR_END, 0));
     }
 
     pub fn push_backdrop(&mut self, mask: RectItem) {

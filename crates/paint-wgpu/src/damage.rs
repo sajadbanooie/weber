@@ -43,7 +43,7 @@ impl History {
         let mut next = Vec::with_capacity(rects.len() + textures.len());
         for op in ops {
             match *op {
-                DrawOp::Backdrop { .. } => {
+                DrawOp::BeginBlur | DrawOp::EndBlur { .. } | DrawOp::Backdrop { .. } => {
                     // Sampling neighboring pixels creates nonlocal dependencies.
                     self.last = None;
                     return None;

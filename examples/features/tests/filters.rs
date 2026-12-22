@@ -25,7 +25,10 @@ fn filter_chips_reach_the_scene() {
         "filtered chip labels should exist"
     );
     assert!(
-        scene.rects.iter().any(|r| r.blur > 0.0),
-        "the blur chip should set the SDF band"
+        scene
+            .order
+            .iter()
+            .any(|&(kind, _)| kind == ui::paint::ORDER_BLUR_START),
+        "the blur chip should emit a blur group"
     );
 }

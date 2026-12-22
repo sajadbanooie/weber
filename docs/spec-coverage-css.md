@@ -127,14 +127,10 @@ function — rotation spins; mismatched lists fall back to a matrix
 lerp). Animations keep the document dirty per frame and the shell
 redraws continuously while any run (`Window::wants_frame`).
 
-**Done — shadows:** `box-shadow` (offset/blur/spread/color, lists,
-first-listed on top) rendered as a soft SDF edge band behind the box
-(a smoothstep over the blur radius, not a true Gaussian — a documented
-approximation; `inset` shadows render as an inward band clipped to
-the box, spread not rendered for insets); `text-shadow`
-(offset/color; inherits) as offset text copies behind the run (blur
-parsed, not rendered). Shadows carry the box's transform and the
-accumulated opacity.
+**Shadows:** Outer and inset box shadows integrate a Gaussian over the
+box, using numerical integration at rounded corners. Inset spread is
+unsupported. Text shadows blur each offset glyph run independently.
+Both use half the CSS shadow blur radius as sigma.
 
 **Missing:**
 - See the [value-layer inventory](spec-coverage-css.md#unsupported-stylo-longhands)
@@ -193,10 +189,9 @@ alias while the font files' own metadata drives shaping details;
 
 ## Filters and effects
 
-- `box-shadow` blur is rendered as approximate SDF, not true Gaussian; `text-shadow` blur is parsed not rendered.
-- `filter` (Done for color-matrix functions): `style-core` parses `none`, `blur()`, `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()` (number/percentage/angle units, `em` length resolution), and `drop-shadow()`/`url()` (parsed, not rendered). `ui` pre-computes a 4×4 color matrix + translation per item (kept on `paint::{Rect,Image,Gradient,Text}Item`; `RectItem` stays `Copy`), and `paint-wgpu` applies it per-fragment in `fs_rect`/`fs_text`/`fs_image`. Filters are applied per scene item (matching the existing per-item opacity model), not to the composited element group.
-- `filter: blur()` is a v1 approximation: solid rects expand by the blur radius and use the SDF blur band (same mechanism as box-shadow). It does not Gaussian-blur child content, text, images, or gradients. `drop-shadow()` is parsed but not rendered.
-- `backdrop-filter` (Partial) supports `blur()` on elements and modal `::backdrop`. The wgpu backend blurs previously painted content in two passes, respecting rounded bounds and clipping. Large radii use wider sample spacing. Other backdrop functions and isolated backdrop roots remain unsupported.
+- `filter` (Done for color-matrix functions): `style-core` parses `none`, `blur()`, `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()` (number/percentage/angle units, `em` length resolution), and `drop-shadow()`/`url()` (parsed, not rendered). `ui` pre-computes a 4×4 color matrix + translation per item (kept on `paint::{Rect,Image,Gradient,Text}Item`; `RectItem` stays `Copy`), and `paint-wgpu` applies it per-fragment in `fs_rect`/`fs_text`/`fs_image`. Color matrices are applied per scene item (matching the existing per-item opacity model), not to the composited element group.
+- `filter: blur()` uses separable Gaussian convolution on the composited subtree, including positioned children, gradients, images and text. Inline text is filtered per fragment. Mixed filter lists apply per-item color matrices before the combined blur.
+- `backdrop-filter` (Partial) supports `blur()` on elements and modal `::backdrop`. The wgpu backend blurs previously painted content in two passes, respecting rounded bounds and clipping. Other backdrop functions and isolated backdrop roots remain unsupported.
 - `filter` + `backdrop-filter` are name-level supported for `@supports`.
 - No `mix-blend-mode`, `isolation`, `mask`, `clip-path`.
 

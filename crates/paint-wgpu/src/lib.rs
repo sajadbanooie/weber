@@ -21,16 +21,30 @@ mod damage;
 use damage::{History, Region};
 
 enum DrawOp {
+    BeginBlur,
+    EndBlur {
+        offset: u32,
+        clip: Option<paint::Clip>,
+    },
     Backdrop {
         offset: u32,
         clip: Option<paint::Clip>,
     },
     /// A rect run: instance range + rect indices (clips).
-    Rects { start: u32, rects: Vec<u32> },
+    Rects {
+        start: u32,
+        rects: Vec<u32>,
+    },
     /// One image: instance offset + image index.
-    Image { offset: u32, image: u32 },
+    Image {
+        offset: u32,
+        image: u32,
+    },
     /// One gradient: instance offset + gradient index.
-    Gradient { offset: u32, gradient: u32 },
+    Gradient {
+        offset: u32,
+        gradient: u32,
+    },
     /// A text run: shaped glyphs starting at `start`.
     Text {
         start: u32,
@@ -61,7 +75,7 @@ struct Instance {
     xf0: [f32; 4],
     xf1: [f32; 2],
     _pad3: [f32; 2],
-    /// Edge softness (box-shadow blur band / CSS `filter: blur()`).
+    /// Box-shadow radius or physical filter sigma.
     blur: f32,
     /// 1.0 for inset shadows (band inside the edge).
     inset: f32,
@@ -134,7 +148,7 @@ struct Instance {
     @location(10) xf0: vec4f,    // transform a, b, c, d
     @location(11) xf1: vec2f,    // transform e, f
     @location(12) _pad3: vec2f,  // keeps offsets aligned with the struct
-    @location(13) blur: f32,     // edge softness (shadow blur band)
+    @location(13) blur: f32,     // shadow radius or filter sigma
     @location(14) inset: f32,    // 1.0 = band falls inside the edge
     @location(15) filter_m0: vec4f,
     @location(16) filter_m1: vec4f,
@@ -268,11 +282,43 @@ fn edge_coverage(d: f32) -> f32 {
     return 1.0 - smoothstep(-aa, aa, d);
 }
 
-fn coverage_blur(d: f32, blur: f32) -> f32 {
-    // A corner can have identical distances across a derivative quad.
-    // Keep smoothstep's bounds distinct even when fwidth is zero.
-    let w = max(max(fwidth(d), blur), 0.0001);
-    return 1.0 - smoothstep(-w, w, d);
+// Standard normal CDF (Abramowitz and Stegun 26.2.17).
+fn normal_cdf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.2316419 * abs(x));
+    let poly = t * (0.31938153 + t * (-0.356563782 + t *
+               (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+    let tail = 0.39894228 * exp(-0.5 * x * x) * poly;
+    return select(tail, 1.0 - tail, x >= 0.0);
+}
+
+// Integrate the Gaussian over the box in local space. Square corners
+// factor exactly. For arcs, integrate horizontal spans in narrow strips.
+fn shadow_alpha(p: vec2f, half: vec2f, radii: vec4f, sigma: f32) -> f32 {
+    if any(half <= vec2f(0.0)) { return 0.0; }
+    let lo = (-half - p) / sigma;
+    let hi = (half - p) / sigma;
+    if all(radii <= vec4f(0.0)) {
+        return (normal_cdf(hi.x) - normal_cdf(lo.x))
+             * (normal_cdf(hi.y) - normal_cdf(lo.y));
+    }
+    let start = max(lo.y, -4.0);
+    let end = min(hi.y, 4.0);
+    if end <= start { return 0.0; }
+    let step = (end - start) / 32.0;
+    var prev = normal_cdf(start);
+    var alpha = 0.0;
+    for (var i = 1; i <= 32; i++) {
+        let v = start + f32(i) * step;
+        let y = p.y + (v - 0.5 * step) * sigma;
+        let r = select(radii.xy, radii.wz, y >= 0.0);
+        let dy = max(r + abs(y) - half.y, vec2f(0.0));
+        let inset = r - sqrt(max(r * r - dy * dy, vec2f(0.0)));
+        let next = normal_cdf(v);
+        alpha += (next - prev) * (normal_cdf(hi.x - inset.y / sigma)
+                                - normal_cdf(lo.x + inset.x / sigma));
+        prev = next;
+    }
+    return alpha;
 }
 
 // Radius for the quadrant p falls into (tl, tr, br, bl).
@@ -307,32 +353,27 @@ fn pattern_mask(kind: f32, width: f32, along: f32, across: f32,
 fn fs_rect(in: VOut) -> @location(0) vec4f {
     // Apply CSS filter color matrix to the item's color.
     let c = apply_filter_matrix(in.color, in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t);
-    // The quad is pre-expanded by the blur band; the SDF target is
-    // the box inset by it.
-    let half = in.size * 0.5 - vec2f(in.blur);
     let p = in.local - in.size * 0.5;
-    let clamp_max = min(half.x, half.y);
-    let r = min(corner_radius(p, in.radius), clamp_max);
-
-    if in.inset > 0.5 {
-        // Inset shadow: band from the TRUE box edge inward over the
-        // blur (unlike outer shadows, nothing is pre-expanded),
-        // clipped to the box interior.
-        let half_in = in.size * 0.5;
-        let r_in = min(corner_radius(p, in.radius), min(half_in.x, half_in.y));
-        let d_in = sd_rounded_box(p, half_in, r_in);
-        let band = smoothstep(-in.blur, 0.0, d_in);
-        let inside = 1.0 - smoothstep(-0.5, 0.5, d_in);
-        return vec4f(c.rgb, c.a * band * inside);
+    let half = in.size * 0.5 - vec2f(select(1.5 * in.blur, 0.0, in.inset > 0.5));
+    let radii = clamp(in.radius, vec4f(0.0), vec4f(max(0.0, min(half.x, half.y))));
+    let r = corner_radius(p, radii);
+    if in.blur > 0.0 {
+        let alpha = shadow_alpha(p, half, radii, 0.5 * in.blur);
+        if in.inset > 0.5 {
+            let inside = 1.0 - smoothstep(-0.5, 0.5, sd_rounded_box(p, half, r));
+            return vec4f(c.rgb, c.a * (1.0 - alpha) * inside);
+        }
+        return vec4f(c.rgb, c.a * alpha);
     }
+    if in.inset > 0.5 { return vec4f(0.0); }
 
     let d = sd_rounded_box(p, half, r);
     // For axis-aligned boxes the rasterizer clips the quad to its straight edges.
     // Applying the SDF fade again leaks background through square corners.
     let q = abs(p) - half + vec2f(r);
-    let straight = any(q <= vec2f(0.0)) && in.blur <= 0.0;
-    let cov = select(select(coverage_blur(d, in.blur), 1.0, straight),
-                     edge_coverage(d), in.angled != 0u && in.blur <= 0.0);
+    let w = max(fwidth(d), 0.0001);
+    let rounded = 1.0 - smoothstep(-w, w, d);
+    let cov = select(select(1.0, rounded, all(q > vec2f(0.0))), edge_coverage(d), in.angled != 0u);
 
     let bw = in.border_width;
     if all(bw <= vec4f(0.0)) {
@@ -361,7 +402,6 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
         if dist[i] < dist[side] { side = i; }
     }
     let colors = array<vec4f, 4>(in.border_top, in.border_right, in.border_bottom, in.border_left);
-    let radii = min(in.radius, vec4f(clamp_max));
     let horizontal = side == 0u || side == 2u;
     let starts = vec4f(edges.w, edges.x, edges.y, edges.z);
     let mask = pattern_mask(in.pattern[side], bw[side], starts[side], edges[side],
@@ -398,22 +438,24 @@ fn apply_filter_matrix(
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
 
-// Separable Gaussian with clamp-to-edge sampling. For large radii
-// increase sample spacing to bound the cost of each pass.
-fn gaussian(pos: vec2f, axis: vec2f, sigma: f32) -> vec3f {
-    let dims = vec2f(textureDimensions(src_tex));
-    let uv = pos / dims;
-    let step_px = max(1.0, sigma / 8.0);
-    let count = min(24, i32(ceil(3.0 * sigma / step_px)));
-    var sum = textureSampleLevel(src_tex, src_sampler, uv, 0.0).rgb;
+// Accumulate premultiplied RGBA at every texel through three sigma.
+// Backdrops extend the frame edge. Isolated groups fade to transparent.
+fn tap(p: vec2i, dims: vec2i, transparent: bool) -> vec4f {
+    let q = clamp(p, vec2i(0), dims - 1);
+    if transparent && any(p != q) { return vec4f(0.0); }
+    return textureLoad(src_tex, q, 0);
+}
+
+fn gaussian(pos: vec2i, axis: vec2i, sigma: f32, transparent: bool) -> vec4f {
+    let dims = vec2i(textureDimensions(src_tex));
+    let count = i32(min(ceil(3.0 * sigma), 4096.0));
+    var sum = textureLoad(src_tex, pos, 0);
     var total = 1.0;
     for (var i = 1; i <= count; i++) {
-        let d = f32(i) * step_px;
-        let t = d / sigma;
+        let t = f32(i) / sigma;
         let weight = exp(-0.5 * t * t);
-        let offset = axis * d / dims;
-        sum += weight * (textureSampleLevel(src_tex, src_sampler, uv + offset, 0.0).rgb
-                       + textureSampleLevel(src_tex, src_sampler, uv - offset, 0.0).rgb);
+        sum += weight * (tap(pos + axis * i, dims, transparent)
+                       + tap(pos - axis * i, dims, transparent));
         total += 2.0 * weight;
     }
     return sum / total;
@@ -421,7 +463,17 @@ fn gaussian(pos: vec2f, axis: vec2f, sigma: f32) -> vec3f {
 
 @fragment
 fn fs_horizontal(in: VOut) -> @location(0) vec4f {
-    return vec4f(gaussian(in.position.xy, vec2f(1.0, 0.0), in.blur), 1.0);
+    return gaussian(vec2i(in.position.xy), vec2i(1, 0), in.blur, false);
+}
+
+@fragment
+fn fs_group_horizontal(in: VOut) -> @location(0) vec4f {
+    return gaussian(vec2i(in.position.xy), vec2i(1, 0), in.blur, true);
+}
+
+@fragment
+fn fs_group_vertical(in: VOut) -> @location(0) vec4f {
+    return gaussian(vec2i(in.position.xy), vec2i(0, 1), in.blur, true);
 }
 
 @fragment
@@ -430,7 +482,7 @@ fn fs_vertical(in: VOut) -> @location(0) vec4f {
     let p = in.local - half;
     let d = sd_rounded_box(p, half, corner_radius(p, in.radius));
     let coverage = 1.0 - smoothstep(-0.5, 0.5, d);
-    return vec4f(gaussian(in.position.xy, vec2f(0.0, 1.0), in.blur), coverage * in.color.a);
+    return gaussian(vec2i(in.position.xy), vec2i(0, 1), in.blur, false) * (coverage * in.color.a);
 }
 
 @fragment
@@ -515,7 +567,43 @@ struct ImageRenderer {
     cache: HashMap<u64, Option<ImageTexture>>,
 }
 
+/// Bound the actual transformed quads, including glyph bearings,
+/// overflowing descendants and already expanded nested filters.
+fn blur_bounds<'a>(items: impl Iterator<Item = &'a Instance>, sigma: f32, scale: f32) -> Instance {
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    for item in items {
+        for axis in 0..2 {
+            let a = item.xf0[axis];
+            let b = item.xf0[axis + 2];
+            let origin = item.xf1[axis] + a * item.pos[0] + b * item.pos[1];
+            let x = a * item.size[0];
+            let y = b * item.size[1];
+            lo[axis] = lo[axis].min(origin + x.min(0.) + y.min(0.));
+            hi[axis] = hi[axis].max(origin + x.max(0.) + y.max(0.));
+        }
+    }
+    let mut mask = Instance::plain([0.; 2], [0.; 2], [0.; 4]);
+    mask.blur = sigma * scale;
+    let halo = ((3. * mask.blur).ceil().min(4096.) + 1.) / scale;
+    if lo[0].is_finite() {
+        for axis in 0..2 {
+            mask.pos[axis] = lo[axis] - halo;
+            mask.size[axis] = hi[axis] - lo[axis] + 2. * halo;
+        }
+    }
+    mask
+}
+
+struct Layer {
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
 struct Backdrop {
+    layers: Vec<Layer>,
+    group_horizontal: wgpu::RenderPipeline,
+    group_vertical: wgpu::RenderPipeline,
     frame: wgpu::TextureView,
     scratch: wgpu::TextureView,
     frame_group: wgpu::BindGroup,
@@ -1081,30 +1169,34 @@ impl WgpuBackend {
             })
     }
 
+    fn blur_target(&self, label: &str) -> wgpu::TextureView {
+        self.device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: self.config.width,
+                    height: self.config.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format.remove_srgb_suffix(),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
     fn backdrop(&self) -> Backdrop {
-        let target = |label| {
-            self.device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: self.config.width,
-                        height: self.config.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.config.format.remove_srgb_suffix(),
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let frame = target("backdrop-frame");
-        let scratch = target("backdrop-scratch");
+        let frame = self.blur_target("backdrop-frame");
+        let scratch = self.blur_target("backdrop-scratch");
         let layout = self.textured_layout();
         Backdrop {
+            layers: Vec::new(),
+            group_horizontal: self.textured_pipeline("fs_group_horizontal"),
+            group_vertical: self.textured_pipeline("fs_group_vertical"),
             frame_group: self.textured_bind_group(&frame, &layout),
             scratch_group: self.textured_bind_group(&scratch, &layout),
             frame,
@@ -1132,6 +1224,14 @@ impl WgpuBackend {
                 )],
                 push_constant_ranges: &[],
             });
+        let mut target = target_state(self.config.format.remove_srgb_suffix());
+        match fs_entry {
+            "fs_group_horizontal" | "fs_horizontal" => target.blend = None,
+            "fs_group_vertical" | "fs_vertical" => {
+                target.blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+            }
+            _ => {}
+        }
         let module = self.shader();
         let attrs = instance_attrs();
         self.device
@@ -1148,7 +1248,7 @@ impl WgpuBackend {
                     module: &module,
                     entry_point: Some(fs_entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(target_state(self.config.format.remove_srgb_suffix()))],
+                    targets: &[Some(target)],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -1675,6 +1775,8 @@ impl PaintBackend for WgpuBackend {
         let mut rect_instances: Vec<Instance> = Vec::new();
         let mut textured_instances: Vec<Instance> = Vec::new();
         let mut ops = Vec::new();
+        let mut groups = Vec::new();
+        let mut max_depth = 0;
         let mut k = 0;
         while k < scene.order.len() {
             let kind = scene.order[k].0;
@@ -1684,6 +1786,36 @@ impl PaintBackend for WgpuBackend {
             }
             let run = &scene.order[k..e];
             match kind {
+                paint::ORDER_BLUR_START => {
+                    for &(_, i) in run {
+                        let offset = rect_instances.len();
+                        let mask = &scene.rects[i as usize];
+                        groups.push((offset, textured_instances.len(), mask));
+                        if offset < MAX_INSTANCES as usize {
+                            rect_instances.push(Instance::plain([0.; 2], [0.; 2], [0.; 4]));
+                            ops.push(DrawOp::BeginBlur);
+                            max_depth = max_depth.max(groups.len());
+                        }
+                    }
+                }
+                paint::ORDER_BLUR_END => {
+                    for _ in run {
+                        let Some((offset, first_texture, mask)) = groups.pop() else {
+                            continue;
+                        };
+                        if offset >= MAX_INSTANCES as usize {
+                            continue;
+                        }
+                        let items = rect_instances[offset + 1..]
+                            .iter()
+                            .chain(&textured_instances[first_texture..]);
+                        rect_instances[offset] = blur_bounds(items, mask.blur, self.scale);
+                        ops.push(DrawOp::EndBlur {
+                            offset: offset as u32,
+                            clip: mask.clip,
+                        });
+                    }
+                }
                 paint::ORDER_BACKDROP => {
                     for &(_, i) in run {
                         if rect_instances.len() >= MAX_INSTANCES as usize {
@@ -1862,9 +1994,23 @@ impl PaintBackend for WgpuBackend {
         let preserve = self.history.is_some() && matches!(frame, Frame::Surface(_));
         #[cfg(test)]
         let preserve = preserve || self.simulate_surface;
-        let needs_blur = ops.iter().any(|op| matches!(op, DrawOp::Backdrop { .. }));
+        let needs_blur =
+            max_depth > 0 || ops.iter().any(|op| matches!(op, DrawOp::Backdrop { .. }));
         if (preserve || needs_blur) && self.backdrop.is_none() {
             self.backdrop = Some(self.backdrop());
+        }
+        while self
+            .backdrop
+            .as_ref()
+            .is_some_and(|b| b.layers.len() < max_depth)
+        {
+            let view = self.blur_target("filter-layer");
+            let group = self.textured_bind_group(&view, &self.textured_layout());
+            self.backdrop
+                .as_mut()
+                .unwrap()
+                .layers
+                .push(Layer { view, group });
         }
         let backdrop = self.backdrop.as_ref().filter(|_| preserve || needs_blur);
         let target = backdrop.map_or(&view, |b| &b.frame);
@@ -1883,19 +2029,45 @@ impl PaintBackend for WgpuBackend {
                 pass.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
                 pass.draw(0..6, white..white + 1);
             }
+            let mut depth = 0;
+            let transparent = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
             for op in &ops {
                 match op {
-                    DrawOp::Backdrop { offset, clip } => {
-                        let b = backdrop.unwrap();
+                    DrawOp::BeginBlur => {
                         drop(pass);
-                        let mut horizontal = color_pass(&mut encoder, &b.scratch, clear);
-                        horizontal.set_pipeline(&b.horizontal);
-                        horizontal.set_bind_group(0, &b.frame_group, &[]);
+                        let layer = &backdrop.unwrap().layers[depth];
+                        depth += 1;
+                        pass = color_pass(&mut encoder, &layer.view, transparent);
+                    }
+                    DrawOp::EndBlur { offset, clip } | DrawOp::Backdrop { offset, clip } => {
+                        let b = backdrop.unwrap();
+                        let isolated = matches!(op, DrawOp::EndBlur { .. });
+                        let source = if depth == 0 {
+                            &b.frame_group
+                        } else {
+                            &b.layers[depth - 1].group
+                        };
+                        if isolated {
+                            depth -= 1;
+                        }
+                        let destination = if depth == 0 {
+                            target
+                        } else {
+                            &b.layers[depth - 1].view
+                        };
+                        drop(pass);
+                        let mut horizontal = color_pass(&mut encoder, &b.scratch, transparent);
+                        horizontal.set_pipeline(if isolated {
+                            &b.group_horizontal
+                        } else {
+                            &b.horizontal
+                        });
+                        horizontal.set_bind_group(0, source, &[]);
                         horizontal.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
                         horizontal.draw(0..6, *offset..*offset + 1);
                         drop(horizontal);
 
-                        pass = color_pass(&mut encoder, target, wgpu::LoadOp::Load);
+                        pass = color_pass(&mut encoder, destination, wgpu::LoadOp::Load);
                         if apply_scissor(
                             &mut pass,
                             damage,
@@ -1904,7 +2076,11 @@ impl PaintBackend for WgpuBackend {
                             self.config.width,
                             self.config.height,
                         ) {
-                            pass.set_pipeline(&b.vertical);
+                            pass.set_pipeline(if isolated {
+                                &b.group_vertical
+                            } else {
+                                &b.vertical
+                            });
                             pass.set_bind_group(0, &b.scratch_group, &[]);
                             pass.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
                             pass.draw(0..6, *offset..*offset + 1);

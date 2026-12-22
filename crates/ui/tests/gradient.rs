@@ -101,26 +101,25 @@ fn filter_color_matrix_propagates_to_scene_rect() {
 }
 
 #[test]
-fn filter_blur_expands_rect_and_sets_sdf_band() {
+fn filter_blur_groups_unexpanded_rect() {
     let mut window = Window::from_html(
         r#"<div style="width:20px;height:20px;background:red;margin:10px;filter:blur(3px)"></div>"#,
     );
     window.set_viewport(800.0, 600.0);
     window.pump();
     let scene = window.scene().clone();
-    // The rect is expanded by the blur radius on each side so the SDF
-    // edge stays aligned with the original box.
-    let r = scene
-        .rects
+    let start = scene
+        .order
         .iter()
-        .find(|r| (r.blur - 3.0).abs() < 0.01)
-        .expect("blurred rect");
-    assert!((r.width - 26.0).abs() < 0.5, "width expanded: {}", r.width);
-    assert!(
-        (r.height - 26.0).abs() < 0.5,
-        "height expanded: {}",
-        r.height
-    );
+        .position(|&(kind, _)| kind == ui::paint::ORDER_BLUR_START)
+        .unwrap();
+    let mask = &scene.rects[scene.order[start].1 as usize];
+    assert_eq!(mask.blur, 3.);
+    let (kind, index) = scene.order[start + 1];
+    assert_eq!(kind, ui::paint::ORDER_RECT);
+    let r = &scene.rects[index as usize];
+    assert_eq!((r.width, r.height, r.blur), (20., 20., 0.));
+    assert_eq!(scene.order[start + 2].0, ui::paint::ORDER_BLUR_END);
 }
 
 #[test]

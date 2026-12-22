@@ -10,14 +10,14 @@ fn box_shadow_emits_a_soft_rect_behind_the_box() {
     window.pump();
     let scene = window.scene();
     // The box is at body margin (8,8), 100x60. The shadow: offset
-    // (10,8), spread 4, blur 12 → quad grows by 16 per side.
+    // (10,8), spread 4, blur 12 → three sigma plus spread grows by 22 per side.
     let shadow = scene
         .rects
         .iter()
         .find(|r| r.blur == 12.0)
         .expect("shadow rect with the blur band");
-    assert_eq!((shadow.x, shadow.y), (8.0 + 10.0 - 16.0, 8.0 + 8.0 - 16.0));
-    assert_eq!((shadow.width, shadow.height), (100.0 + 32.0, 60.0 + 32.0));
+    assert_eq!((shadow.x, shadow.y), (8.0 + 10.0 - 22.0, 8.0 + 8.0 - 22.0));
+    assert_eq!((shadow.width, shadow.height), (100.0 + 44.0, 60.0 + 44.0));
     let box_i = scene
         .rects
         .iter()
@@ -95,4 +95,34 @@ fn text_shadow_inherits() {
         .filter(|t| t.content == "nested")
         .collect();
     assert_eq!(mains.len(), 2, "shadow inherited by the nested text");
+}
+
+#[test]
+fn inline_blur_wraps_text_and_its_separately_blurred_shadow() {
+    use ui::paint::{ORDER_BLUR_END, ORDER_BLUR_START, ORDER_TEXT};
+    let mut window = Window::from_html(
+        r#"<span style="filter:blur(2px);text-shadow:3px 4px 6px red">hello</span>"#,
+    );
+    window.pump();
+    let scene = window.scene();
+    let groups: Vec<_> = scene
+        .order
+        .iter()
+        .filter_map(|&(kind, i)| match kind {
+            ORDER_BLUR_START => Some((kind, scene.rects[i as usize].blur)),
+            ORDER_BLUR_END | ORDER_TEXT => Some((kind, 0.)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (ORDER_BLUR_START, 2.),
+            (ORDER_BLUR_START, 3.),
+            (ORDER_TEXT, 0.),
+            (ORDER_BLUR_END, 0.),
+            (ORDER_TEXT, 0.),
+            (ORDER_BLUR_END, 0.)
+        ]
+    );
 }

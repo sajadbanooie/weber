@@ -29,7 +29,7 @@ the filter functions are:
    `style.filter` into a **pre-computed 4×4 color matrix + translation**
    via `paint::filter_matrix(&filter)` and stores them on each emitted
    scene item (`RectItem`, `ImageItem`, `GradientItem`, `TextItem`).
-   Filters apply per-item, matching the existing "per-item rather than
+   Color matrices apply per-item, matching the existing "per-item rather than
    group alpha" deviation for opacity.
 
    Why a matrix instead of `Vec<Filter>` on the item?
@@ -67,12 +67,19 @@ term). `blur`/`drop-shadow`/`url` contribute the identity matrix here.
 
 ## Blur
 
-`filter: blur(<px>)` is a **v1 approximation** for solid boxes: `ui`
-sums the blur radii, expands the emitted `RectItem` by the radius on
-each side, and sets `RectItem::blur`. The `fs_rect` SDF then fades the
-edge over that band (the same mechanism already used by `box-shadow`).
-It is not a true Gaussian blur of the composited element: child content,
-text, images, and gradients inside the box are **not** blurred.
+`Scene::begin_blur` and `end_blur` bracket an isolated subtree. Positioned
+children drain inside the group. Inline text uses a group per fragment.
+Repeated blur functions add variances. The wgpu backend reuses a transparent
+viewport texture per nesting level and one shared scratch texture. It
+bounds each pass by transformed quads plus a three-sigma halo and clips
+the result on composite. Sampling beyond the viewport returns transparent
+black. Blur groups disable incremental damage for the frame.
+
+Both passes convolve premultiplied RGBA with normalized weights at each
+physical texel through three sigma, capped at 4096 texels per side.
+Text shadows use a group per shadow run. Box shadows integrate the Gaussian
+directly over the rectangle using the normal CDF and 32 strips for curved
+corners. Shadow sigma is half the CSS blur radius.
 
 ## Backdrop-filter
 
@@ -86,8 +93,7 @@ mask it pauses ordinary drawing, blurs horizontally into scratch space,
 then vertically back into the frame under the rounded mask. Later items
 remain sharp. The final copy works with render-only window surfaces.
 Both targets are reused until resize. Frames without masks draw directly.
-The kernel samples up to 24 offsets per side, increasing spacing above
-8 physical pixels of sigma. See `crates/paint-wgpu/tests/backdrop.rs`.
+Backdrops use the same kernel with clamp-to-edge sampling. See `crates/paint-wgpu/tests/backdrop.rs`.
 
 ## wgpu vertex-attribute budget (gotcha)
 
@@ -117,16 +123,16 @@ struct bytes after the attribute block.
 - Scene propagation: `crates/ui/tests/gradient.rs::
   filter_color_matrix_propagates_to_scene_rect`,
   `filter_propagates_to_gradient_item`, and
-  `filter_blur_expands_rect_and_sets_sdf_band`.
+  `filter_blur_groups_unexpanded_rect`.
 - Demos:
   - `examples/demo/page.html` — the kitchen-sink "CSS filters" showcase
     (one gradient swatch per function, solid `blur()` swatches, filtered
     text and image); `examples/demo/tests/filters.rs` asserts those reach
-    the scene with non-identity matrices / blur bands.
+    the scene with non-identity matrices / blur groups.
   - `examples/features/page.html` — a compact "CSS filters" chip strip
     in the recently-added-features page;
     `examples/features/tests/filters.rs` asserts chip backgrounds and
-    labels carry filters and the blur chip sets the SDF band.
+    labels carry filters and the blur chip emits a blur group.
 
 ## Crate dependency direction
 
@@ -141,15 +147,12 @@ need a direct `style-core` dependency. No new cross-crate edges.
   `invert`, `opacity`, `saturate`, `sepia` (Done)
 - Rendering: per-pixel color-matrix filters in wgpu fragment shaders
   (Done for rect/image/text/gradient items)
-- `blur()`: SDF edge band on solid rects, geometry expanded (Partial —
-  approximation, does not blur child content)
+- `blur()`: Gaussian blur of composited content
 - `backdrop-filter` (Partial) renders blur only, without backdrop root isolation.
 - `drop-shadow()`, `url()`: parsed but not rendered (Missing)
 
 ## Known gaps / future work
 
-- Ordinary `filter: blur()` still needs subtree compositing.
 - `drop-shadow()` needs an offset silhouette pass.
-- Group filters: CSS applies `filter` to the element's composited
-  subtree, but v1 applies per scene item (like opacity).
+- Mixed lists apply color matrices per item before the group blur.
 - Filters on `<iframe>` surfaces are not applied by the embedder.

@@ -944,7 +944,8 @@ fn real_backend_box_shadow_blurs_softly() {
     // hard black and not background.
     let deep = at(bx + 122, by + 122);
     assert!(
-        deep[0] < 200 && deep[3] == 255,
+        // Both axes are 0.25 sigma outside. Coverage is Φ(-0.25)².
+        deep[0].abs_diff(214) <= 2 && deep[3] == 255,
         "inside the shadow band: {deep:?}"
     );
     assert!(deep[0] > 0, "soft falloff, not a hard edge: {deep:?}");

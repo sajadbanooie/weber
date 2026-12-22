@@ -66,6 +66,8 @@ ORDER_TEXT:        2   (shaped text runs, including inline flow)
 ORDER_SURFACE:     3   (iframe external surfaces, painted by compositor)
 ORDER_GRADIENT:    4   (background-image gradients, underlay boxes)
 ORDER_BACKDROP:    5   (rounded blur mask indexed in rects)
+ORDER_BLUR_START:  6   (isolate draws, sigma and clip indexed in rects)
+ORDER_BLUR_END:    7   (blur and composite into parent, index unused)
 ```
 
 Tags select the item type. Emission order determines stacking. A backdrop mask filters all content painted so far, before the overlay's own background and children.

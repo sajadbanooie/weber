@@ -2124,7 +2124,9 @@ fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
     };
     // Transformed boxes stack like positioned z-auto ones (they are
     // stacking contexts per CSS Transforms §3).
-    if (st.has_transform() || styles.moving(lb)) && st.z_index.unwrap_or(0) == 0 {
+    if (st.has_transform() || styles.moving(lb) || filter_blur(&st.filter) > 0.)
+        && st.z_index.unwrap_or(0) == 0
+    {
         return Layer::Pos(0);
     }
     let positioned = st.position != style::Position::Static;
@@ -2143,6 +2145,7 @@ fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
 fn is_stacking_context(lb: &LayoutBox, styles: &VisualStyles) -> bool {
     lb.node.and_then(|n| styles.get(n)).is_some_and(|st| {
         st.has_transform()
+            || filter_blur(&st.filter) > 0.
             || styles.moving(lb)
             || st.position == style::Position::Sticky
             || (st.position != style::Position::Static && st.z_index.is_some())
@@ -2409,13 +2412,7 @@ fn push_backdrop_blur(
     filters: &[style::Filter],
     opacity: f32,
 ) {
-    // Successive Gaussian convolutions add their variances.
-    let mut sigma = 0.0_f32;
-    for filter in filters {
-        if let style::Filter::Blur(r) = filter {
-            sigma = sigma.hypot(r.max(0.0));
-        }
-    }
+    let sigma = filter_blur(filters);
     if sigma > 0.0 && opacity > 0.0 && mask.width > 0.0 && mask.height > 0.0 {
         mask.blur = sigma;
         mask.color = [0.0, 0.0, 0.0, opacity];
@@ -2423,17 +2420,12 @@ fn push_backdrop_blur(
     }
 }
 
-/// Sum of CSS `filter: blur(<px>)` radii in a style (0 = none). Rendered
-/// as an SDF edge band on solid rects — a v1 approximation, not a true
-/// gaussian blur of the element's composited content.
-fn filter_blur(st: &style::ComputedStyle) -> f32 {
-    st.filter
-        .iter()
-        .filter_map(|f| match *f {
-            style::Filter::Blur(r) => Some(r.max(0.0)),
-            _ => None,
-        })
-        .sum()
+/// Successive Gaussian convolutions add their variances.
+fn filter_blur(filters: &[style::Filter]) -> f32 {
+    filters.iter().fold(0.0_f32, |sigma, f| match *f {
+        style::Filter::Blur(r) => sigma.hypot(r.max(0.0)),
+        _ => sigma,
+    })
 }
 
 /// Emit a `background-image` gradient for one box, clipped to its
@@ -2738,6 +2730,49 @@ fn build_layers<'a>(
     cx: &mut PaintCx,
     scene: &mut Scene,
 ) {
+    let sigma = lb
+        .node
+        .and_then(|n| styles.get(n))
+        .map_or(0., |st| filter_blur(&st.filter));
+    if sigma > 0. {
+        // Keep positioned descendants and early-returning replaced content
+        // inside the same group. Apply ancestor clipping after convolution.
+        scene.begin_blur(sigma, clip);
+        let mut inner = Vec::new();
+        paint_box(
+            lb, styles, doc, images, scroll, None, sel, caret, &mut inner, painters, xf, opacity,
+            fragments, cx, scene,
+        );
+        drain_deferred(
+            styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, inner,
+        );
+        scene.end_blur();
+    } else {
+        paint_box(
+            lb, styles, doc, images, scroll, clip, sel, caret, deferred, painters, xf, opacity,
+            fragments, cx, scene,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box<'a>(
+    lb: &'a LayoutBox,
+    styles: &VisualStyles,
+    doc: &dom::Document,
+    images: &ImagesMap,
+    scroll: &layout::ScrollState,
+    clip: Option<[f32; 4]>,
+    sel: Option<&SelectionPaint>,
+    caret: &mut Option<(TextPoint, [f32; 4])>,
+    deferred: &mut Vec<Deferred<'a>>,
+    painters: &mut CanvasPainters,
+    xf: style::Transform2D,
+    opacity: f32,
+    fragments: &HashMap<NodeId, Canvas2d>,
+    cx: &mut PaintCx,
+    scene: &mut Scene,
+) {
     if cx.candidate.is_some() && cx.candidate == lb.node {
         cx.occurrences += 1;
     }
@@ -2901,14 +2936,13 @@ fn build_layers<'a>(
                 }
                 return; // Replaced element: fallback content not rendered.
             }
-            // box-shadow: soft rounded rects BEHIND the box (outer
-            // only; inset is parsed but not rendered). First-listed
-            // paints topmost → emit reversed.
+            // Outer shadows paint behind the box, first-listed on top.
             for sh in style.box_shadow.iter().rev() {
                 if sh.inset {
                     continue;
                 }
-                let grow = sh.spread + sh.blur;
+                // CSS shadow radius is twice sigma. Reserve three sigma.
+                let grow = sh.spread + 1.5 * sh.blur;
                 let mut shadow = paint::RectItem::filled(
                     lb.x + sh.dx - grow,
                     lb.y + sh.dy - grow,
@@ -2943,19 +2977,17 @@ fn build_layers<'a>(
             let has_border = widths.iter().zip(colors).any(|(&w, c)| w > 0.0 && c.a > 0);
             let has_gradient = style.background_image.is_some();
             if has_fill || has_border || has_gradient {
-                let blur = filter_blur(&style);
                 let bg = style.background;
                 let mut rect = paint::RectItem::filled(
-                    lb.x - blur,
-                    lb.y - blur,
-                    lb.width + 2.0 * blur,
-                    lb.height + 2.0 * blur,
+                    lb.x,
+                    lb.y,
+                    lb.width,
+                    lb.height,
                     fade(color_u8(bg.r, bg.g, bg.b, bg.a), opacity),
                 );
                 rect.radius = style.border_radius.as_array();
                 rect.clip = clip;
                 rect.transform = xf;
-                rect.blur = blur;
                 rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
                 (rect.filter_matrix, rect.filter_translation) = paint::filter_matrix(&style.filter);
                 // A gradient sits between the background and the border.
@@ -2985,8 +3017,7 @@ fn build_layers<'a>(
                 }
             }
             // Inset box-shadows: over the background, under content.
-            // Same band as outer shadows, flipped inside; spread is
-            // not rendered for insets (v1).
+            // Spread is not rendered for insets.
             for sh in &style.box_shadow {
                 if !sh.inset {
                     continue;
@@ -3134,10 +3165,12 @@ fn build_layers<'a>(
         // borders, and vertical-align on inline elements are not
         // supported (docs/spec-coverage.md).
         let mut inline_bgs: Vec<(style::Color, ([[f32; 4]; 4], [f32; 4]))> = Vec::new();
+        let mut inline_sigma = 0.0_f32;
         let mut anc = doc.parent(run.node);
         while let Some(n) = anc {
             match styles.get(n) {
                 Some(st) if st.display == style::Display::Inline => {
+                    inline_sigma = inline_sigma.hypot(filter_blur(&st.filter));
                     if st.background.a > 0 {
                         inline_bgs.push((st.background, filter_of(st)));
                     }
@@ -3146,6 +3179,14 @@ fn build_layers<'a>(
                 _ => break, // stop at the block boundary
             }
         }
+        // Inline ancestors have no separate layout box. Filter each
+        // fragment together with its background and decorations.
+        let clip = if inline_sigma > 0. {
+            scene.begin_blur(inline_sigma, clip);
+            None
+        } else {
+            clip
+        };
         for (bg, (fm, ft)) in inline_bgs.into_iter().rev() {
             let mut rect = paint::RectItem::filled(
                 lb.x,
@@ -3165,8 +3206,7 @@ fn build_layers<'a>(
             paint_selection(scene, lb, run, ranks, s, e, clip, &xf);
         }
         paint_caret(scene, lb, run, caret, clip, &xf);
-        // text-shadow: offset copies behind the text (blur is parsed
-        // but not rendered — crisp shadows).
+        // Each shadow blurs independently behind the sharp glyphs.
         let text_parent = doc.parent(run.node).and_then(|p| styles.get(p));
         let text_shadow = text_parent
             .map(|st| st.text_shadow.clone())
@@ -3174,7 +3214,10 @@ fn build_layers<'a>(
         let (text_fm, text_ft) = text_parent
             .map(filter_of)
             .unwrap_or((paint::FILTER_MATRIX_IDENTITY, [0.0, 0.0, 0.0, 0.0]));
-        for sh in &text_shadow {
+        for sh in text_shadow.iter().rev() {
+            if sh.blur > 0. {
+                scene.begin_blur(sh.blur * 0.5, clip);
+            }
             scene.push_text(paint::TextItem {
                 x: lb.x + sh.dx,
                 y: lb.y + sh.dy,
@@ -3184,12 +3227,15 @@ fn build_layers<'a>(
                     opacity,
                 ),
                 size: run.size,
-                clip,
+                clip: if sh.blur > 0. { None } else { clip },
                 font: run.font.clone(),
                 transform: xf,
                 filter_matrix: text_fm,
                 filter_translation: text_ft,
             });
+            if sh.blur > 0. {
+                scene.end_blur();
+            }
         }
         scene.push_text(paint::TextItem {
             x: lb.x,
@@ -3237,6 +3283,9 @@ fn build_layers<'a>(
                 line.filter_translation = ft;
                 scene.push_rect(line);
             }
+        }
+        if inline_sigma > 0. {
+            scene.end_blur();
         }
     }
     // Scrollbars paint over the (clipped) content, at the

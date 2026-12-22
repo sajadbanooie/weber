@@ -35,7 +35,10 @@ fn filters_showcase_reaches_the_scene() {
         "the filtered logo should carry a filter"
     );
     assert!(
-        scene.rects.iter().any(|r| r.blur > 0.0),
-        "the blur() swatches should set the SDF blur band"
+        scene
+            .order
+            .iter()
+            .any(|&(kind, _)| kind == ui::paint::ORDER_BLUR_START),
+        "the blur() swatches should emit a blur group"
     );
 }

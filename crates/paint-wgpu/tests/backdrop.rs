@@ -86,3 +86,69 @@ fn modal_blurs_before_tint_and_zero_blur_is_skipped() {
     assert_eq!(kind, paint::ORDER_RECT);
     assert!((scene.rects[tint as usize].color[3] - 0.4).abs() < 0.01);
 }
+
+#[test]
+fn filtered_subtree_matches_gaussian_on_both_axes() {
+    let mut window = ui::Window::from_html(
+        r#"
+        <style>
+          body { margin: 0 }
+          div { position: absolute; }
+          #group { filter: blur(3px) blur(4px); width: 10px; height: 10px }
+          #child { left: 24px; top: 24px; width: 16px; height: 16px;
+                   background: linear-gradient(red, red); z-index: 3 }
+          #front { left: 31px; top: 31px; width: 2px; height: 2px; background: blue }
+        </style>
+        <div id="group"><div id="child"></div></div><div id="front"></div>
+    "#,
+    );
+    window.set_viewport(64., 64.);
+    window.pump();
+    let mut gpu = WgpuBackend::new_headless(64, 64);
+    gpu.present(window.scene());
+    let pixels = gpu.read_pixels();
+    let weight = |d: i32| (-0.5 * (d as f64 / 5.).powi(2)).exp();
+    let norm: f64 = (-15..=15).map(weight).sum();
+    let coverage = |x: i32| {
+        (24..40)
+            .map(|i| x - i)
+            .filter(|d| d.abs() <= 15)
+            .map(weight)
+            .sum::<f64>()
+            / norm
+    };
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = ((y * 64 + x) * 4) as usize;
+            let pixel = &pixels[i..i + 4];
+            if (31..33).contains(&x) && (31..33).contains(&y) {
+                assert_eq!(pixel, [0, 0, 255, 255]);
+            } else {
+                let expected = (255. * (1. - coverage(x) * coverage(y))).round() as u8;
+                assert_eq!(pixel[0], 255, "red fringe at {x},{y}");
+                assert!(
+                    pixel[1].abs_diff(expected) <= 2 && pixel[2].abs_diff(expected) <= 2,
+                    "{x},{y}: {pixel:?}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_blurs_restore_parent_target_and_clip_after_filtering() {
+    let mut gpu = WgpuBackend::new_headless(64, 64);
+    gpu.set_scale_factor(2.);
+    let mut scene = Scene::new();
+    scene.begin_blur(1.5, Some([16., 0., 16., 32.]));
+    scene.begin_blur(2., None);
+    scene.push_rect(RectItem::filled(0., 0., 16., 32., [0., 0., 0., 1.]));
+    scene.end_blur();
+    scene.end_blur();
+    gpu.present(&scene);
+    let pixels = gpu.read_pixels();
+    let red = |x: usize| pixels[(32 * 64 + x) * 4];
+    assert_eq!(red(31), 255);
+    assert!(red(32).abs_diff(138) <= 2);
+    assert!(red(37).abs_diff(221) <= 2);
+}

@@ -14,7 +14,7 @@ The renderer-agnostic scene vocabulary. See
 - `paint::filter_matrix(&[style_core::Filter])` folds a filter list into
   the matrix + translation (W3C Filter Effects coefficients). Filters
   compose left-to-right. `blur()`/`drop-shadow()`/`url()` contribute
-  identity here (blur is an SDF band; the others are unrendered v1 gaps).
+  identity here (blur uses isolated scene groups; the others are unrendered v1 gaps).
 - Backends apply the matrix per-fragment; `paint` itself never rasterizes.
 
 Full details: `../../css/css-filters.md`.

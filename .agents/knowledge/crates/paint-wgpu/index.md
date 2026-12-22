@@ -57,7 +57,7 @@ dimensions and color stops match. See `crates/paint-wgpu/tests/gradient.rs`.
   sequentially). `clip` is CPU-side and is *not* a vertex attribute.
 - 20 vertex attributes exceed wgpu's default `max_vertex_attributes`
   (16), so `device_and_queue` requests `adapter.limits()`.
-- `filter: blur()` is approximated by the SDF blur band on rects (the
-  scene item is pre-expanded by `ui`).
+- `filter: blur()` uses isolated layers and two Gaussian passes on premultiplied RGBA.
+  Box shadows integrate a Gaussian over the rounded rectangle in local coordinates.
 
 Full details: `../../css/css-filters.md`.

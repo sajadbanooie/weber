@@ -40,7 +40,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 
 ### CSS Features
 
-- `.agents/knowledge/css/css-filters.md` — CSS `filter`/`backdrop-filter`: parsing, pre-computed color matrices on scene items, wgpu shader application, blur SDF approximation, two-pass backdrop blur
+- `.agents/knowledge/css/css-filters.md` — CSS `filter`/`backdrop-filter`: parsing, pre-computed color matrices on scene items, wgpu shader application, Gaussian subtree and backdrop blur
 
 ### Spec Coverage (the "what's done/partial/missing" source)
 
