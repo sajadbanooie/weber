@@ -76,12 +76,18 @@ text, images, and gradients inside the box are **not** blurred.
 
 ## Backdrop-filter
 
-`backdrop-filter` applies to content already painted *behind* the
-element. It requires reading the framebuffer behind the item, which the
-current wgpu backend does not support (no render-target reads
-mid-frame). Parsing and computed-style storage exist; rendering is a
-documented v1 gap. `PseudoStyles::backdrop` already receives
-`::backdrop` backdrop-filter values from Stylo.
+`ui::build_layers` emits an `ORDER_BACKDROP` mask before the element's
+own paint or a modal `::backdrop` tint. The mask indexes `Scene::rects`
+and carries unexpanded bounds, corner radii, clip, transform, opacity in
+color alpha, and Gaussian sigma in `blur`. Repeated blurs add variances.
+
+On frames with a mask, wgpu paints into a sampleable texture. At each
+mask it pauses ordinary drawing, blurs horizontally into scratch space,
+then vertically back into the frame under the rounded mask. Later items
+remain sharp. The final copy works with render-only window surfaces.
+Both targets are reused until resize. Frames without masks draw directly.
+The kernel samples up to 24 offsets per side, increasing spacing above
+8 physical pixels of sigma. See `crates/paint-wgpu/tests/backdrop.rs`.
 
 ## wgpu vertex-attribute budget (gotcha)
 
@@ -137,14 +143,12 @@ need a direct `style-core` dependency. No new cross-crate edges.
   (Done for rect/image/text/gradient items)
 - `blur()`: SDF edge band on solid rects, geometry expanded (Partial —
   approximation, does not blur child content)
-- `backdrop-filter`: parsing + computed style only; no render-target
-  readback (Partial/Missing at paint time)
+- `backdrop-filter` (Partial) renders blur only, without backdrop root isolation.
 - `drop-shadow()`, `url()`: parsed but not rendered (Missing)
 
 ## Known gaps / future work
 
-- True Gaussian blur requires a two-pass offscreen target (and is the
-  prerequisite for `backdrop-filter`).
+- Ordinary `filter: blur()` still needs subtree compositing.
 - `drop-shadow()` needs an offset silhouette pass.
 - Group filters: CSS applies `filter` to the element's composited
   subtree, but v1 applies per scene item (like opacity).

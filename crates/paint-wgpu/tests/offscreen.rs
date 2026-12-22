@@ -1177,3 +1177,49 @@ fn grayscale_filter_desaturates_rect() {
     // And it should be meaningfully bright (not black).
     assert!(cr > 50, "grayscale red should not be black: {cr}");
 }
+
+#[test]
+fn square_boxes_cover_every_pixel_including_corners() {
+    let mut backend = WgpuBackend::new_headless(48, 32);
+    for (w, h, offset) in [
+        (17, 20, 0.0),
+        (18, 19, 0.0),
+        (19, 21, 0.25),
+        (16, 18, -0.25),
+    ] {
+        let mut scene = Scene::new();
+        scene.push_rect(RectItem::filled(0.0, 0.0, 48.0, 32.0, [1.0; 4]));
+        for (x, border) in [(4, 0), (25, 2)] {
+            let mut rect = RectItem::filled(
+                x as f32 + offset,
+                5.0 + offset,
+                w as f32,
+                h as f32,
+                color_u8(16, 48, 96, 255),
+            );
+            rect.border_width = border as f32;
+            rect.border_color = [color_u8(8, 24, 40, 255); 4];
+            scene.push_rect(rect);
+        }
+        backend.present(&scene);
+        let img = (backend.read_pixels(), 48 * 4);
+        for y in 0..32 {
+            for x in 0..48 {
+                let expected = if !(5..5 + h).contains(&y) {
+                    [255; 4]
+                } else if (4..4 + w).contains(&x) {
+                    [16, 48, 96, 255]
+                } else if (25..25 + w).contains(&x) {
+                    if (27..25 + w - 2).contains(&x) && (7..5 + h - 2).contains(&y) {
+                        [16, 48, 96, 255]
+                    } else {
+                        [8, 24, 40, 255]
+                    }
+                } else {
+                    [255; 4]
+                };
+                assert_eq!(pixel(&img, x, y), expected, "{w}x{h} at ({x}, {y})");
+            }
+        }
+    }
+}

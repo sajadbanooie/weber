@@ -161,6 +161,33 @@ fn quad_corner(vi: u32) -> vec2f {
 
 @vertex
 fn vs_rect(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
+    return quad(vi, inst);
+}
+
+@vertex
+fn vs_full(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
+    var out = quad(vi, inst);
+    out.position = vec4f(quad_corner(vi) * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+// Only compute horizontal samples the vertical pass can reach. Include
+// the vertical kernel halo around the transformed box, even beyond its clip.
+@vertex
+fn vs_horizontal(@builtin(vertex_index) vi: u32, inst: Instance) -> VOut {
+    var out = quad(vi, inst);
+    let x = inst.xf0.xy;
+    let y = inst.xf0.zw;
+    let c = inst.pos + inst.size * 0.5;
+    let center = x * c.x + y * c.y + inst.xf1;
+    let extent = (abs(x) * inst.size.x + abs(y) * inst.size.y) * 0.5
+               + vec2f(1.0, ceil(3.0 * inst.blur) + 1.0);
+    let pos = center + (quad_corner(vi) * 2.0 - 1.0) * extent;
+    out.position = vec4f(clip_space(pos), 0.0, 1.0);
+    return out;
+}
+
+fn quad(vi: u32, inst: Instance) -> VOut {
     let corner = quad_corner(vi);
     var out: VOut;
     // The item's affine transform (CSS transform), identity by default.
@@ -195,7 +222,9 @@ fn sd_rounded_box(p: vec2f, half_size: vec2f, r: f32) -> f32 {
 }
 
 fn coverage_blur(d: f32, blur: f32) -> f32 {
-    let w = max(fwidth(d), blur);
+    // A corner can have identical distances across a derivative quad.
+    // Keep smoothstep's bounds distinct even when fwidth is zero.
+    let w = max(max(fwidth(d), blur), 0.0001);
     return 1.0 - smoothstep(-w, w, d);
 }
 
@@ -257,7 +286,10 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
     }
 
     let d = sd_rounded_box(p, half, r);
-    let cov = coverage_blur(d, in.blur);
+    // The rasterizer already clips the quad to its straight edges.
+    // Applying the SDF fade again leaks background through square corners.
+    let square = r <= 0.0 && in.blur <= 0.0;
+    let cov = select(coverage_blur(d, in.blur), 1.0, square);
 
     if in.border_width <= 0.0 {
         return vec4f(c.rgb, c.a * cov);
@@ -271,7 +303,10 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
         half - vec2f(in.border_width),
         min(inner_r, clamp_max),
     );
-    let inner_cov = coverage_blur(inner_d, in.blur);
+    // Match the quad's inclusive top/left and exclusive bottom/right edges.
+    let inner_half = half - vec2f(in.border_width);
+    let inside = all(p >= -inner_half) && all(p < inner_half);
+    let inner_cov = select(coverage_blur(inner_d, in.blur), select(0.0, 1.0, inside), square);
     let ring_cov = max(cov - inner_cov, 0.0);
     let border_c = apply_filter_matrix(
         border_color_at(
@@ -312,6 +347,46 @@ fn apply_filter_matrix(
 
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
+
+// Separable Gaussian with clamp-to-edge sampling. For large radii
+// increase sample spacing to bound the cost of each pass.
+fn gaussian(pos: vec2f, axis: vec2f, sigma: f32) -> vec3f {
+    let dims = vec2f(textureDimensions(src_tex));
+    let uv = pos / dims;
+    let step_px = max(1.0, sigma / 8.0);
+    let count = min(24, i32(ceil(3.0 * sigma / step_px)));
+    var sum = textureSampleLevel(src_tex, src_sampler, uv, 0.0).rgb;
+    var total = 1.0;
+    for (var i = 1; i <= count; i++) {
+        let d = f32(i) * step_px;
+        let t = d / sigma;
+        let weight = exp(-0.5 * t * t);
+        let offset = axis * d / dims;
+        sum += weight * (textureSampleLevel(src_tex, src_sampler, uv + offset, 0.0).rgb
+                       + textureSampleLevel(src_tex, src_sampler, uv - offset, 0.0).rgb);
+        total += 2.0 * weight;
+    }
+    return sum / total;
+}
+
+@fragment
+fn fs_horizontal(in: VOut) -> @location(0) vec4f {
+    return vec4f(gaussian(in.position.xy, vec2f(1.0, 0.0), in.blur), 1.0);
+}
+
+@fragment
+fn fs_vertical(in: VOut) -> @location(0) vec4f {
+    let half = in.size * 0.5;
+    let p = in.local - half;
+    let d = sd_rounded_box(p, half, corner_radius(p, in.radius));
+    let coverage = 1.0 - smoothstep(-0.5, 0.5, d);
+    return vec4f(gaussian(in.position.xy, vec2f(0.0, 1.0), in.blur), coverage * in.color.a);
+}
+
+@fragment
+fn fs_copy(in: VOut) -> @location(0) vec4f {
+    return textureLoad(src_tex, vec2i(in.position.xy), 0);
+}
 
 @fragment
 fn fs_text(in: VOut) -> @location(0) vec4f {
@@ -387,6 +462,37 @@ struct ImageRenderer {
     cache: HashMap<u64, Option<ImageTexture>>,
 }
 
+struct Backdrop {
+    frame: wgpu::TextureView,
+    scratch: wgpu::TextureView,
+    frame_group: wgpu::BindGroup,
+    scratch_group: wgpu::BindGroup,
+    horizontal: wgpu::RenderPipeline,
+    vertical: wgpu::RenderPipeline,
+    copy: wgpu::RenderPipeline,
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("frame"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    })
+}
+
 enum Target {
     Surface(wgpu::Surface<'static>),
     Headless {
@@ -412,6 +518,7 @@ pub struct WgpuBackend {
     /// Gradient textures (CPU-rasterized, drawn through the image
     /// pipeline). Keyed by gradient geometry + stops.
     gradients: Option<ImageRenderer>,
+    backdrop: Option<Backdrop>,
     sampler: wgpu::Sampler,
     /// Nearest-neighbor sampler for glyph coverage bitmaps; linear
     /// filtering blurs fractionally-positioned text.
@@ -506,8 +613,9 @@ fn gradient_key(g: &paint::GradientItem) -> u64 {
             0u8.hash(&mut h);
             angle_deg.to_bits().hash(&mut h);
         }
-        paint::GradientKind::Radial { center } => {
+        paint::GradientKind::Radial { center } | paint::GradientKind::Ellipse { center } => {
             1u8.hash(&mut h);
+            matches!(g.kind, paint::GradientKind::Ellipse { .. }).hash(&mut h);
             center[0].to_bits().hash(&mut h);
             center[1].to_bits().hash(&mut h);
         }
@@ -561,34 +669,39 @@ fn render_gradient_texture(g: &paint::GradientItem) -> Option<(u32, u32, Vec<u8>
     let scale = (512.0 / g.width.max(g.height)).min(1.0);
     let w = ((g.width * scale).round() as u32).max(1);
     let h = ((g.height * scale).round() as u32).max(1);
-    let (radial, angle, center) = match g.kind {
-        paint::GradientKind::Linear { angle_deg } => (false, angle_deg.to_radians(), [0.5f32, 0.5]),
-        paint::GradientKind::Radial { center } => (true, 0.0, center),
-    };
-    let (sin_a, cos_a) = angle.sin_cos();
-    let len = (g.width * sin_a.abs() + g.height * cos_a.abs()).max(0.0001);
-    let radius = {
-        let mut r = 0.0f32;
-        for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let dx = (cx - center[0]) * g.width;
-            let dy = (cy - center[1]) * g.height;
-            r = r.max((dx * dx + dy * dy).sqrt());
+    // Work in box-relative coordinates. For an ellipse, start with the
+    // farthest-side radii and scale both by sqrt(2) to reach the corner.
+    let (center, weights, radial) = match g.kind {
+        paint::GradientKind::Linear { angle_deg } => {
+            let (sin, cos) = angle_deg.to_radians().sin_cos();
+            let dx = g.width * sin;
+            let dy = -g.height * cos;
+            let len = dx.abs() + dy.abs();
+            ([0.5, 0.5], [dx / len, dy / len], false)
         }
-        r.max(0.0001)
+        paint::GradientKind::Radial { center } | paint::GradientKind::Ellipse { center } => {
+            let [rx, ry] = center.map(|c| c.max(1.0 - c));
+            let weights = if matches!(g.kind, paint::GradientKind::Ellipse { .. }) {
+                let k = std::f32::consts::FRAC_1_SQRT_2;
+                [k / rx, k / ry]
+            } else {
+                let radius = (rx * g.width).hypot(ry * g.height);
+                [g.width / radius, g.height / radius]
+            };
+            (center, weights, true)
+        }
     };
     let mut data = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         let py = (y as f32 + 0.5) / h as f32;
         for x in 0..w {
             let px = (x as f32 + 0.5) / w as f32;
+            let dx = (px - center[0]) * weights[0];
+            let dy = (py - center[1]) * weights[1];
             let t = if radial {
-                let dx = (px - center[0]) * g.width;
-                let dy = (py - center[1]) * g.height;
-                (dx * dx + dy * dy).sqrt() / radius
+                (dx * dx + dy * dy).sqrt()
             } else {
-                let dx = (px - 0.5) * g.width;
-                let dy = (py - 0.5) * g.height;
-                0.5 + (dx * sin_a - dy * cos_a) / len
+                0.5 + dx + dy
             };
             let c = sample_stops(&g.stops, t.clamp(0.0, 1.0));
             data.push((c[0].clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -642,7 +755,13 @@ impl WgpuBackend {
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: vec![],
+            // Scene colors are already sRGB encoded. An sRGB attachment would
+            // encode them again and blend in a different space from headless.
+            view_formats: if format.is_srgb() {
+                vec![format.remove_srgb_suffix()]
+            } else {
+                vec![]
+            },
         }
     }
 
@@ -662,12 +781,17 @@ impl WgpuBackend {
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
             .unwrap_or(caps.formats[0]);
         let config = Self::base_config(format, width, height);
         surface.configure(&device, &config);
 
-        Self::assemble(Target::Surface(surface), device, queue, config, format)
+        Self::assemble(Target::Surface(surface), device, queue, config)
     }
 
     fn assemble(
@@ -675,8 +799,8 @@ impl WgpuBackend {
         device: wgpu::Device,
         queue: wgpu::Queue,
         config: wgpu::SurfaceConfiguration,
-        format: wgpu::TextureFormat,
     ) -> Self {
+        let format = config.format.remove_srgb_suffix();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SHADER)),
@@ -774,6 +898,7 @@ impl WgpuBackend {
             text: None,
             images: None,
             gradients: None,
+            backdrop: None,
             sampler,
             text_sampler,
             scale: 1.0,
@@ -788,9 +913,12 @@ impl WgpuBackend {
     /// A backend that renders into an offscreen texture — for tests
     /// and screenshots. Read pixels with [`WgpuBackend::read_pixels`].
     pub fn new_headless(width: u32, height: u32) -> Self {
-        let (_, adapter, device, queue) = Self::device_and_queue();
-        let _ = adapter;
-        let config = Self::base_config(wgpu::TextureFormat::Rgba8Unorm, width, height);
+        Self::headless_with_format(width, height, wgpu::TextureFormat::Rgba8Unorm)
+    }
+
+    fn headless_with_format(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+        let (_, _, device, queue) = Self::device_and_queue();
+        let config = Self::base_config(format, width, height);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("headless-target"),
             size: wgpu::Extent3d {
@@ -803,7 +931,7 @@ impl WgpuBackend {
             dimension: wgpu::TextureDimension::D2,
             format: config.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: &config.view_formats,
         });
         Self::assemble(
             Target::Headless {
@@ -814,7 +942,6 @@ impl WgpuBackend {
             device,
             queue,
             config,
-            wgpu::TextureFormat::Rgba8Unorm,
         )
     }
 
@@ -880,7 +1007,45 @@ impl WgpuBackend {
             })
     }
 
+    fn backdrop(&self) -> Backdrop {
+        let target = |label| {
+            self.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: self.config.width,
+                        height: self.config.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format.remove_srgb_suffix(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let frame = target("backdrop-frame");
+        let scratch = target("backdrop-scratch");
+        let layout = self.textured_layout();
+        Backdrop {
+            frame_group: self.textured_bind_group(&frame, &layout),
+            scratch_group: self.textured_bind_group(&scratch, &layout),
+            frame,
+            scratch,
+            horizontal: self.quad_pipeline("vs_horizontal", "fs_horizontal"),
+            vertical: self.textured_pipeline("fs_vertical"),
+            copy: self.quad_pipeline("vs_full", "fs_copy"),
+        }
+    }
+
     fn textured_pipeline(&self, fs_entry: &str) -> wgpu::RenderPipeline {
+        self.quad_pipeline("vs_rect", fs_entry)
+    }
+
+    fn quad_pipeline(&self, vs_entry: &str, fs_entry: &str) -> wgpu::RenderPipeline {
         let layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -901,7 +1066,7 @@ impl WgpuBackend {
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_rect"),
+                    entry_point: Some(vs_entry),
                     compilation_options: Default::default(),
                     buffers: &[instance_layout(&attrs)],
                 },
@@ -909,7 +1074,7 @@ impl WgpuBackend {
                     module: &module,
                     entry_point: Some(fs_entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(target_state(self.config.format))],
+                    targets: &[Some(target_state(self.config.format.remove_srgb_suffix()))],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -1311,6 +1476,9 @@ impl PaintBackend for WgpuBackend {
         if width == 0 || height == 0 {
             return;
         }
+        if (width, height) != (self.config.width, self.config.height) {
+            self.backdrop = None;
+        }
         self.config.width = width;
         self.config.height = height;
         match &mut self.target {
@@ -1332,7 +1500,7 @@ impl PaintBackend for WgpuBackend {
                     dimension: wgpu::TextureDimension::D2,
                     format: self.config.format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
+                    view_formats: &self.config.view_formats,
                 });
                 *w = self.config.width;
                 *h = self.config.height;
@@ -1384,10 +1552,14 @@ impl PaintBackend for WgpuBackend {
             Surface(wgpu::SurfaceTexture),
             Headless,
         }
+        let output_view = wgpu::TextureViewDescriptor {
+            format: Some(self.config.format.remove_srgb_suffix()),
+            ..Default::default()
+        };
         let (view, frame) = match &self.target {
             Target::Surface(surface) => match surface.get_current_texture() {
                 Ok(f) => {
-                    let view = f.texture.create_view(&Default::default());
+                    let view = f.texture.create_view(&output_view);
                     (view, Frame::Surface(f))
                 }
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -1397,7 +1569,7 @@ impl PaintBackend for WgpuBackend {
                 Err(e) => panic!("surface error: {e}"),
             },
             Target::Headless { texture, .. } => {
-                (texture.create_view(&Default::default()), Frame::Headless)
+                (texture.create_view(&output_view), Frame::Headless)
             }
         };
 
@@ -1414,6 +1586,10 @@ impl PaintBackend for WgpuBackend {
         let mut rect_instances: Vec<Instance> = Vec::new();
         let mut textured_instances: Vec<Instance> = Vec::new();
         enum DrawOp {
+            Backdrop {
+                offset: u32,
+                clip: Option<paint::Clip>,
+            },
             /// A rect run: instance range + rect indices (clips).
             Rects { start: u32, rects: Vec<u32> },
             /// One image: instance offset + image index.
@@ -1436,6 +1612,23 @@ impl PaintBackend for WgpuBackend {
             }
             let run = &scene.order[k..e];
             match kind {
+                paint::ORDER_BACKDROP => {
+                    for &(_, i) in run {
+                        if rect_instances.len() >= MAX_INSTANCES as usize {
+                            break;
+                        }
+                        let r = &scene.rects[i as usize];
+                        let mut mask = Instance::plain([r.x, r.y], [r.width, r.height], r.color)
+                            .with_transform(r.transform);
+                        mask.radius = r.radius.map(|v| v.min(0.5 * r.width.min(r.height)));
+                        mask.blur = r.blur * self.scale;
+                        ops.push(DrawOp::Backdrop {
+                            offset: rect_instances.len() as u32,
+                            clip: r.clip,
+                        });
+                        rect_instances.push(mask);
+                    }
+                }
                 paint::ORDER_RECT => {
                     let start = rect_instances.len() as u32;
                     let mut idxs = Vec::with_capacity(run.len());
@@ -1557,24 +1750,43 @@ impl PaintBackend for WgpuBackend {
             );
         }
 
+        // A surface need only support rendering. Keep the frame sampleable
+        // offscreen only when a backdrop interrupts normal paint order.
+        let needs_blur = ops.iter().any(|op| matches!(op, DrawOp::Backdrop { .. }));
+        if needs_blur && self.backdrop.is_none() {
+            self.backdrop = Some(self.backdrop());
+        }
+        let backdrop = self.backdrop.as_ref().filter(|_| needs_blur);
+        let target = backdrop.map_or(&view, |b| &b.frame);
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("frame"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
+            let mut pass = color_pass(&mut encoder, target, clear);
             for op in &ops {
                 match op {
+                    DrawOp::Backdrop { offset, clip } => {
+                        let b = backdrop.unwrap();
+                        drop(pass);
+                        let mut horizontal = color_pass(&mut encoder, &b.scratch, clear);
+                        horizontal.set_pipeline(&b.horizontal);
+                        horizontal.set_bind_group(0, &b.frame_group, &[]);
+                        horizontal.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
+                        horizontal.draw(0..6, *offset..*offset + 1);
+                        drop(horizontal);
+
+                        pass = color_pass(&mut encoder, target, wgpu::LoadOp::Load);
+                        if apply_scissor(
+                            &mut pass,
+                            *clip,
+                            self.scale,
+                            self.config.width,
+                            self.config.height,
+                        ) {
+                            pass.set_pipeline(&b.vertical);
+                            pass.set_bind_group(0, &b.scratch_group, &[]);
+                            pass.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
+                            pass.draw(0..6, *offset..*offset + 1);
+                        }
+                    }
                     DrawOp::Rects { start, rects } => {
                         if rects.is_empty() {
                             continue;
@@ -1692,6 +1904,13 @@ impl PaintBackend for WgpuBackend {
                     }
                 }
             }
+        }
+        if let Some(b) = backdrop {
+            let mut pass = color_pass(&mut encoder, &view, clear);
+            pass.set_pipeline(&b.copy);
+            pass.set_bind_group(0, &b.frame_group, &[]);
+            pass.set_vertex_buffer(0, self.rect_instance_buffer.slice(..));
+            pass.draw(0..6, 0..1);
         }
         self.queue.submit([encoder.finish()]);
         if let Frame::Surface(f) = frame {
@@ -1817,5 +2036,39 @@ impl WgpuBackend {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         img.bytes.hash(&mut hasher);
         images.cache.get(&hasher.finish())?.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paint::{RectItem, color_u8};
+
+    #[test]
+    fn css_colors_survive_both_surface_encodings() {
+        let mut scene = Scene::new();
+        scene.push_rect(RectItem::filled(
+            0.,
+            0.,
+            16.,
+            8.,
+            color_u8(32, 128, 224, 255),
+        ));
+        scene.push_rect(RectItem::filled(8., 0., 8., 8., color_u8(224, 64, 32, 128)));
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut backend = WgpuBackend::headless_with_format(16, 8, format);
+            backend.present(&scene);
+            let pixels = backend.read_pixels();
+            let pixel = |x: usize| &pixels[(64 + x) * 4..(65 + x) * 4];
+            assert_eq!(pixel(4), [32, 128, 224, 255], "{format:?}");
+            // Source-over in encoded sRGB, allowing one byte for blend rounding.
+            for (&actual, expected) in pixel(12).iter().zip([128, 96, 128, 255]) {
+                assert!(actual.abs_diff(expected) <= 1, "{format:?} {:?}", pixel(12));
+            }
+        }
     }
 }

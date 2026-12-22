@@ -31,7 +31,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 ### Project Architecture
 
 - `.agents/knowledge/architecture/crate-dependencies.md` — Crate dependency direction rules, the 8-question guardrails test, feature flags, build.rs platform flow
-- `.agents/knowledge/architecture/paint-backend-abstraction.md` — `PaintBackend` trait + `Scene` vocabulary, global paint order (`ORDER_RECT→GRADIENT`), how to swap wgpu↔vello without touching layout/UI
+- `.agents/knowledge/architecture/paint-backend-abstraction.md` — `PaintBackend` trait + `Scene` vocabulary, global paint order (`ORDER_RECT→ORDER_BACKDROP`), how to swap wgpu↔vello without touching layout/UI
 - `.agents/knowledge/architecture/dirty-model.md` — Three-tier optimization (`mark_dirty` → `mark_restyle` → `mark_repaint`), `ComputedStyle::layout_eq`, why hover/focus/animation never touch taffy
 - `.agents/knowledge/architecture/event-system.md` — Full event system: 51 event types, capture/target/bubble phases, shadow boundary retargeting, default actions, component `on_event`, desktop IME, accessibility integration, and known gaps.
 - `.agents/knowledge/architecture/testing-infra.md` — Unit tests (`from_html`), headless GPU (`new_headless`), virtual clock (`advance_time`/`pump`), Inkwell notes E2E tests, known flakiness
@@ -40,7 +40,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 
 ### CSS Features
 
-- `.agents/knowledge/css/css-filters.md` — CSS `filter`/`backdrop-filter`: parsing, pre-computed color matrices on scene items, wgpu shader application, blur SDF approximation, backdrop-filter v1 gap
+- `.agents/knowledge/css/css-filters.md` — CSS `filter`/`backdrop-filter`: parsing, pre-computed color matrices on scene items, wgpu shader application, blur SDF approximation, two-pass backdrop blur
 
 ### Spec Coverage (the "what's done/partial/missing" source)
 
@@ -116,7 +116,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 | `style-stylo` | Servo's Stylo selector matching and cascade |
 | `layout` | Box layout: taffy + cosmic-text |
 | `paint` | Scene vocabulary + PaintBackend trait (dependency-free) |
-| `paint-wgpu` | wgpu backend: SDF rects, glyph/image caches |
+| `paint-wgpu` | wgpu backend: sRGB color handling, SDF rects, glyph/image caches |
 | `ui` | Engine: Document + Window, events, focus, selection |
 | `ui-event` | Event enum + typed payloads (~51 types) |
 | `ui-form` | FormData, submission, reset APIs |

@@ -4,6 +4,34 @@ wgpu implementation of `paint::PaintBackend`: rects/gradients/images/text
 into a surface or an offscreen headless texture (`new_headless` +
 `read_pixels`, used by tests).
 
+## Color rendering
+
+Scene colors and RGBA8 image samples already contain encoded sRGB values.
+Use plain UNORM attachments for window, headless and backdrop passes so
+the GPU preserves these values and blends in the same space throughout.
+When a surface requires an sRGB format, declare the matching UNORM view in
+`view_formats` and use it for rendering. An sRGB attachment would encode
+the values again, turning gray 128 into approximately 188.
+The GPU test `css_colors_survive_both_surface_encodings` checks opaque
+colors and alpha blending on both texture formats.
+
+## Square corners
+
+For unblurred square corners, `fs_rect` uses the rasterized quad for outer
+coverage and a pixel-center test for the inner border. Applying the rounded
+box fade to these edges lets the background show through. At corners,
+neighboring fragments can even have identical distances, so guard against
+zero-width `smoothstep` intervals in the remaining distance-based paths.
+See `square_boxes_cover_every_pixel_including_corners` in `tests/offscreen.rs`.
+
+## Gradient geometry
+
+`ui::push_gradient_box` resolves CSS corner directions into angles once
+layout supplies the box dimensions. In the paint scene, `Radial` means a
+circle and `Ellipse` is the CSS default. Both reach the farthest corner.
+The texture cache distinguishes the two shapes even when the center,
+dimensions and color stops match. See `crates/paint-wgpu/tests/gradient.rs`.
+
 ## CSS filter application
 
 - Per-instance data lives in `Instance`; the filter matrix + translation

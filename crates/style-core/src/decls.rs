@@ -1798,23 +1798,34 @@ fn split_commas(input: &str) -> Vec<&str> {
 }
 
 /// `45deg`, `0.25turn`, `to right`, `to bottom left`, …
-fn parse_gradient_angle(value: &str) -> Option<f32> {
+fn parse_gradient_direction(value: &str) -> Option<crate::GradientKind> {
+    use crate::GradientKind::{Corner, Linear};
     let v = value.trim().to_ascii_lowercase();
     if let Some(rest) = v.strip_prefix("to ") {
         let mut words = rest.split_whitespace();
         let first = words.next()?;
-        let second = words.next();
-        return Some(match (first, second) {
-            ("top", None) => 0.0,
-            ("right", None) => 90.0,
-            ("bottom", None) => 180.0,
-            ("left", None) => 270.0,
-            ("top", Some("right")) | ("right", Some("top")) => 45.0,
-            ("bottom", Some("right")) | ("right", Some("bottom")) => 135.0,
-            ("bottom", Some("left")) | ("left", Some("bottom")) => 225.0,
-            ("top", Some("left")) | ("left", Some("top")) => 315.0,
+        if let Some(second) = words.next() {
+            if words.next().is_some() {
+                return None;
+            }
+            let (x, y) = match (first, second) {
+                (x @ ("left" | "right"), y @ ("top" | "bottom"))
+                | (y @ ("top" | "bottom"), x @ ("left" | "right")) => (x, y),
+                _ => return None,
+            };
+            return Some(Corner {
+                right: x == "right",
+                bottom: y == "bottom",
+            });
+        }
+        let angle_deg = match first {
+            "top" => 0.0,
+            "right" => 90.0,
+            "bottom" => 180.0,
+            "left" => 270.0,
             _ => return None,
-        });
+        };
+        return Some(Linear { angle_deg });
     }
     let (num, scale) = if let Some(n) = v.strip_suffix("deg") {
         (n, 1.0)
@@ -1827,7 +1838,9 @@ fn parse_gradient_angle(value: &str) -> Option<f32> {
     } else {
         return None;
     };
-    num.trim().parse::<f32>().ok().map(|n| n * scale)
+    Some(Linear {
+        angle_deg: num.trim().parse::<f32>().ok()? * scale,
+    })
 }
 
 /// The `at <x> <y>` center of a radial gradient (box-relative 0..1).
@@ -1930,27 +1943,28 @@ pub fn parse_gradient(value: &str) -> Option<crate::Gradient> {
     let v = value.trim();
     if let Some(body) = strip_function(v, "linear-gradient") {
         let args = split_commas(body);
-        let mut angle_deg = 180.0;
-        let mut start = 0;
-        if let Some(first) = args.first()
-            && let Some(a) = parse_gradient_angle(first)
-        {
-            angle_deg = a;
-            start = 1;
-        }
-        let stops = parse_gradient_stops(&args[start..])?;
+        let (first, rest) = args.split_first()?;
+        let (kind, stops) = match parse_gradient_direction(first) {
+            Some(kind) => (kind, rest),
+            None => (
+                crate::GradientKind::Linear { angle_deg: 180.0 },
+                args.as_slice(),
+            ),
+        };
         return Some(crate::Gradient {
-            kind: crate::GradientKind::Linear { angle_deg },
-            stops,
+            kind,
+            stops: parse_gradient_stops(stops)?,
         });
     }
     if let Some(body) = strip_function(v, "radial-gradient") {
         let args = split_commas(body);
         let mut center = [0.5, 0.5];
+        let mut circle = false;
         let mut start = 0;
         if let Some(first) = args.first() {
             let f = first.trim().to_ascii_lowercase();
-            if f.contains("at") {
+            circle = f.split_whitespace().any(|word| word == "circle");
+            if f.split_whitespace().any(|word| word == "at") {
                 if let Some(c) = parse_gradient_center(first) {
                     center = c;
                 }
@@ -1967,7 +1981,11 @@ pub fn parse_gradient(value: &str) -> Option<crate::Gradient> {
         }
         let stops = parse_gradient_stops(&args[start..])?;
         return Some(crate::Gradient {
-            kind: crate::GradientKind::Radial { center },
+            kind: if circle {
+                crate::GradientKind::Radial { center }
+            } else {
+                crate::GradientKind::Ellipse { center }
+            },
             stops,
         });
     }

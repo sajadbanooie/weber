@@ -60,7 +60,9 @@ ellipse] [at <position>], <color-stop>…)` (also via the `background`
 shorthand). Color stops accept any parsed color + `%` offset; missing
 offsets distribute evenly; `0deg`=up / `90deg`=right (CSS angle units
 `deg`/`rad`/`grad`/`turn`); radial centers take `%` or side keywords
-with farthest-corner sizing. Painted as `paint::GradientItem`
+with farthest-corner sizing. The default radial shape is an ellipse.
+Corner keywords resolve against the box dimensions after layout, while
+explicit angles stay fixed. Painted as `paint::GradientItem`
 (`ORDER_GRADIENT`, `Scene::gradients`) over `background-color`, under
 border/content, clipped to the rounded border box; `background-image:
 none` clears. Rendered by `paint-wgpu` (CPU-rasterized cached
@@ -194,6 +196,6 @@ alias while the font files' own metadata drives shaping details;
 - `box-shadow` blur is rendered as approximate SDF, not true Gaussian; `text-shadow` blur is parsed not rendered.
 - `filter` (Done for color-matrix functions): `style-core` parses `none`, `blur()`, `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, `sepia()` (number/percentage/angle units, `em` length resolution), and `drop-shadow()`/`url()` (parsed, not rendered). `ui` pre-computes a 4×4 color matrix + translation per item (kept on `paint::{Rect,Image,Gradient,Text}Item`; `RectItem` stays `Copy`), and `paint-wgpu` applies it per-fragment in `fs_rect`/`fs_text`/`fs_image`. Filters are applied per scene item (matching the existing per-item opacity model), not to the composited element group.
 - `filter: blur()` is a v1 approximation: solid rects expand by the blur radius and use the SDF blur band (same mechanism as box-shadow). It does not Gaussian-blur child content, text, images, or gradients. `drop-shadow()` is parsed but not rendered.
-- `backdrop-filter` is parsed and stored (`ComputedStyle::backdrop_filter`, `PseudoStyles::backdrop`) but **not rendered**: it needs a mid-frame read of the framebuffer behind the element, which the wgpu backend does not support.
+- `backdrop-filter` (Partial) supports `blur()` on elements and modal `::backdrop`. The wgpu backend blurs previously painted content in two passes, respecting rounded bounds and clipping. Large radii use wider sample spacing. Other backdrop functions and isolated backdrop roots remain unsupported.
 - `filter` + `backdrop-filter` are name-level supported for `@supports`.
 - No `mix-blend-mode`, `isolation`, `mask`, `clip-path`.

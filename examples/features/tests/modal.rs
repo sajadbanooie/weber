@@ -59,12 +59,20 @@ fn opening_shows_the_dialog_and_closing_releases_it() {
             .any(|t| t.content.contains("Modal focus trapped")),
         "dialog content is painted"
     );
-    // `::backdrop` dims the page: a translucent black layer covering
-    // the viewport.
+    // The blur precedes the translucent full-viewport tint.
+    let blur = scene
+        .order
+        .iter()
+        .position(|&(kind, i)| {
+            kind == ui::paint::ORDER_BACKDROP && scene.rects[i as usize].blur == 6.0
+        })
+        .expect("modal backdrop blur");
+    assert_eq!(scene.order[blur + 1].0, ui::paint::ORDER_RECT);
     assert!(
-        scene.rects.iter().any(|r| {
+        {
+            let r = &scene.rects[scene.order[blur + 1].1 as usize];
             r.color[3] > 0.1 && r.color[0] < 0.1 && r.width >= 800.0 && r.height >= 600.0
-        }),
+        },
         "::backdrop layer is painted: {:?}",
         scene
             .rects

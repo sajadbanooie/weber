@@ -58,7 +58,8 @@ fn linear_gradient_paints_left_to_right() {
     let right = pixel(&img, 148, 75);
     assert!(left[0] > left[2], "left edge red-ish: {left:?}");
     assert!(right[2] > right[0], "right edge blue-ish: {right:?}");
-    assert!(mid[0] > 60 && mid[2] > 60, "middle blended: {mid:?}");
+    // Pixel center is 50.5% across the gradient in encoded sRGB.
+    assert_eq!(mid, [126, 0, 129, 255]);
     // Outside the gradient box: background.
     assert_eq!(pixel(&img, 10, 10), [255, 255, 255, 255]);
 }
@@ -184,4 +185,51 @@ fn gradient_respects_rounded_radius() {
         [255, 255, 255, 255],
         "corner masked by radius"
     );
+}
+
+#[test]
+fn off_center_ellipse_and_circle_have_distinct_textures() {
+    let mut scene = Scene::new();
+    let center = [0.25, 0.5];
+    let circle = GradientItem {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 100.0,
+        radius: [0.0; 4],
+        kind: GradientKind::Radial { center },
+        stops: vec![
+            GradientStop {
+                offset: 0.0,
+                color: [1.0; 4],
+            },
+            GradientStop {
+                offset: 1.0,
+                color: [0.0, 0.0, 0.0, 1.0],
+            },
+        ],
+        clip: None,
+        transform: paint::TRANSFORM_IDENTITY,
+        opacity: 1.0,
+        filter_matrix: paint::FILTER_MATRIX_IDENTITY,
+        filter_translation: [0.0; 4],
+    };
+    scene.push_gradient(circle.clone());
+    scene.push_gradient(GradientItem {
+        y: 100.0,
+        kind: GradientKind::Ellipse { center },
+        ..circle
+    });
+    let img = render(&scene, 200, 200);
+    // At the bottom edge below the center the circle reaches ~31%
+    // of its radius, while the ellipse reaches ~70% on either far side.
+    for (x, y, expected) in [
+        (50, 99, 175u8),
+        (50, 199, 76),
+        (199, 150, 75),
+        (199, 199, 2),
+    ] {
+        let actual = pixel(&img, x, y)[0];
+        assert!(actual.abs_diff(expected) <= 2, "({x}, {y}): {actual}");
+    }
 }

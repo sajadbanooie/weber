@@ -65,9 +65,10 @@ ORDER_IMAGE:       1   (<img>, <canvas>, <svg>, <iframe> surfaces)
 ORDER_TEXT:        2   (shaped text runs, including inline flow)
 ORDER_SURFACE:     3   (iframe external surfaces, painted by compositor)
 ORDER_GRADIENT:    4   (background-image gradients, underlay boxes)
+ORDER_BACKDROP:    5   (rounded blur mask indexed in rects)
 ```
 
-**Why this matters**: A positioned box's background (gradient, color) always paints behind its text and children. A `SurfaceItem` (iframe) paints at `ORDER_SURFACE=3`, meaning it sits below text but above gradients — the compositing backend then draws the iframe texture into the hole.
+Tags select the item type. Emission order determines stacking. A backdrop mask filters all content painted so far, before the overlay's own background and children.
 
 ### Scene Structure
 

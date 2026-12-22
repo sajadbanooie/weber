@@ -2026,6 +2026,26 @@ fn filter_of(st: &style::ComputedStyle) -> ([[f32; 4]; 4], [f32; 4]) {
     paint::filter_matrix(&st.filter)
 }
 
+fn push_backdrop_blur(
+    scene: &mut Scene,
+    mut mask: paint::RectItem,
+    filters: &[style::Filter],
+    opacity: f32,
+) {
+    // Successive Gaussian convolutions add their variances.
+    let mut sigma = 0.0_f32;
+    for filter in filters {
+        if let style::Filter::Blur(r) = filter {
+            sigma = sigma.hypot(r.max(0.0));
+        }
+    }
+    if sigma > 0.0 && opacity > 0.0 && mask.width > 0.0 && mask.height > 0.0 {
+        mask.blur = sigma;
+        mask.color = [0.0, 0.0, 0.0, opacity];
+        scene.push_backdrop(mask);
+    }
+}
+
 /// Sum of CSS `filter: blur(<px>)` radii in a style (0 = none). Rendered
 /// as an SDF edge band on solid rects — a v1 approximation, not a true
 /// gaussian blur of the element's composited content.
@@ -2054,7 +2074,16 @@ fn push_gradient_box(
     };
     let kind = match g.kind {
         style::GradientKind::Linear { angle_deg } => paint::GradientKind::Linear { angle_deg },
+        style::GradientKind::Corner { right, bottom } => {
+            // The gradient line is perpendicular to the other diagonal.
+            let x = if right { lb.height } else { -lb.height };
+            let up = if bottom { -lb.width } else { lb.width };
+            paint::GradientKind::Linear {
+                angle_deg: x.atan2(up).to_degrees().rem_euclid(360.0),
+            }
+        }
         style::GradientKind::Radial { center } => paint::GradientKind::Radial { center },
+        style::GradientKind::Ellipse { center } => paint::GradientKind::Ellipse { center },
     };
     let stops = g
         .stops
@@ -2204,6 +2233,7 @@ pub fn provide_image(images: &mut ImagesMap, key: impl Into<String>, bytes: Vec<
 fn append_fragment(scene: &mut Scene, frag: &Scene) {
     for (kind, idx) in &frag.order {
         match *kind {
+            paint::ORDER_BACKDROP => scene.push_backdrop(frag.rects[*idx as usize]),
             paint::ORDER_RECT => scene.push_rect(frag.rects[*idx as usize].clone()),
             paint::ORDER_TEXT => scene.push_text(frag.texts[*idx as usize].clone()),
             _ => {}
@@ -2367,6 +2397,41 @@ fn build_layers<'a>(
     if let Some(node) = lb.node {
         if let Some(el) = doc.element(node) {
             let style = styles.get(node).cloned().unwrap_or_default();
+            // `::backdrop` for a modal `<dialog>`: full-viewport layer
+            // behind the dialog, painted under its background.
+            if el.tag == "dialog" && el.attr("open").is_some() && el.attr("modal").is_some() {
+                if let Some(bd) = styles.pseudo(node).and_then(|p| p.backdrop.as_ref()) {
+                    let mut rect = paint::RectItem::filled(
+                        0.0,
+                        0.0,
+                        1e4,
+                        1e4,
+                        fade(
+                            color_u8(
+                                bd.background.r,
+                                bd.background.g,
+                                bd.background.b,
+                                bd.background.a,
+                            ),
+                            opacity,
+                        ),
+                    );
+                    rect.clip = xf_clip(clip, &xf);
+                    rect.transform = paint::TRANSFORM_IDENTITY;
+                    push_backdrop_blur(scene, rect, &bd.backdrop_filter, opacity * bd.opacity);
+                    let (fm, ft) = paint::filter_matrix(&style.filter);
+                    rect.filter_matrix = fm;
+                    rect.filter_translation = ft;
+                    scene.push_rect(rect);
+                }
+            }
+            if !style.backdrop_filter.is_empty() {
+                let mut mask = paint::RectItem::filled(lb.x, lb.y, lb.width, lb.height, [0.0; 4]);
+                mask.radius = style.border_radius.as_array();
+                mask.clip = xf_clip(clip, &xf);
+                mask.transform = xf;
+                push_backdrop_blur(scene, mask, &style.backdrop_filter, opacity);
+            }
             if el.tag == "img" {
                 if let Some((bytes, _)) = el.attr("src").and_then(|src| images.get(src)) {
                     scene.push_image(paint::ImageItem {
@@ -2521,33 +2586,6 @@ fn build_layers<'a>(
                 scene.push_rect(shadow);
             }
             let _ = &clip;
-            // `::backdrop` for a modal `<dialog>`: full-viewport layer
-            // behind the dialog, painted under its background.
-            if el.tag == "dialog" && el.attr("open").is_some() && el.attr("modal").is_some() {
-                if let Some(bd) = styles.pseudo(node).and_then(|p| p.backdrop.as_ref()) {
-                    let mut rect = paint::RectItem::filled(
-                        0.0,
-                        0.0,
-                        1e4,
-                        1e4,
-                        fade(
-                            color_u8(
-                                bd.background.r,
-                                bd.background.g,
-                                bd.background.b,
-                                bd.background.a,
-                            ),
-                            opacity,
-                        ),
-                    );
-                    rect.clip = xf_clip(clip, &xf);
-                    rect.transform = paint::TRANSFORM_IDENTITY;
-                    let (fm, ft) = paint::filter_matrix(&style.filter);
-                    rect.filter_matrix = fm;
-                    rect.filter_translation = ft;
-                    scene.push_rect(rect);
-                }
-            }
             let has_fill = style.background.a > 0;
             // Per-side borders: dashed/dotted styles, `none` sides,
             // and uneven widths paint as side segments (flat corners

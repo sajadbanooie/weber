@@ -315,6 +315,8 @@ pub enum GradientKind {
     /// Center in box-relative coordinates (`0..=1`); the radius
     /// reaches the farthest corner.
     Radial { center: [f32; 2] },
+    /// Default radial shape, sized to the farthest corner.
+    Ellipse { center: [f32; 2] },
 }
 
 /// A CSS gradient painted into a box (over the background color,
@@ -435,6 +437,9 @@ pub const ORDER_IMAGE: u8 = 1;
 pub const ORDER_TEXT: u8 = 2;
 pub const ORDER_SURFACE: u8 = 3;
 pub const ORDER_GRADIENT: u8 = 4;
+/// Index into rects. Blur prior content inside the unexpanded rounded
+/// box, using blur as Gaussian sigma and color alpha as effect opacity.
+pub const ORDER_BACKDROP: u8 = 5;
 
 impl Scene {
     pub fn new() -> Self {
@@ -444,6 +449,11 @@ impl Scene {
     pub fn push_rect(&mut self, rect: RectItem) {
         self.order.push((ORDER_RECT, self.rects.len() as u32));
         self.rects.push(rect);
+    }
+
+    pub fn push_backdrop(&mut self, mask: RectItem) {
+        self.order.push((ORDER_BACKDROP, self.rects.len() as u32));
+        self.rects.push(mask);
     }
 
     pub fn push_image(&mut self, image: ImageItem) {

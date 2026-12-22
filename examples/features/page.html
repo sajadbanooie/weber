@@ -26,7 +26,7 @@
      see feature-card.component.html. */
 
   /* recently added: `::backdrop` for a modal <dialog> */
-  #modal::backdrop { background: rgba(0, 0, 0, 0.45); }
+  #modal::backdrop { background: rgba(0, 0, 0, 0.45); backdrop-filter: blur(6px); }
 
   /* recently added: `inert` (focus + events blocked) */
   .inert-region { padding: 12px; border: 1px dashed #cbd5e1; border-radius: 8px; }
@@ -79,7 +79,7 @@
   <h2>Modal &lt;dialog&gt; + ::backdrop + inert</h2>
   <button id="open-modal">Open modal</button>
   <dialog id="modal">
-    <p>Modal focus trapped. <code>::backdrop</code> dims the page.</p>
+    <p>Modal focus trapped. <code>::backdrop</code> blurs and dims the page.</p>
     <button id="close-modal">Close</button>
   </dialog>
 

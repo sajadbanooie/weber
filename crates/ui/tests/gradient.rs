@@ -138,3 +138,42 @@ fn filter_propagates_to_gradient_item() {
         "gradient should carry the filter matrix"
     );
 }
+
+#[test]
+fn corner_gradient_uses_final_box_aspect_ratio() {
+    for (direction, expected) in [
+        ("to right top", 26.565),
+        ("to bottom right", 153.435),
+        ("to left bottom", 206.565),
+        ("to top left", 333.435),
+        ("45deg", 45.0),
+    ] {
+        let mut window = Window::from_html(&format!(
+            r#"<div style="width:200px;height:100px;background-image:linear-gradient({direction}, red, blue)"></div>"#
+        ));
+        window.set_viewport(800.0, 600.0);
+        window.pump();
+        let paint::GradientKind::Linear { angle_deg } = window.scene().gradients[0].kind else {
+            panic!("expected linear gradient for {direction}");
+        };
+        assert!(
+            (angle_deg - expected).abs() < 0.001,
+            "{direction}: {angle_deg}"
+        );
+    }
+}
+
+#[test]
+fn radial_gradient_defaults_to_ellipse() {
+    for prefix in ["", "ellipse, "] {
+        let mut window = Window::from_html(&format!(
+            r#"<div style="width:200px;height:100px;background:radial-gradient({prefix}white, black)"></div>"#
+        ));
+        window.set_viewport(800.0, 600.0);
+        window.pump();
+        assert_eq!(
+            window.scene().gradients[0].kind,
+            paint::GradientKind::Ellipse { center: [0.5, 0.5] }
+        );
+    }
+}

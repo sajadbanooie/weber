@@ -40,7 +40,10 @@ fn linear_gradient_direction_keywords_and_default() {
         )
         .unwrap()
         .kind,
-        GradientKind::Linear { angle_deg: 315.0 }
+        GradientKind::Corner {
+            right: false,
+            bottom: false
+        }
     );
     // Default: `to bottom` (180deg).
     assert_eq!(

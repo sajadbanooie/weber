@@ -813,10 +813,14 @@ pub enum GradientKind {
     /// `linear-gradient(<angle>, …)`: the CSS angle in degrees
     /// (`0deg` points up, `90deg` points right, `180deg` down).
     Linear { angle_deg: f32 },
+    /// Resolve corner directions against the final box dimensions.
+    Corner { right: bool, bottom: bool },
     /// `radial-gradient(circle at <pos>, …)`: center in box-relative
     /// coordinates (`0..=1` on each axis). The radius reaches the
     /// farthest corner.
     Radial { center: [f32; 2] },
+    /// Default radial shape, sized to the farthest corner.
+    Ellipse { center: [f32; 2] },
 }
 
 /// A resolved CSS gradient (`linear-gradient(...)` / `radial-gradient(...)`).
