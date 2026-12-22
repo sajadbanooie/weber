@@ -1291,3 +1291,40 @@ fn fractional_square_image_has_no_edge_fade() {
     assert_eq!(&pixels[..4], &[255; 4]);
     assert_eq!(&pixels[7 * 4..8 * 4], &[0, 0, 0, 255]);
 }
+
+#[test]
+fn mixed_border_widths_and_dashes_show_background_through_gaps() {
+    use paint::BorderPattern::{Dashed, Solid};
+    let mut backend = WgpuBackend::new_headless(100, 60);
+    for radius in [0., 14.] {
+        let mut scene = Scene::new();
+        scene.push_rect(RectItem::filled(0., 0., 100., 60., [0., 1., 0., 1.]));
+        let mut rect = RectItem::filled(0., 0., 100., 60., [1.; 4]);
+        rect.radius = [radius; 4];
+        rect.border_widths = Some([4., 9., 2., 0.]);
+        rect.border_patterns = [Dashed, Solid, Solid, Solid];
+        rect.border_color = [[1., 0., 0., 1.]; 4];
+        rect.border_color[1] = [0., 0., 1., 1.];
+        scene.push_rect(rect);
+        backend.present(&scene);
+        let img = (backend.read_pixels(), 400);
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let white = [255; 4];
+        for x in 16..84 {
+            assert_eq!(pixel(&img, x, 4), white);
+            assert_eq!(pixel(&img, x, 3), pixel(&img, x, 1));
+        }
+        let row: Vec<_> = (16..84).map(|x| pixel(&img, x, 1)).collect();
+        assert!(row.windows(2).filter(|p| p == &[red, white]).count() >= 3);
+        assert_eq!(pixel(&img, 90, 30), white);
+        assert_eq!(pixel(&img, 91, 30), blue);
+        assert_eq!(pixel(&img, 50, 57), white);
+        assert_eq!(pixel(&img, 50, 58), red);
+        assert_eq!(pixel(&img, 0, 30), white);
+        if radius > 0.0 {
+            assert_eq!(pixel(&img, 99, 0), [0, 255, 0, 255]);
+            assert_eq!(pixel(&img, 96, 8), blue);
+        }
+    }
+}

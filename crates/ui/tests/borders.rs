@@ -1,80 +1,66 @@
-//! Border styles: dashed/dotted segments, per-side widths, none.
-
+//! CSS border widths and patterns reach the scene in physical side order.
+use paint::{BorderPattern::*, RectItem};
 use ui::Window;
 
-#[test]
-fn dashed_border_renders_segments() {
-    let mut window = Window::from_html(
-        r#"<div id="box"></div>
-        <style>#box { width: 100px; height: 40px; margin: 0; border: 4px dashed red; }</style>"#,
-    );
+fn border(css: &str) -> RectItem {
+    let mut window = Window::from_html(&format!(
+        "<div id='box'></div><style>#box {{ width:100px; height:40px; {css} }}</style>"
+    ));
     window.set_viewport(800.0, 600.0);
     window.pump();
-    let scene = window.scene().clone();
-    let segments = scene
+    let scene = window.scene();
+    *scene
         .rects
         .iter()
-        .filter(|r| r.color[0] > 0.9 && r.color[1] < 0.2)
-        .count();
-    assert!(segments > 4, "dashed: many segments, got {segments}");
-    // Dots vs dashes: segment height equals the border width.
-    let top = scene
-        .rects
-        .iter()
-        .find(|r| r.color[0] > 0.9 && r.y == 8.0)
-        .expect("top border segment");
-    assert_eq!(top.height, 4.0);
+        .find(|r| r.border_width > 0.0 || r.border_widths.is_some())
+        .expect("border")
+}
+
+#[test]
+fn dashed_border_uses_one_pattern_per_side() {
+    let r = border("border:4px dashed red");
+    assert_eq!(r.border_width, 4.0);
+    assert_eq!(r.border_patterns, [Dashed; 4]);
+    assert_eq!(r.border_color, [[1.0, 0.0, 0.0, 1.0]; 4]);
 }
 
 #[test]
 fn per_side_widths_render_per_side() {
-    let mut window = Window::from_html(
-        r#"<div id="box"></div>
-        <style>#box { width: 100px; height: 40px; margin: 0;
-               border-style: solid; border-color: blue;
-               border-width: 2px 10px 4px 0px; }</style>"#,
-    );
-    window.set_viewport(800.0, 600.0);
-    window.pump();
-    let scene = window.scene().clone();
-    let blues: Vec<_> = scene
-        .rects
-        .iter()
-        .filter(|r| r.color[2] > 0.9 && r.color[0] < 0.2)
-        .collect();
-    let right = blues
-        .iter()
-        .find(|r| r.width == 10.0)
-        .expect("right side 10px");
-    let top = blues
-        .iter()
-        .find(|r| r.height == 2.0)
-        .expect("top side 2px");
-    assert!(right.x > top.x, "right side at the right edge");
-    assert!(
-        !blues.iter().any(|r| r.width == 0.0 && r.x == 8.0),
-        "no left side"
-    );
+    let r = border("border-style:solid; border-color:blue; border-width:2px 10px 4px 0px");
+    assert_eq!(r.border_widths, Some([2., 10., 4., 0.]));
+    assert_eq!(r.border_color, [[0.0, 0.0, 1.0, 1.0]; 4]);
 }
 
 #[test]
-fn border_style_none_removes_the_side() {
+fn rounded_borders_preserve_mixed_patterns_and_widths() {
+    let r = border(
+        "border:4px dashed red; border-radius:12px; border-right:8px solid blue; border-bottom-style:dotted; border-left-style:none",
+    );
+    assert_eq!(r.radius, [12.; 4]);
+    assert_eq!(r.border_widths, Some([4., 8., 4., 0.]));
+    assert_eq!(r.border_patterns, [Dashed, Solid, Dotted, Solid]);
+}
+
+#[test]
+fn suppressed_sides_ignore_later_widths() {
+    let r = border("border-style:dashed hidden solid none; border-width:2px 6px 3px");
+    assert_eq!(r.border_widths, Some([2., 0., 3., 0.]));
+}
+
+#[test]
+fn inline_side_shorthands_and_width_keywords() {
     let mut window = Window::from_html(
-        r#"<div id="box"></div>
-        <style>#box { width: 100px; height: 40px; margin: 0;
-               border: 4px solid green; border-left-style: none; }</style>"#,
+        r#"<div style="width:100px; height:40px; border:medium dashed red;
+            border-left:thick solid blue; border-top-width:thin; border-radius:10px"></div>"#,
     );
     window.set_viewport(800.0, 600.0);
     window.pump();
-    let scene = window.scene().clone();
-    let greens: Vec<_> = scene
+    let scene = window.scene();
+    let r = scene
         .rects
         .iter()
-        .filter(|r| r.color[1] > 0.4 && r.color[0] < 0.2)
-        .collect();
-    assert!(
-        !greens.iter().any(|r| r.x == 8.0 && r.width == 4.0),
-        "no left border"
-    );
-    assert!(greens.iter().any(|r| r.height == 4.0), "top/bottom remain");
+        .find(|r| r.border_widths.is_some())
+        .unwrap();
+    assert_eq!(r.border_widths, Some([1., 3., 3., 5.]));
+    assert_eq!(r.border_patterns, [Dashed, Dashed, Dashed, Solid]);
 }

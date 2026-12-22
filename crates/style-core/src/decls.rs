@@ -372,7 +372,7 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                 style.text_decoration.color = Color::parse(value);
             }
             "border-width" => {
-                let widths: Vec<_> = value.split_whitespace().map(parse_px).collect();
+                let widths: Vec<_> = value.split_whitespace().map(border_width).collect();
                 if let [top, ..] = widths.as_slice() {
                     let right = widths.get(1).unwrap_or(top);
                     style.border_width = Sides {
@@ -383,10 +383,10 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     };
                 }
             }
-            "border-top-width" => style.border_width.top = parse_px(value),
-            "border-right-width" => style.border_width.right = parse_px(value),
-            "border-bottom-width" => style.border_width.bottom = parse_px(value),
-            "border-left-width" => style.border_width.left = parse_px(value),
+            "border-top-width" => style.border_width.top = border_width(value),
+            "border-right-width" => style.border_width.right = border_width(value),
+            "border-bottom-width" => style.border_width.bottom = border_width(value),
+            "border-left-width" => style.border_width.left = border_width(value),
             "border-collapse" => match value {
                 "collapse" => style.border_collapse = true,
                 "separate" | "initial" => style.border_collapse = false,
@@ -458,23 +458,6 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     "border-left-style" => style.border_style.left = left,
                     _ => unreachable!(),
                 };
-                // `none` kills the side's width.
-                for side in ["top", "right", "bottom", "left"] {
-                    let st = match side {
-                        "top" => style.border_style.top,
-                        "right" => style.border_style.right,
-                        "bottom" => style.border_style.bottom,
-                        _ => style.border_style.left,
-                    };
-                    if matches!(st, crate::BorderStyle::None | crate::BorderStyle::Hidden) {
-                        match side {
-                            "top" => style.border_width.top = 0.0,
-                            "right" => style.border_width.right = 0.0,
-                            "bottom" => style.border_width.bottom = 0.0,
-                            _ => style.border_width.left = 0.0,
-                        }
-                    }
-                }
             }
             // Inline styles reach us without Stylo's shorthand expansion.
             "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
@@ -488,7 +471,8 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                         "dashed" => kind = crate::BorderStyle::Dashed,
                         "dotted" => kind = crate::BorderStyle::Dotted,
                         "0" => width = Some(0.0),
-                        t if t.ends_with("px") => width = Some(parse_px(t)),
+                        "thin" | "medium" | "thick" => width = Some(border_width(token.as_str())),
+                        t if t.ends_with("px") => width = Some(border_width(t)),
                         t => {
                             if let Some(c) = Color::parse(t) {
                                 color = c;
@@ -496,11 +480,7 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                         }
                     }
                 }
-                let width = if matches!(kind, crate::BorderStyle::None | crate::BorderStyle::Hidden) {
-                    0.0
-                } else {
-                    width.unwrap_or(3.0)
-                };
+                let width = width.unwrap_or(3.0);
                 fn set<T: Copy>(sides: &mut Sides<T>, side: &str, value: T) {
                     match side {
                         "border-top" => sides.top = value,
@@ -990,6 +970,15 @@ fn parse_line_pair(value: &str) -> (crate::LinePlacement, crate::LinePlacement) 
         None => (parse_placement(value), crate::LinePlacement::Auto),
     };
     (start, end)
+}
+
+fn border_width(value: &str) -> f32 {
+    match value {
+        "thin" => 1.0,
+        "medium" => 3.0,
+        "thick" => 5.0,
+        _ => parse_px(value).max(0.0),
+    }
 }
 
 /// A px-only length, for properties that reject % and auto.

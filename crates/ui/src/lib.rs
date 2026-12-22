@@ -1602,64 +1602,6 @@ fn paint_only_change(old: &StyleMap, new: &StyleMap) -> bool {
             .all(|(n, s)| old.get(n).is_some_and(|o| o.layout_eq(s)))
 }
 
-/// Paint a box's border as per-side segments: solid sides as one
-/// rect each, dashed/dotted as centered dash patterns. `none` sides
-/// are skipped. Flat corners only (the caller keeps rounded boxes on
-/// the SDF path).
-fn paint_side_borders(
-    scene: &mut Scene,
-    lb: &LayoutBox,
-    style: &style::ComputedStyle,
-    clip: Option<paint::Clip>,
-    xf: style::Transform2D,
-    opacity: f32,
-) {
-    let sides = [
-        // (style, color, width, horizontal, x, y, len, thick)
-        (
-            style.border_style.top,
-            style.border_color.top,
-            style.border_width.top,
-            true,
-            lb.x,
-            lb.y,
-            lb.width,
-            style.border_width.top,
-        ),
-        (
-            style.border_style.right,
-            style.border_color.right,
-            style.border_width.right,
-            false,
-            lb.x + lb.width - style.border_width.right,
-            lb.y,
-            lb.height,
-            style.border_width.right,
-        ),
-        (
-            style.border_style.bottom,
-            style.border_color.bottom,
-            style.border_width.bottom,
-            true,
-            lb.x,
-            lb.y + lb.height - style.border_width.bottom,
-            lb.width,
-            style.border_width.bottom,
-        ),
-        (
-            style.border_style.left,
-            style.border_color.left,
-            style.border_width.left,
-            false,
-            lb.x,
-            lb.y,
-            lb.height,
-            style.border_width.left,
-        ),
-    ];
-    paint_segments(scene, sides, clip, xf, opacity);
-}
-
 fn paint_segments(
     scene: &mut Scene,
     sides: impl IntoIterator<Item = (style::BorderStyle, style::Color, f32, bool, f32, f32, f32, f32)>,
@@ -2488,193 +2430,52 @@ fn build_layers<'a>(
             }
             let _ = &clip;
             let has_fill = style.background.a > 0;
-            // Per-side borders: dashed/dotted styles, `none` sides,
-            // and uneven widths paint as side segments (flat corners
-            // only — rounded boxes keep the SDF path).
-            let styled = |s: style::BorderStyle| {
-                matches!(
-                    s,
-                    style::BorderStyle::Dashed
-                        | style::BorderStyle::Dotted
-                        | style::BorderStyle::None
-                )
-            };
-            let widths_even = style.border_width.top == style.border_width.right
-                && style.border_width.right == style.border_width.bottom
-                && style.border_width.bottom == style.border_width.left;
-            let corners_square = style.border_radius.top_left == 0.0
-                && style.border_radius.top_right == 0.0
-                && style.border_radius.bottom_right == 0.0
-                && style.border_radius.bottom_left == 0.0;
-            let per_side = corners_square
-                && (!widths_even
-                    || styled(style.border_style.top)
-                    || styled(style.border_style.right)
-                    || styled(style.border_style.bottom)
-                    || styled(style.border_style.left));
-            // The SDF shader draws a uniform border; per-side widths
-            // collapse to the maximum (docs/spec-coverage.md).
-            let max_border = style
-                .border_width
-                .top
-                .max(style.border_width.right)
-                .max(style.border_width.bottom)
-                .max(style.border_width.left);
-            let any_border_color = style.border_color.top.a > 0
-                || style.border_color.right.a > 0
-                || style.border_color.bottom.a > 0
-                || style.border_color.left.a > 0;
-            let has_border = max_border > 0.0 && any_border_color;
+            let w = style.border_width;
+            let widths = [w.top, w.right, w.bottom, w.left];
+            let colors = style.border_color;
+            let colors = [colors.top, colors.right, colors.bottom, colors.left];
+            let has_border = widths.iter().zip(colors).any(|(&w, c)| w > 0.0 && c.a > 0);
             let has_gradient = style.background_image.is_some();
-            let css_blur = filter_blur(&style);
-            if per_side {
-                if has_fill {
-                    let mut r = paint::RectItem::filled(
-                        lb.x - css_blur,
-                        lb.y - css_blur,
-                        lb.width + 2.0 * css_blur,
-                        lb.height + 2.0 * css_blur,
-                        fade(
-                            color_u8(
-                                style.background.r,
-                                style.background.g,
-                                style.background.b,
-                                style.background.a,
-                            ),
-                            opacity,
-                        ),
-                    );
-                    r.blur = css_blur;
-                    let (fm, ft) = paint::filter_matrix(&style.filter);
-                    r.filter_matrix = fm;
-                    r.filter_translation = ft;
-                    scene.push_rect(r);
-                }
-                // `background-image` gradient, painted under borders.
+            if has_fill || has_border || has_gradient {
+                let blur = filter_blur(&style);
+                let bg = style.background;
+                let mut rect = paint::RectItem::filled(
+                    lb.x - blur,
+                    lb.y - blur,
+                    lb.width + 2.0 * blur,
+                    lb.height + 2.0 * blur,
+                    fade(color_u8(bg.r, bg.g, bg.b, bg.a), opacity),
+                );
+                rect.radius = style.border_radius.as_array();
+                rect.clip = xf_clip(clip, &xf);
+                rect.transform = xf;
+                rect.blur = blur;
+                rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
+                (rect.filter_matrix, rect.filter_translation) = paint::filter_matrix(&style.filter);
+                // A gradient sits between the background and the border.
                 if has_gradient {
-                    push_gradient_box(scene, lb, &style, clip, xf, opacity);
-                }
-                paint_side_borders(scene, lb, &style, xf_clip(clip, &xf), xf, opacity);
-            } else if has_fill || has_border || has_gradient {
-                scene.push_rect(paint::RectItem {
-                    x: lb.x - css_blur,
-                    y: lb.y - css_blur,
-                    width: lb.width + 2.0 * css_blur,
-                    height: lb.height + 2.0 * css_blur,
-                    radius: style.border_radius.as_array(),
-                    color: fade(
-                        color_u8(
-                            style.background.r,
-                            style.background.g,
-                            style.background.b,
-                            style.background.a,
-                        ),
-                        opacity,
-                    ),
-                    border_width: max_border,
-                    clip: xf_clip(clip, &xf),
-                    transform: xf,
-                    blur: css_blur,
-                    inset: false,
-                    filter_matrix: paint::filter_matrix(&style.filter).0,
-                    filter_translation: paint::filter_matrix(&style.filter).1,
-                    border_color: [
-                        fade(
-                            color_u8(
-                                style.border_color.top.r,
-                                style.border_color.top.g,
-                                style.border_color.top.b,
-                                style.border_color.top.a,
-                            ),
-                            opacity,
-                        ),
-                        fade(
-                            color_u8(
-                                style.border_color.right.r,
-                                style.border_color.right.g,
-                                style.border_color.right.b,
-                                style.border_color.right.a,
-                            ),
-                            opacity,
-                        ),
-                        fade(
-                            color_u8(
-                                style.border_color.bottom.r,
-                                style.border_color.bottom.g,
-                                style.border_color.bottom.b,
-                                style.border_color.bottom.a,
-                            ),
-                            opacity,
-                        ),
-                        fade(
-                            color_u8(
-                                style.border_color.left.r,
-                                style.border_color.left.g,
-                                style.border_color.left.b,
-                                style.border_color.left.a,
-                            ),
-                            opacity,
-                        ),
-                    ],
-                });
-                // `background-image` gradient, painted under borders.
-                if has_gradient {
-                    push_gradient_box(scene, lb, &style, clip, xf, opacity);
-                    if has_border {
-                        scene.push_rect(paint::RectItem {
-                            x: lb.x - css_blur,
-                            y: lb.y - css_blur,
-                            width: lb.width + 2.0 * css_blur,
-                            height: lb.height + 2.0 * css_blur,
-                            radius: style.border_radius.as_array(),
-                            color: [0.0, 0.0, 0.0, 0.0],
-                            border_width: max_border,
-                            clip: xf_clip(clip, &xf),
-                            transform: xf,
-                            blur: css_blur,
-                            inset: false,
-                            filter_matrix: paint::filter_matrix(&style.filter).0,
-                            filter_translation: paint::filter_matrix(&style.filter).1,
-                            border_color: [
-                                fade(
-                                    color_u8(
-                                        style.border_color.top.r,
-                                        style.border_color.top.g,
-                                        style.border_color.top.b,
-                                        style.border_color.top.a,
-                                    ),
-                                    opacity,
-                                ),
-                                fade(
-                                    color_u8(
-                                        style.border_color.right.r,
-                                        style.border_color.right.g,
-                                        style.border_color.right.b,
-                                        style.border_color.right.a,
-                                    ),
-                                    opacity,
-                                ),
-                                fade(
-                                    color_u8(
-                                        style.border_color.bottom.r,
-                                        style.border_color.bottom.g,
-                                        style.border_color.bottom.b,
-                                        style.border_color.bottom.a,
-                                    ),
-                                    opacity,
-                                ),
-                                fade(
-                                    color_u8(
-                                        style.border_color.left.r,
-                                        style.border_color.left.g,
-                                        style.border_color.left.b,
-                                        style.border_color.left.a,
-                                    ),
-                                    opacity,
-                                ),
-                            ],
-                        });
+                    if has_fill {
+                        scene.push_rect(rect);
                     }
+                    push_gradient_box(scene, lb, &style, clip, xf, opacity);
+                    rect.color = [0.0; 4];
+                }
+                if has_border {
+                    if widths == [w.top; 4] {
+                        rect.border_width = w.top;
+                    } else {
+                        rect.border_widths = Some(widths);
+                    }
+                    let bs = style.border_style;
+                    rect.border_patterns =
+                        [bs.top, bs.right, bs.bottom, bs.left].map(|side| match side {
+                            style::BorderStyle::Dashed => paint::BorderPattern::Dashed,
+                            style::BorderStyle::Dotted => paint::BorderPattern::Dotted,
+                            _ => paint::BorderPattern::Solid,
+                        });
+                }
+                if has_border || !has_gradient {
+                    scene.push_rect(rect);
                 }
             }
             // Inset box-shadows: over the background, under content.

@@ -20,9 +20,8 @@ implied tags, and entity references.
 
 **Done:** block flow via Taffy (margins, padding, borders, percentages,
 stretch for `width: auto`); single-line text runs shaped and rasterized
-by cosmic-text; rounded corners and uniform borders rendered via an
-SDF rect shader (transparent borders composite fill-over-border, per
-CSS); `<img>` as a replaced element with intrinsic sizing from
+by cosmic-text; rounded corners and per-side border widths, colors
+and patterns rendered over the background by the SDF rect shader; `<img>` as a replaced element with intrinsic sizing from
 embedder-provided bytes (PNG), width/height attribute hints and CSS
 percentage sizing. A single specified dimension preserves the natural
 ratio. Two definite dimensions stretch the image to its CSS box.
@@ -150,8 +149,6 @@ variable fonts (registered faces are static).
   no intrinsic sizing; image decode cache is PNG-only via the `image`
   crate, no `object-fit`/`object-position`, no broken-image
   placeholder.
-- Per-side borders (single uniform width/color; no border styles —
-  dashed/dotted render solid), per-corner radii.
 **Done — positioning:** `position: static/relative/absolute/fixed`
 with `top/right/bottom/left` insets (px/%/em). Paint and hit-test
 order follow CSS 2.1 App E (simplified): within a stacking context,

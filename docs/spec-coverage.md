@@ -96,7 +96,7 @@ history); `:lang()`
 error recovery via Stylo's stylesheet parser; cascade origin order
 UA < author < inline; `display` (block/inline/inline-block/none/flex/grid);
 `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`;
-per-side `margin`, `padding`, `border-width`, `border-color`
+per-side `margin`, `padding`, `border-width`, `border-color`, `border-style`
 (1–4 value shorthands and longhands); per-corner `border-radius`
 (circular corners; elliptical slash syntax keeps the horizontal
 value); `background(-color)`, `color`, `font-size` (px, %, em, rem,
@@ -190,10 +190,9 @@ accumulated opacity.
   the value layer. Transitions and animations still have a limited
   set of animatable properties and timing functions. `will-change`
   is unsupported.
-- The SDF shader draws a uniform border width (widest side wins) and
-  per-side colors blend at the corners; per-side border *styles*
-  (dashed/dotted) render solid; elliptical (slash-syntax) radii keep
-  the horizontal value.
+- Solid, dashed and dotted borders support independent side widths and
+  colors on square and rounded boxes. Dots are square. Double and 3D
+  styles render solid. Elliptical radii keep the horizontal value.
 - Units: px/%/em/rem plus viewport units `vw`/`vh`/`vmin`/`vmax`
   (layout-resolved, resize-reactive); font-relative `ex`/`ch`
   (0.5em approximations, per css-values-4's fallback clause),
@@ -252,9 +251,8 @@ implied tags, and entity references.
 
 **Done:** block flow via Taffy (margins, padding, borders, percentages,
 stretch for `width: auto`); single-line text runs shaped and rasterized
-by cosmic-text; rounded corners and uniform borders rendered via an
-SDF rect shader (transparent borders composite fill-over-border, per
-CSS); `<img>` as a replaced element with intrinsic sizing from
+by cosmic-text; rounded corners and per-side border widths, colors
+and patterns rendered over the background by the SDF rect shader; `<img>` as a replaced element with intrinsic sizing from
 embedder-provided bytes (PNG), stretch-to-fit into its CSS box;
 **rounded clipping:** `border-radius` masks replaced content to the
 rounded border box (`paint::ImageItem.radius`, image pipeline SDF) and
@@ -379,8 +377,6 @@ variable fonts (registered faces are static).
   no intrinsic sizing; image decode cache is PNG-only via the `image`
   crate, no `object-fit`/`object-position`, no broken-image
   placeholder.
-- Per-side borders (single uniform width/color; no border styles —
-  dashed/dotted render solid), per-corner radii.
 **Done — positioning:** `position: static/relative/absolute/fixed`
 with `top/right/bottom/left` insets (px/%/em). Paint and hit-test
 order follow CSS 2.1 App E (simplified): within a stacking context,

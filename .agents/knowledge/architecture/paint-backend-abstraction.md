@@ -86,7 +86,7 @@ pub struct Scene {
 
 Each item type carries its own data:
 
-- **RectItem**: pos, size, color, border_width, border_color, radius
+- **RectItem**: pos, size, color, border_width, border_widths, border_patterns, border_color, radius
 - **ImageItem**: key (lookup in backend's image cache), pos, size, radius
 - **TextItem**: shaped runs (from cosmic-text), per-run FontSpec, color, clip rect
 - **SurfaceItem**: `SurfaceId` (stable identifier), `IframeLayout` (geometry), opacity, visibility
@@ -97,7 +97,7 @@ Each item type carries its own data:
 Layout produces `LayoutBox`es with resolved styles. During scene build (in `ui`/`Window::scene()`), each layout box may contribute zero or more `Scene` items:
 
 - **Backgrounds**: gradient or color rect items at `ORDER_GRADIENT`/`ORDER_RECT`
-- **Borders**: rect items (uniform width; per-side styles render as solid approximation)
+- **Borders**: One rectangle carries independent widths, colors and patterns in top, right, bottom, left order. `border_widths` overrides the scalar `border_width`. The fragment shader fits dash periods to each side including its corner arcs. Collapsed table edges use separate segments.
 - **Replaced elements**: `<img>` → `ImageItem` (pipeline-SDF masked to rounded corners); `<canvas>` → textured quad; `<svg>` → rasterized PNG → `ImageItem`; `<iframe>` → `SurfaceItem`
 - **Text**: each shaped run becomes a `TextItem` with its `FontSpec` and clip rect
 - **Opacity/transitions**: per-item alpha modulation
@@ -122,8 +122,8 @@ The `WgpuBackend` implements `PaintBackend` using wgpu. Key aspects:
        pos: [f32; 2],
        size: [f32; 2],
        color: [f32; 4],
-       border_width: f32,
-       _pad: f32,
+       border_width: [f32; 4],
+       pattern: [f32; 4],
        border_color: [[f32; 4]; 4],  // top, right, bottom, left
        radius: [f32; 4],             // top_left, top_right, bottom_right, bottom_left
        xf0: [f32; 4],                // affine transform: [a,b,c,d] and [e,f]
@@ -180,7 +180,7 @@ The `Scene` is the single source of truth; the backend's job is to map its items
 
 ### Known Limitations / Documented Gaps (from spec-coverage)
 
-- The SDF shader draws a **uniform border width** (widest side wins) and per-side colors blend at corners — per-side border *styles* (dashed/dotted) render as solid
+- Dotted strokes use square dots. Double and 3D border styles render solid.
 - Units: px/%/em/rem plus viewport units are layout-resolved; font-relative `ex`/`ch` are 0.5em approximations
 - `calc()` percent terms evaluate against the correct base for font-size (parent font) — anywhere the caller knows the base
 - `rem` resolves against the constant root size (16px), not a styled `<html>`

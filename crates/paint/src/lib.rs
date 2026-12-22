@@ -20,9 +20,17 @@ pub type Transform = style_core::Transform2D;
 /// The identity transform.
 pub const TRANSFORM_IDENTITY: Transform = style_core::TRANSFORM_IDENTITY;
 
+/// Stroke pattern for one side of a rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BorderPattern {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
 /// An axis-aligned rectangle with rounded corners and an optional
-/// border — the workhorse box primitive. Border width is uniform
-/// (the widest side); colors and radii are per-side/per-corner.
+/// border with independent side widths, colors and patterns.
 #[derive(Clone, Copy, Debug)]
 pub struct RectItem {
     pub x: f32,
@@ -35,6 +43,10 @@ pub struct RectItem {
     pub color: [f32; 4],
     /// Uniform border width; 0 means no border.
     pub border_width: f32,
+    /// Overrides the uniform width in top, right, bottom, left order.
+    pub border_widths: Option<[f32; 4]>,
+    /// Patterns in top, right, bottom, left order.
+    pub border_patterns: [BorderPattern; 4],
     /// Clip rect (content-box clip when inside a scroll container).
     pub clip: Option<Clip>,
     /// Border colors `[top, right, bottom, left]` (any may be
@@ -68,6 +80,8 @@ impl RectItem {
             radius: [0.0; 4],
             color,
             border_width: 0.0,
+            border_widths: None,
+            border_patterns: [BorderPattern::Solid; 4],
             clip: None,
             border_color: [[0.0; 4]; 4],
             transform: TRANSFORM_IDENTITY,

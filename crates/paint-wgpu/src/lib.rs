@@ -27,8 +27,8 @@ struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
     color: [f32; 4],
-    border_width: f32,
-    _pad: f32,
+    border_width: [f32; 4],
+    pattern: [f32; 4],
     /// top, right, bottom, left
     border_color: [[f32; 4]; 4],
     /// top_left, top_right, bottom_right, bottom_left
@@ -61,8 +61,8 @@ impl Instance {
             pos,
             size,
             color,
-            border_width: 0.0,
-            _pad: 0.0,
+            border_width: [0.0; 4],
+            pattern: [0.0; 4],
             border_color: [[0.0; 4]; 4],
             radius: [0.0; 4],
             xf0: [1.0, 0.0, 0.0, 1.0],
@@ -103,8 +103,8 @@ struct Instance {
     @location(0) pos: vec2f,
     @location(1) size: vec2f,
     @location(2) color: vec4f,
-    @location(3) border_width: f32,
-    @location(4) _pad: f32,
+    @location(3) border_width: vec4f,
+    @location(4) pattern: vec4f,
     @location(5) border_top: vec4f,
     @location(6) border_right: vec4f,
     @location(7) border_bottom: vec4f,
@@ -127,7 +127,7 @@ struct VOut {
     @location(0) color: vec4f,
     @location(1) local: vec2f,   // pixel position within the quad
     @location(2) size: vec2f,
-    @location(3) border_width: f32,
+    @location(3) border_width: vec4f,
     @location(4) border_top: vec4f,
     @location(5) border_right: vec4f,
     @location(6) border_bottom: vec4f,
@@ -140,6 +140,7 @@ struct VOut {
     @location(13) filter_m2: vec4f,
     @location(14) filter_m3: vec4f,
     @location(15) filter_t: vec4f,
+    @location(16) @interpolate(flat) pattern: vec4f,
 };
 
 fn clip_space(pixel: vec2f) -> vec2f {
@@ -201,6 +202,7 @@ fn quad(vi: u32, inst: Instance) -> VOut {
     out.local = corner * inst.size;
     out.size = inst.size;
     out.border_width = inst.border_width;
+    out.pattern = inst.pattern;
     out.border_top = inst.border_top;
     out.border_right = inst.border_right;
     out.border_bottom = inst.border_bottom;
@@ -236,30 +238,24 @@ fn corner_radius(p: vec2f, r: vec4f) -> f32 {
     return r.w;
 }
 
-// Border color for a ring point: the side whose inner edge the point
-// has overshot most; corners blend the adjacent sides.
-fn border_color_at(p: vec2f, half: vec2f, bw: f32, top: vec4f, right: vec4f,
-                   bottom: vec4f, left: vec4f) -> vec4f {
-    let inner = half - vec2f(bw);
-    let top_over = max(-p.y - inner.y, 0.0);
-    let right_over = max(p.x - inner.x, 0.0);
-    let bottom_over = max(p.y - inner.y, 0.0);
-    let left_over = max(-p.x - inner.x, 0.0);
-    let m = max(max(top_over, right_over), max(bottom_over, left_over));
-    if (m <= 0.0) {
-        return top; // degenerate; caller's coverage handles it
+// Measure along the straight edge and the adjoining circular arcs.
+// Each side starts and ends with a half dash so adjacent sides join.
+fn pattern_mask(kind: f32, width: f32, along: f32, across: f32,
+                extent: f32, radii: vec2f) -> f32 {
+    if kind == 0.0 { return 1.0; }
+    let arc = radii * 0.78539816;
+    let span = extent - radii.x - radii.y + arc.x + arc.y;
+    var pos = along - radii.x + arc.x;
+    if along < radii.x {
+        pos = arc.x - radii.x * atan2(radii.x - along, radii.x - across);
+    } else if extent - along < radii.y {
+        pos = span - arc.y + radii.y * atan2(radii.y - extent + along, radii.y - across);
     }
-    var c = vec4f(0.0);
-    var n = 0.0;
-    let overs = array<f32, 4>(top_over, right_over, bottom_over, left_over);
-    let colors = array<vec4f, 4>(top, right, bottom, left);
-    for (var i = 0; i < 4; i = i + 1) {
-        if (overs[i] > 0.0 && overs[i] >= m - 0.001) {
-            c += colors[i];
-            n += 1.0;
-        }
-    }
-    return c / n;
+    let period = select(5.0, 2.0, kind > 1.5) * width;
+    let count = round(span / period);
+    if count < 1.0 { return 1.0; }
+    let phase = abs(fract(pos * count / span + 0.5) - 0.5);
+    return select(0.0, 1.0, phase <= select(0.3, 0.25, kind > 1.5));
 }
 
 @fragment
@@ -288,42 +284,48 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
     let d = sd_rounded_box(p, half, r);
     // The rasterizer already clips the quad to its straight edges.
     // Applying the SDF fade again leaks background through square corners.
-    let square = r <= 0.0 && in.blur <= 0.0;
-    let cov = select(coverage_blur(d, in.blur), 1.0, square);
+    let q = abs(p) - half + vec2f(r);
+    let straight = any(q <= vec2f(0.0)) && in.blur <= 0.0;
+    let cov = select(coverage_blur(d, in.blur), 1.0, straight);
 
-    if in.border_width <= 0.0 {
+    let bw = in.border_width;
+    if all(bw <= vec4f(0.0)) {
         return vec4f(c.rgb, c.a * cov);
     }
 
-    // Border ring: fill inside, border color in the ring. Composited
-    // "fill over border" so transparent borders show the background.
-    let inner_r = max(corner_radius(p, in.radius) - in.border_width, 0.0);
-    let inner_d = sd_rounded_box(
-        p,
-        half - vec2f(in.border_width),
-        min(inner_r, clamp_max),
-    );
-    // Match the quad's inclusive top/left and exclusive bottom/right edges.
-    let inner_half = half - vec2f(in.border_width);
-    let inside = all(p >= -inner_half) && all(p < inner_half);
-    let inner_cov = select(coverage_blur(inner_d, in.blur), select(0.0, 1.0, inside), square);
-    let ring_cov = max(cov - inner_cov, 0.0);
-    let border_c = apply_filter_matrix(
-        border_color_at(
-            p, half, in.border_width,
-            in.border_top, in.border_right, in.border_bottom, in.border_left,
-        ),
-        in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t,
-    );
-
-    let fa = c.a * inner_cov;
-    let ba = border_c.a * ring_cov;
-    let a = fa + ba * (1.0 - fa);
-    if a <= 0.0 {
-        return vec4f(0.0);
+    // Inset each edge independently. The inner corner is elliptical
+    // when the two adjoining widths differ.
+    let edges = vec4f(half.y + p.y, half.x - p.x, half.y - p.y, half.x + p.x);
+    let inner = edges - bw;
+    let inside = inner.w >= 0.0 && inner.x >= 0.0 && inner.y > 0.0 && inner.z > 0.0;
+    var inner_cov = select(0.0, 1.0, inside);
+    let adjacent = vec2f(select(bw.w, bw.y, p.x >= 0.0), select(bw.x, bw.z, p.y >= 0.0));
+    let axes = vec2f(r) - adjacent;
+    if all(axes > vec2f(0.0)) && all(q > vec2f(0.0)) {
+        let ellipse = (length(q / axes) - 1.0) * min(axes.x, axes.y);
+        inner_cov = 1.0 - smoothstep(-0.5, 0.5, ellipse);
     }
-    let rgb = (c.rgb * fa + border_c.rgb * ba * (1.0 - fa)) / a;
-    return vec4f(rgb, a);
+
+    // Bisect joins in proportion to the adjacent widths.
+    let dist = select(vec4f(1e30), edges / max(bw, vec4f(0.00001)), bw > vec4f(0.0));
+    var side = 0u;
+    for (var i = 1u; i < 4u; i++) {
+        if dist[i] < dist[side] { side = i; }
+    }
+    let colors = array<vec4f, 4>(in.border_top, in.border_right, in.border_bottom, in.border_left);
+    let radii = min(in.radius, vec4f(clamp_max));
+    let horizontal = side == 0u || side == 2u;
+    let starts = vec4f(edges.w, edges.x, edges.y, edges.z);
+    let mask = pattern_mask(in.pattern[side], bw[side], starts[side], edges[side],
+        2.0 * select(half.y, half.x, horizontal), vec2f(radii[side], radii[(side + 1u) % 4u]));
+    let border_c = apply_filter_matrix(colors[side],
+        in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t);
+    // The background extends under translucent borders and through gaps.
+    let ba = border_c.a * max(cov - inner_cov, 0.0) * mask;
+    let fa = c.a * (cov - ba);
+    let a = fa + ba;
+    if a <= 0.0 { return vec4f(0.0); }
+    return vec4f((c.rgb * fa + border_c.rgb * ba) / a, a);
 }
 
 /// Apply a 4x4 color matrix + translation to an RGBA color.
@@ -573,8 +575,8 @@ fn instance_attrs() -> [wgpu::VertexAttribute; 20] {
         0 => Float32x2,
         1 => Float32x2,
         2 => Float32x4,
-        3 => Float32,
-        4 => Float32,
+        3 => Float32x4,
+        4 => Float32x4,
         5 => Float32x4,
         6 => Float32x4,
         7 => Float32x4,
@@ -1655,8 +1657,12 @@ impl PaintBackend for WgpuBackend {
                             pos: [r.x, r.y],
                             size: [r.width, r.height],
                             color: r.color,
-                            border_width: r.border_width,
-                            _pad: 0.0,
+                            border_width: r.border_widths.unwrap_or([r.border_width; 4]),
+                            pattern: r.border_patterns.map(|pattern| match pattern {
+                                paint::BorderPattern::Solid => 0.0,
+                                paint::BorderPattern::Dashed => 1.0,
+                                paint::BorderPattern::Dotted => 2.0,
+                            }),
                             border_color: r.border_color,
                             radius: [
                                 r.radius[0].min(r.width * 0.5).min(r.height * 0.5),

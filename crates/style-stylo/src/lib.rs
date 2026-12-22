@@ -892,6 +892,7 @@ impl StyleEngine for StyloEngine {
                         pmatched.sort_by_key(|&(s, o, _)| (s, o));
                         apply_sorted(&mut pstyle, &pmatched, false);
                         apply_sorted(&mut pstyle, &pmatched, true);
+                        resolve_border_widths(&mut pstyle);
                         let ps = map.ensure_pseudo(node);
                         if kind == 0 {
                             ps.before = Some(pstyle);
@@ -912,9 +913,28 @@ impl StyleEngine for StyloEngine {
             {
                 style.display = style_core::Display::None;
             }
+            resolve_border_widths(&mut style);
             *map.ensure(node) = style;
         }
         map
+    }
+}
+
+// Resolve after the cascade so declaration order cannot revive a hidden
+// edge or erase the specified width of an edge later made visible.
+fn resolve_border_widths(style: &mut ComputedStyle) {
+    use style_core::BorderStyle::{Hidden, None};
+    let w = &mut style.border_width;
+    let s = style.border_style;
+    for (width, kind) in [
+        (&mut w.top, s.top),
+        (&mut w.right, s.right),
+        (&mut w.bottom, s.bottom),
+        (&mut w.left, s.left),
+    ] {
+        if matches!(kind, None | Hidden) {
+            *width = 0.0;
+        }
     }
 }
 

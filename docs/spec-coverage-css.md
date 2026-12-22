@@ -45,7 +45,7 @@ history); `:lang()`
 error recovery via Stylo's stylesheet parser; cascade origin order
 UA < author < inline; `display` (block/inline/inline-block/none/flex/grid);
 `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`;
-per-side `margin`, `padding`, `border-width`, `border-color`
+per-side `margin`, `padding`, `border-width`, `border-color`, `border-style`
 (1–4 value shorthands and longhands); per-corner `border-radius`
 (circular corners; elliptical slash syntax keeps the horizontal
 value); `background(-color)`, `color`, `font-size` (px, %, em, rem,
@@ -141,10 +141,9 @@ accumulated opacity.
   the value layer. Transitions and animations still have a limited
   set of animatable properties and timing functions. `will-change`
   is unsupported.
-- The SDF shader draws a uniform border width (widest side wins) and
-  per-side colors blend at the corners; per-side border *styles*
-  (dashed/dotted) render solid; elliptical (slash-syntax) radii keep
-  the horizontal value.
+- Solid, dashed and dotted borders support independent side widths and
+  colors on square and rounded boxes. Dots are square. Double and 3D
+  styles render solid. Elliptical radii keep the horizontal value.
 - Units: px/%/em/rem plus viewport units `vw`/`vh`/`vmin`/`vmax`
   (layout-resolved, resize-reactive); font-relative `ex`/`ch`
   (0.5em approximations, per css-values-4's fallback clause),
