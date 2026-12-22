@@ -200,13 +200,14 @@ pub fn layout_tree(
     );
 
     let mut root = extract(
-        &tree,
+        &mut tree,
         doc,
         styles,
-        &ifcs,
+        &mut ifcs,
         &markers,
         scroll,
         taffy_root,
+        ContainingBlock::viewport(viewport, scroll.viewport_offset),
         -scroll.viewport_offset.0,
         -scroll.viewport_offset.1,
     );
@@ -896,7 +897,16 @@ fn build_list(
                         },
                     );
                     let probe = extract(
-                        &scratch, doc, styles, &ifcs2, markers, scroll, probe_root, 0.0, 0.0,
+                        &mut scratch,
+                        doc,
+                        styles,
+                        &mut ifcs2,
+                        markers,
+                        scroll,
+                        probe_root,
+                        ContainingBlock::viewport(vp, (0.0, 0.0)),
+                        0.0,
+                        0.0,
                     );
                     // Shrink-to-fit includes the box's own padding
                     // and borders around its content edge.
@@ -986,6 +996,10 @@ fn is_inline_level(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
             let Some(st) = styles.get(node) else {
                 return false;
             };
+            // Out-of-flow elements need their own Taffy box, even spans.
+            if matches!(st.position, Position::Absolute | Position::Fixed) {
+                return false;
+            }
             match st.display {
                 Display::InlineBlock => true,
                 Display::Inline if is_replaced(doc, node) => true,
@@ -1230,7 +1244,18 @@ fn atom_layout(
             height: h_avail,
         },
     );
-    let mut template = extract(&tree, doc, styles, &ifcs, &markers, scroll, root, 0.0, 0.0);
+    let mut template = extract(
+        &mut tree,
+        doc,
+        styles,
+        &mut ifcs,
+        &markers,
+        scroll,
+        root,
+        ContainingBlock::viewport(vp, (0.0, 0.0)),
+        0.0,
+        0.0,
+    );
     apply_positioning(&mut template, styles, vp);
     let (w, h) = (template.width, template.height);
     (w, h, template)
@@ -1677,6 +1702,7 @@ fn build_node(
         let mut leaf = taffy_style(style, vp);
         leaf.display = taffy::Display::Block;
         if image
+            && leaf.position != taffy::Position::Absolute
             && matches!(leaf.size.height, Dimension::Percent(_))
             && containing_height(doc, styles, node, avail, vp).is_none()
         {
@@ -2357,23 +2383,100 @@ fn taffy_style(style: Option<&ComputedStyle>, vp: (f32, f32)) -> TaffyStyle {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ContainingBlock {
+    node: Option<taffy::NodeId>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl ContainingBlock {
+    fn viewport((width, height): (f32, f32), scroll: (f32, f32)) -> Self {
+        Self {
+            node: None,
+            x: -scroll.0,
+            y: -scroll.1,
+            width,
+            height,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract(
-    tree: &TaffyTree<Option<NodeId>>,
+    tree: &mut TaffyTree<Option<NodeId>>,
     doc: &Document,
     styles: &StyleMap,
-    ifcs: &HashMap<taffy::NodeId, Ifc>,
+    ifcs: &mut HashMap<taffy::NodeId, Ifc>,
     markers: &HashMap<NodeId, String>,
     scroll: &mut ScrollState,
     taffy_node: taffy::NodeId,
+    cb: ContainingBlock,
     origin_x: f32,
     origin_y: f32,
 ) -> LayoutBox {
-    let layout = tree.layout(taffy_node).expect("layout");
-    let x = origin_x + layout.location.x;
-    let y = origin_y + layout.location.y;
-
     let dom_node = *tree.get_node_context(taffy_node).expect("context");
+    let style = dom_node.and_then(|id| styles.get(id));
+    let mut layout = *tree.layout(taffy_node).expect("layout");
+    let mut x = origin_x + layout.location.x;
+    let mut y = origin_y + layout.location.y;
+
+    // Taffy uses the immediate parent for absolute layout. Once the real
+    // padding box is known, lay out skipped-parent subtrees against a
+    // proxy of that size. Keep the original tree order in LayoutBox and
+    // the original static position on axes with both insets auto.
+    if let Some(st) = style.filter(|s| s.position == Position::Absolute)
+        && let Some(parent) = tree.parent(taffy_node)
+        && Some(parent) != cb.node
+    {
+        tree.remove_child(parent, taffy_node)
+            .expect("absolute child");
+        let proxy = tree
+            .new_with_children(
+                TaffyStyle {
+                    display: taffy::Display::Block,
+                    size: Size {
+                        width: Dimension::Length(cb.width),
+                        height: Dimension::Length(cb.height),
+                    },
+                    ..Default::default()
+                },
+                &[taffy_node],
+            )
+            .expect("containing block");
+        compute_with_measure(
+            tree,
+            doc,
+            styles,
+            ifcs,
+            proxy,
+            Size {
+                width: AvailableSpace::Definite(cb.width),
+                height: AvailableSpace::Definite(cb.height),
+            },
+        );
+        layout = *tree.layout(taffy_node).expect("absolute layout");
+        if !st.inset.left.is_auto() || !st.inset.right.is_auto() {
+            x = cb.x + layout.location.x;
+        }
+        if !st.inset.top.is_auto() || !st.inset.bottom.is_auto() {
+            y = cb.y + layout.location.y;
+        }
+    }
+    let cb = if style.is_some_and(|s| s.position != Position::Static || !s.transform_ops.is_empty())
+    {
+        ContainingBlock {
+            node: Some(taffy_node),
+            x: x + layout.border.left,
+            y: y + layout.border.top,
+            width: (layout.size.width - layout.border.left - layout.border.right).max(0.0),
+            height: (layout.size.height - layout.border.top - layout.border.bottom).max(0.0),
+        }
+    } else {
+        cb
+    };
 
     // An inline formatting context expands into line boxes with
     // positioned runs; each run resolves to ITS source text node
@@ -2441,7 +2544,7 @@ fn extract(
         .children(taffy_node)
         .map(|ids| {
             ids.iter()
-                .map(|&c| extract(tree, doc, styles, ifcs, markers, scroll, c, x, y))
+                .map(|&c| extract(tree, doc, styles, ifcs, markers, scroll, c, cb, x, y))
                 .collect()
         })
         .unwrap_or_default();

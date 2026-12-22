@@ -228,3 +228,66 @@ fn z_indexed_box_covers_earlier_text_in_paint_order() {
         "the z-index box paints over the text"
     );
 }
+
+#[test]
+fn absolute_uses_nearest_positioned_padding_box_through_static_wrappers() {
+    let mut window = Window::from_html(
+        r#"<div style="position:relative; width:500px">
+            <div id="anchor" style="position:relative; left:12px; width:240px; height:160px; border:4px solid; padding:8px">
+              <div style="display:flex; margin:25px; width:90px; height:70px">
+                <div style="width:60px; height:30px">
+                  <div id="abs" style="position:absolute; right:10px; bottom:5px; width:50%; height:25%">
+                    <div id="child" style="width:100%; height:100%"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+           </div>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let anchor = find(&layout, window.document().by_id("anchor").unwrap()).unwrap();
+    let abs = find(&layout, window.document().by_id("abs").unwrap()).unwrap();
+    let child = find(&layout, window.document().by_id("child").unwrap()).unwrap();
+    assert_eq!(abs.width, (anchor.width - 8.0) / 2.0);
+    assert_eq!(abs.height, (anchor.height - 8.0) / 4.0);
+    assert_eq!(abs.x + abs.width, anchor.x + anchor.width - 14.0);
+    assert_eq!(abs.y + abs.height, anchor.y + anchor.height - 9.0);
+    assert_eq!((child.width, child.height), (abs.width, abs.height));
+}
+
+#[test]
+fn absolute_without_positioned_ancestor_uses_initial_viewport() {
+    let mut window = Window::from_html(
+        r#"<div style="margin:40px; width:80px; height:60px">
+             <span id="abs" style="position:absolute; left:10%; right:20%; top:50%; height:10px"></span>
+           </div>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let abs = find(&layout, window.document().by_id("abs").unwrap()).unwrap();
+    assert_eq!((abs.x, abs.y, abs.width), (80.0, 300.0, 560.0));
+}
+
+#[test]
+fn absolute_preserves_static_axis_and_anchors_nested_descendants() {
+    let mut window = Window::from_html(
+        r#"<div id="outer" style="position:relative; width:300px; height:200px">
+             <div id="wrapper" style="margin-left:40px; width:100px">
+               <div id="abs" style="position:absolute; top:20px; width:50%; height:80px">
+                 <div style="width:10px">
+                   <div id="inner" style="position:absolute; right:0; bottom:0; width:10px; height:10px"></div>
+                 </div>
+               </div>
+             </div>
+           </div>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    let outer = find(&layout, window.document().by_id("outer").unwrap()).unwrap();
+    let wrapper = find(&layout, window.document().by_id("wrapper").unwrap()).unwrap();
+    let abs = find(wrapper, window.document().by_id("abs").unwrap()).unwrap();
+    let inner = find(abs, window.document().by_id("inner").unwrap()).unwrap();
+    assert_eq!((abs.x, abs.y), (wrapper.x, outer.y + 20.0));
+    assert_eq!((inner.x, inner.y), (abs.x + 140.0, abs.y + 70.0));
+}

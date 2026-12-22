@@ -165,12 +165,13 @@ draws in that order — a z-indexed box's background covers text emitted
 before it. Stacking-context boundaries: the root
 and positioned elements with an explicit `z-index`; clipping
 containers also barrier positioned content (a deviation that keeps
-scrolled clips sound). Absolute/fixed geometry via Taffy (out of flow,
-inset-sized); relative offsets applied post-layout; `fixed` resolves
-against the viewport.
+scrolled clips sound). Absolute boxes resolve insets and percentage
+sizes against the nearest positioned or transformed ancestor's padding
+box, falling back to the initial viewport. Relative offsets apply after
+layout. Fixed boxes resolve their insets against the viewport.
 
-**Missing:** containing block is the parent box, not the nearest
-positioned ancestor (matters with static intermediates); negative
+**Missing:** Absolute descendants inside separately laid-out static
+inline-blocks cannot use a containing block outside that subtree. Negative
 z-index descendants of in-flow subtrees order locally, not against the
 context (deep `z-index: -1`); fixed
 inside a scrolled container scrolls with it.

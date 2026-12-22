@@ -36,6 +36,7 @@ The core entry point is [`layout_tree()`](https://github.com/weber-ui/weber/blob
 
 6. **`extract()`** — Convert taffy layout into `LayoutBox` trees:
    - IFCs expand into line boxes with positioned runs
+   - `extract` tracks the nearest positioned or transformed padding box, starting with the viewport. When static wrappers intervene, it reruns Taffy on the absolute subtree with a temporary parent of that size. The resulting `LayoutBox` stays under its original parent and keeps its static position on axes with both insets auto.
    - Scroll containers record content extents and shift children by scroll offsets
    - List markers (`::before`/`::after`) are prepended
    - Backgrounds and text runs are attached
