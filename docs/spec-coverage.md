@@ -98,8 +98,8 @@ UA < author < inline; `display` (block/inline/inline-block/none/flex/grid);
 `width`, `height`, `min-width`, `max-width`, `min-height`, `max-height`;
 per-side `margin`, `padding`, `border-width`, `border-color`, `border-style`
 (1–4 value shorthands and longhands); per-corner `border-radius`
-(circular corners; elliptical slash syntax keeps the horizontal
-value); `background(-color)`, `color`, `font-size` (px, %, em, rem,
+(circular and elliptical corners, including slash syntax and percentages);
+`background(-color)`, `color`, `font-size` (px, %, em, rem,
 keywords, and calc); `calc()` with `+ - * /`, parentheses, and
 px/%/em/rem leaves; inheritance for `color` and `font-size`; named
 colors, `#rgb`/`#rrggbb`, `rgb()`/`rgba()`; `display: none` removes
@@ -187,9 +187,10 @@ Both use half the CSS shadow blur radius as sigma.
   Transitions and animations still have a limited
   set of animatable properties and timing functions. `will-change`
   is unsupported.
-- Solid, dashed and dotted borders support independent side widths and
-  colors on square and rounded boxes. Dots are square. Double and 3D
-  styles render solid. Elliptical radii keep the horizontal value.
+- Borders support independent side widths, colors and styles on square,
+  circular and elliptical corners. Dots are round. Double borders below
+  3 CSS px render solid. Groove, ridge, inset and outset use light and
+  dark shades of each side’s color.
 - Units: px/%/em/rem plus viewport units `vw`/`vh`/`vmin`/`vmax`
   (layout-resolved, resize-reactive); font-relative `ex`/`ch`
   (0.5em approximations, per css-values-4's fallback clause),

@@ -25,6 +25,8 @@ use style_core::{
 #[derive(Clone, Debug)]
 pub enum AnimValue {
     Number(f32),
+    /// Horizontal and vertical pixels followed by their box fractions.
+    Radius([f32; 4]),
     Color(Color),
     Transform(Vec<TransformOp>),
 }
@@ -33,6 +35,9 @@ impl AnimValue {
     fn lerp(a: &AnimValue, b: &AnimValue, t: f32) -> AnimValue {
         match (a, b) {
             (AnimValue::Number(a), AnimValue::Number(b)) => AnimValue::Number(a + (b - a) * t),
+            (AnimValue::Radius(a), AnimValue::Radius(b)) => {
+                AnimValue::Radius(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
+            }
             (AnimValue::Color(a), AnimValue::Color(b)) => {
                 let l = |x: u8, y: u8| {
                     (x as f32 + (y as f32 - x as f32) * t)
@@ -97,6 +102,7 @@ impl AnimValue {
     fn approx_eq(&self, other: &AnimValue) -> bool {
         match (self, other) {
             (AnimValue::Number(a), AnimValue::Number(b)) => (a - b).abs() < 1e-3,
+            (AnimValue::Radius(a), AnimValue::Radius(b)) => a == b,
             (AnimValue::Color(a), AnimValue::Color(b)) => a == b,
             (AnimValue::Transform(a), AnimValue::Transform(b)) => a == b,
             _ => false,
@@ -129,6 +135,14 @@ fn length_px(l: &style_core::Length, font: f32, vp: (f32, f32)) -> Option<f32> {
 pub fn anim_get(style: &ComputedStyle, prop: &str, vp: (f32, f32)) -> Option<AnimValue> {
     let f = style.font_size;
     let len = |l: &style_core::Length| length_px(l, f, vp).map(AnimValue::Number);
+    let radius = |i: usize| {
+        AnimValue::Radius([
+            style.border_radius.as_array()[i],
+            style.border_radius_y.as_array()[i],
+            style.radius_fraction[0].as_array()[i],
+            style.radius_fraction[1].as_array()[i],
+        ])
+    };
     Some(match prop {
         "opacity" => AnimValue::Number(style.opacity),
         "font-size" => AnimValue::Number(f),
@@ -151,12 +165,10 @@ pub fn anim_get(style: &ComputedStyle, prop: &str, vp: (f32, f32)) -> Option<Ani
         "border-right-width" => AnimValue::Number(style.border_width.right),
         "border-bottom-width" => AnimValue::Number(style.border_width.bottom),
         "border-left-width" => AnimValue::Number(style.border_width.left),
-        "border-radius" | "border-top-left-radius" => {
-            AnimValue::Number(style.border_radius.top_left)
-        }
-        "border-top-right-radius" => AnimValue::Number(style.border_radius.top_right),
-        "border-bottom-right-radius" => AnimValue::Number(style.border_radius.bottom_right),
-        "border-bottom-left-radius" => AnimValue::Number(style.border_radius.bottom_left),
+        "border-radius" | "border-top-left-radius" => radius(0),
+        "border-top-right-radius" => radius(1),
+        "border-bottom-right-radius" => radius(2),
+        "border-bottom-left-radius" => radius(3),
         "background" | "background-color" => AnimValue::Color(style.background),
         "color" => AnimValue::Color(style.color),
         "border-color" | "border-top-color" => AnimValue::Color(style.border_color.top),
@@ -205,10 +217,26 @@ pub fn anim_set(style: &mut ComputedStyle, prop: &str, v: &AnimValue) {
         "border-right-width" => style.border_width.right = num(v),
         "border-bottom-width" => style.border_width.bottom = num(v),
         "border-left-width" => style.border_width.left = num(v),
-        "border-radius" | "border-top-left-radius" => style.border_radius.top_left = num(v),
-        "border-top-right-radius" => style.border_radius.top_right = num(v),
-        "border-bottom-right-radius" => style.border_radius.bottom_right = num(v),
-        "border-bottom-left-radius" => style.border_radius.bottom_left = num(v),
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius" => {
+            let set = |c: &mut style_core::Corners, value| match prop {
+                "border-top-right-radius" => c.top_right = value,
+                "border-bottom-right-radius" => c.bottom_right = value,
+                "border-bottom-left-radius" => c.bottom_left = value,
+                _ => c.top_left = value,
+            };
+            let [x, y, fx, fy] = match v {
+                AnimValue::Radius(r) => *r,
+                _ => [num(v), num(v), 0., 0.],
+            };
+            set(&mut style.border_radius, x);
+            set(&mut style.border_radius_y, y);
+            set(&mut style.radius_fraction[0], fx);
+            set(&mut style.radius_fraction[1], fy);
+        }
         "background" | "background-color" => style.background = color(v),
         "color" => style.color = color(v),
         "border-color" | "border-top-color" => style.border_color.top = color(v),

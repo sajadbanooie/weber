@@ -614,17 +614,8 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             | "border-right-style"
             | "border-bottom-style"
             | "border-left-style" => {
-                let styles: Vec<crate::BorderStyle> = value
-                    .split_whitespace()
-                    .map(|v| match v {
-                        "dashed" => crate::BorderStyle::Dashed,
-                        "dotted" => crate::BorderStyle::Dotted,
-                        "none" => crate::BorderStyle::None,
-                        "hidden" => crate::BorderStyle::Hidden,
-                        "solid" => crate::BorderStyle::Solid,
-                        _ => crate::BorderStyle::Other,
-                    })
-                    .collect();
+                let styles: Vec<crate::BorderStyle> =
+                    value.split_whitespace().map(border_style).collect();
                 let s = |i: usize| {
                     styles
                         .get(i)
@@ -660,10 +651,7 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                 let mut kind = crate::BorderStyle::Solid;
                 for token in split_top_level(value) {
                     match token.as_str() {
-                        "none" => kind = crate::BorderStyle::None,
-                        "hidden" => kind = crate::BorderStyle::Hidden,
-                        "dashed" => kind = crate::BorderStyle::Dashed,
-                        "dotted" => kind = crate::BorderStyle::Dotted,
+                        t if border_style(t) != crate::BorderStyle::Other => kind = border_style(t),
                         "0" => width = Some(0.0),
                         "thin" | "medium" | "thick" => width = Some(border_width(token.as_str())),
                         t if t.ends_with("px") => width = Some(border_width(t)),
@@ -689,7 +677,9 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                 set(&mut style.border_style, name, kind);
             }
             "border-radius" => {
-                style.border_radius = parse_corners(value);
+                let (x, y) = value.split_once('/').unwrap_or((value, value));
+                (style.border_radius, style.radius_fraction[0]) = parse_corners(x);
+                (style.border_radius_y, style.radius_fraction[1]) = parse_corners(y);
             }
             "overflow" => {
                 let (x, y) = parse_overflow(value);
@@ -827,16 +817,48 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                 style.transform_origin = parse_transform_origin(value);
             }
             "border-top-left-radius" => {
-                style.border_radius.top_left = first_px(value);
+                let (x, y) = radius_pair(value);
+                (
+                    style.border_radius.top_left,
+                    style.radius_fraction[0].top_left,
+                ) = x;
+                (
+                    style.border_radius_y.top_left,
+                    style.radius_fraction[1].top_left,
+                ) = y;
             }
             "border-top-right-radius" => {
-                style.border_radius.top_right = first_px(value);
+                let (x, y) = radius_pair(value);
+                (
+                    style.border_radius.top_right,
+                    style.radius_fraction[0].top_right,
+                ) = x;
+                (
+                    style.border_radius_y.top_right,
+                    style.radius_fraction[1].top_right,
+                ) = y;
             }
             "border-bottom-right-radius" => {
-                style.border_radius.bottom_right = first_px(value);
+                let (x, y) = radius_pair(value);
+                (
+                    style.border_radius.bottom_right,
+                    style.radius_fraction[0].bottom_right,
+                ) = x;
+                (
+                    style.border_radius_y.bottom_right,
+                    style.radius_fraction[1].bottom_right,
+                ) = y;
             }
             "border-bottom-left-radius" => {
-                style.border_radius.bottom_left = first_px(value);
+                let (x, y) = radius_pair(value);
+                (
+                    style.border_radius.bottom_left,
+                    style.radius_fraction[0].bottom_left,
+                ) = x;
+                (
+                    style.border_radius_y.bottom_left,
+                    style.radius_fraction[1].bottom_left,
+                ) = y;
             }
             _ => {} // Unknown properties are ignored, like browsers do.
         }
@@ -976,41 +998,49 @@ fn parse_overflow(value: &str) -> (crate::OverflowMode, crate::OverflowMode) {
     (x, y)
 }
 
-/// Parse a 1–4 value radius shorthand into corners (CSS order:
-/// top-left top-right bottom-right bottom-left).
-fn parse_corners(value: &str) -> crate::Corners {
-    let parts: Vec<f32> = split_top_level(value).iter().map(|t| first_px(t)).collect();
-    match parts.as_slice() {
-        [a] => crate::Corners::new(*a),
-        [v, h] => crate::Corners {
-            top_left: *v,
-            top_right: *h,
-            bottom_right: *v,
-            bottom_left: *h,
-        },
-        [t, h, b] => crate::Corners {
-            top_left: *t,
-            top_right: *h,
-            bottom_right: *b,
-            bottom_left: *h,
-        },
-        [t, r, b, l] => crate::Corners {
-            top_left: *t,
-            top_right: *r,
-            bottom_right: *b,
-            bottom_left: *l,
-        },
-        _ => crate::Corners::new(0.0),
+fn border_style(value: &str) -> crate::BorderStyle {
+    use crate::BorderStyle::*;
+    match value {
+        "none" => None,
+        "hidden" => Hidden,
+        "solid" => Solid,
+        "dashed" => Dashed,
+        "dotted" => Dotted,
+        "double" => Double,
+        "groove" => Groove,
+        "ridge" => Ridge,
+        "inset" => Inset,
+        "outset" => Outset,
+        _ => Other,
     }
 }
 
-/// First whitespace token of a possibly two-token radius value,
-/// parsed as px.
-fn first_px(value: &str) -> f32 {
-    split_top_level(value)
-        .first()
-        .map(|t| parse_px(t))
-        .unwrap_or(0.0)
+fn radius_component(value: &str) -> (f32, f32) {
+    match value.strip_suffix('%') {
+        Some(n) => (0., n.parse::<f32>().unwrap_or_default() / 100.),
+        None => (parse_px(value), 0.),
+    }
+}
+
+fn radius_pair(value: &str) -> ((f32, f32), (f32, f32)) {
+    let mut parts = value.split_whitespace().map(radius_component);
+    let x = parts.next().unwrap_or_default();
+    (x, parts.next().unwrap_or(x))
+}
+
+fn parse_corners(value: &str) -> (crate::Corners, crate::Corners) {
+    let mut parts = value.split_whitespace().map(radius_component);
+    let a = parts.next().unwrap_or_default();
+    let b = parts.next().unwrap_or(a);
+    let c = parts.next().unwrap_or(a);
+    let d = parts.next().unwrap_or(b);
+    let corners = |[top_left, top_right, bottom_right, bottom_left]: [f32; 4]| crate::Corners {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    };
+    (corners([a.0, b.0, c.0, d.0]), corners([a.1, b.1, c.1, d.1]))
 }
 
 /// Extract `::slotted(compound) { ... }` rules from a (scoped)

@@ -1933,6 +1933,19 @@ fn paint_only_change(old: &StyleMap, new: &StyleMap) -> bool {
         .all(|(n, s)| old.get(n).is_some_and(|o| o.layout_eq(s)))
 }
 
+fn border_pattern(side: style::BorderStyle) -> paint::BorderPattern {
+    match side {
+        style::BorderStyle::Dashed => paint::BorderPattern::Dashed,
+        style::BorderStyle::Dotted => paint::BorderPattern::Dotted,
+        style::BorderStyle::Double => paint::BorderPattern::Double,
+        style::BorderStyle::Groove => paint::BorderPattern::Groove,
+        style::BorderStyle::Ridge => paint::BorderPattern::Ridge,
+        style::BorderStyle::Inset => paint::BorderPattern::Inset,
+        style::BorderStyle::Outset => paint::BorderPattern::Outset,
+        _ => paint::BorderPattern::Solid,
+    }
+}
+
 fn paint_segments(
     scene: &mut Scene,
     sides: impl IntoIterator<
@@ -1960,34 +1973,31 @@ fn paint_segments(
             continue;
         }
         let color = fade(color_u8(color.r, color.g, color.b, color.a), opacity);
-        let (dash, gap) = match bs {
-            style::BorderStyle::Dashed => (3.0 * w, 2.0 * w),
-            style::BorderStyle::Dotted => (w, w),
-            _ => (0.0, 0.0),
+        let (width, height) = if horizontal {
+            (len, thick)
+        } else {
+            (thick, len)
         };
-        let push = |scene: &mut Scene, pos: f32, seg: f32| {
-            let mut r = if horizontal {
-                paint::RectItem::filled(pos, y, seg, thick, color)
-            } else {
-                paint::RectItem::filled(x, pos, thick, seg, color)
-            };
-            r.clip = clip;
-            r.transform = xf;
-            scene.push_rect(r);
+        let mut r = paint::RectItem::filled(x, y, width, height, color);
+        // Collapsed edges occupy a single strip. Use the same pattern
+        // shader as ordinary boxes, with only the top or left side active.
+        let pattern = match bs {
+            style::BorderStyle::Inset => paint::BorderPattern::Groove,
+            style::BorderStyle::Outset => paint::BorderPattern::Ridge,
+            _ => border_pattern(bs),
         };
-        if dash == 0.0 {
-            // Solid (or rendered-as-solid): one rect, full side.
-            push(scene, if horizontal { x } else { y }, len);
-            continue;
+        if pattern != paint::BorderPattern::Solid {
+            let side = if horizontal { 0 } else { 3 };
+            let mut widths = [0.; 4];
+            widths[side] = thick;
+            r.border_widths = Some(widths);
+            r.border_patterns[side] = pattern;
+            r.border_color[side] = color;
+            r.color = [0.; 4];
         }
-        // Centered dash pattern: stretch the dashes to cover evenly.
-        let n = ((len + gap) / (dash + gap)).round().max(1.0);
-        let d = ((len + gap) / n - gap).max(0.5);
-        let start = (len - (n * d + (n - 1.0) * gap)) / 2.0;
-        for i in 0..n as usize {
-            let pos = if horizontal { x } else { y } + start + i as f32 * (d + gap);
-            push(scene, pos, d);
-        }
+        r.clip = clip;
+        r.transform = xf;
+        scene.push_rect(r);
     }
 }
 
@@ -2428,6 +2438,19 @@ fn filter_blur(filters: &[style::Filter]) -> f32 {
     })
 }
 
+fn box_radii(
+    style: &style::ComputedStyle,
+    width: f32,
+    height: f32,
+) -> ([f32; 4], Option<[f32; 4]>) {
+    let resolve = |px: style::Corners, fraction: style::Corners, size: f32| {
+        std::array::from_fn(|i| px.as_array()[i] + fraction.as_array()[i] * size)
+    };
+    let x = resolve(style.border_radius, style.radius_fraction[0], width);
+    let y = resolve(style.border_radius_y, style.radius_fraction[1], height);
+    (x, (x != y).then_some(y))
+}
+
 /// Emit a `background-image` gradient for one box, clipped to its
 /// rounded border box and painted over the background color.
 fn push_gradient_box(
@@ -2465,12 +2488,14 @@ fn push_gradient_box(
             ),
         })
         .collect();
+    let (radius, radius_y) = box_radii(st, lb.width, lb.height);
     scene.push_gradient(paint::GradientItem {
         x: lb.x,
         y: lb.y,
         width: lb.width,
         height: lb.height,
-        radius: st.border_radius.as_array(),
+        radius,
+        radius_y,
         kind,
         stops,
         clip,
@@ -2819,6 +2844,8 @@ fn paint_box<'a>(
             {
                 style.border_width = style::Sides::new(0.0);
                 style.border_radius = style::Corners::default();
+                style.border_radius_y = style::Corners::default();
+                style.radius_fraction = Default::default();
             }
             // `::backdrop` for a modal `<dialog>`: full-viewport layer
             // behind the dialog, painted under its background.
@@ -2848,9 +2875,11 @@ fn paint_box<'a>(
                     scene.push_rect(rect);
                 }
             }
+            let (radius, radius_y) = box_radii(&style, lb.width, lb.height);
             if !style.backdrop_filter.is_empty() {
                 let mut mask = paint::RectItem::filled(lb.x, lb.y, lb.width, lb.height, [0.0; 4]);
-                mask.radius = style.border_radius.as_array();
+                mask.radius = radius;
+                mask.radius_y = radius_y;
                 mask.clip = clip;
                 mask.transform = xf;
                 push_backdrop_blur(scene, mask, &style.backdrop_filter, opacity);
@@ -2863,7 +2892,8 @@ fn paint_box<'a>(
                         width: lb.width,
                         height: lb.height,
                         bytes: bytes.clone(),
-                        radius: style.border_radius.as_array(),
+                        radius,
+                        radius_y,
                         clip,
                         transform: xf,
                         opacity,
@@ -2908,7 +2938,8 @@ fn paint_box<'a>(
                         width: lb.width,
                         height: lb.height,
                         bytes,
-                        radius: style.border_radius.as_array(),
+                        radius,
+                        radius_y,
                         clip,
                         transform: xf,
                         opacity,
@@ -2953,12 +2984,8 @@ fn paint_box<'a>(
                         opacity,
                     ),
                 );
-                shadow.radius = [
-                    style.border_radius.top_left + sh.spread,
-                    style.border_radius.top_right + sh.spread,
-                    style.border_radius.bottom_right + sh.spread,
-                    style.border_radius.bottom_left + sh.spread,
-                ];
+                shadow.radius = radius.map(|r| r + sh.spread);
+                shadow.radius_y = radius_y.map(|ys| ys.map(|r| r + sh.spread));
                 shadow.blur = sh.blur;
                 shadow.inset = false;
                 shadow.clip = clip;
@@ -2985,7 +3012,8 @@ fn paint_box<'a>(
                     lb.height,
                     fade(color_u8(bg.r, bg.g, bg.b, bg.a), opacity),
                 );
-                rect.radius = style.border_radius.as_array();
+                rect.radius = radius;
+                rect.radius_y = radius_y;
                 rect.clip = clip;
                 rect.transform = xf;
                 rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
@@ -3006,11 +3034,7 @@ fn paint_box<'a>(
                     }
                     let bs = style.border_style;
                     rect.border_patterns =
-                        [bs.top, bs.right, bs.bottom, bs.left].map(|side| match side {
-                            style::BorderStyle::Dashed => paint::BorderPattern::Dashed,
-                            style::BorderStyle::Dotted => paint::BorderPattern::Dotted,
-                            _ => paint::BorderPattern::Solid,
-                        });
+                        [bs.top, bs.right, bs.bottom, bs.left].map(border_pattern);
                 }
                 if has_border || !has_gradient {
                     scene.push_rect(rect);
@@ -3032,7 +3056,8 @@ fn paint_box<'a>(
                         opacity,
                     ),
                 );
-                shadow.radius = style.border_radius.as_array();
+                shadow.radius = radius;
+                shadow.radius_y = radius_y;
                 shadow.blur = sh.blur;
                 shadow.inset = true;
                 // Insets clip to the box's own border-box.
@@ -3072,7 +3097,8 @@ fn paint_box<'a>(
                         height: lb.height,
                     },
                     content,
-                    radius: style.border_radius.as_array(),
+                    radius,
+                    radius_y,
                     clip: cclip,
                     transform: xf,
                     opacity,

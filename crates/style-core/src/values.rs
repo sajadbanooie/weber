@@ -728,14 +728,19 @@ pub struct TextShadow {
     pub color: Color,
 }
 
-/// `border-style` per side. `double`/the 3D styles (`groove`,
-/// `ridge`, `inset`, `outset`) render as solid (documented v1).
+/// `border-style` per side.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BorderStyle {
     #[default]
     Solid,
     Dashed,
     Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+
     /// No border on this side (width forced to 0).
     None,
     /// Suppresses competing collapsed table borders.
@@ -877,9 +882,11 @@ pub struct ComputedStyle {
     pub border_color: Sides<Color>,
     /// Per-side border styles (`none` forces the width to 0).
     pub border_style: Sides<BorderStyle>,
-    /// `border-radius`, per corner (circular corners; elliptical
-    /// slash syntax keeps the horizontal value).
+    /// Horizontal and vertical pixel components of each corner radius.
     pub border_radius: Corners,
+    pub border_radius_y: Corners,
+    /// Fractions resolved against border-box width and height at paint time.
+    pub radius_fraction: [Corners; 2],
     /// `overflow-x` / `overflow-y` (shorthand sets both).
     pub overflow: Overflow,
     /// `position`.
@@ -1031,7 +1038,9 @@ impl Default for ComputedStyle {
             border_width: Sides::new(0.0),
             border_color: Sides::new(Color::BLACK),
             border_style: Sides::new(BorderStyle::Solid),
-            border_radius: Corners::new(0.0),
+            border_radius: Corners::default(),
+            border_radius_y: Corners::default(),
+            radius_fraction: [Corners::default(); 2],
             overflow: Overflow::default(),
             position: Position::Static,
             float: Float::None,
@@ -1128,6 +1137,8 @@ impl ComputedStyle {
             && self.border_width == other.border_width
             && self.border_style == other.border_style
             && self.border_radius == other.border_radius
+            && self.border_radius_y == other.border_radius_y
+            && self.radius_fraction == other.radius_fraction
             && self.overflow == other.overflow
             && self.position == other.position
             && self.float == other.float

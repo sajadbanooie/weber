@@ -178,10 +178,15 @@ impl Table {
                     let rank = |c: &Candidate| {
                         use BorderStyle::*;
                         let priority = match c.style {
-                            Hidden => 5,
-                            Solid | Other => 4,
-                            Dashed => 3,
-                            Dotted => 2,
+                            Hidden => 9,
+                            Double => 8,
+                            Solid | Other => 7,
+                            Dashed => 6,
+                            Dotted => 5,
+                            Ridge => 4,
+                            Outset => 3,
+                            Groove => 2,
+                            Inset => 1,
                             None => 0,
                         };
                         (

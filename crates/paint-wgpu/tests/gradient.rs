@@ -34,6 +34,7 @@ fn linear_gradient_paints_left_to_right() {
         width: 100.0,
         height: 50.0,
         radius: [0.0; 4],
+        radius_y: None,
         kind: GradientKind::Linear { angle_deg: 90.0 },
         stops: vec![
             GradientStop {
@@ -80,6 +81,7 @@ fn vertical_gradient_top_to_bottom() {
         width: 100.0,
         height: 100.0,
         radius: [0.0; 4],
+        radius_y: None,
         kind: GradientKind::Linear { angle_deg: 180.0 },
         stops: vec![
             GradientStop {
@@ -120,6 +122,7 @@ fn radial_gradient_center_bright() {
         width: 100.0,
         height: 100.0,
         radius: [0.0; 4],
+        radius_y: None,
         kind: GradientKind::Radial { center: [0.5, 0.5] },
         stops: vec![
             GradientStop {
@@ -161,6 +164,7 @@ fn gradient_respects_rounded_radius() {
         width: 100.0,
         height: 100.0,
         radius: [50.0; 4],
+        radius_y: None,
         kind: GradientKind::Linear { angle_deg: 90.0 },
         stops: vec![
             GradientStop {
@@ -197,6 +201,7 @@ fn off_center_ellipse_and_circle_have_distinct_textures() {
         width: 200.0,
         height: 100.0,
         radius: [0.0; 4],
+        radius_y: None,
         kind: GradientKind::Radial { center },
         stops: vec![
             GradientStop {

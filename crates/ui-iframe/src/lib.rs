@@ -35,6 +35,8 @@ pub struct IframeLayout {
     /// `border-radius` masking for the content box: [tl, tr, br, bl]
     /// in CSS px (zero = square).
     pub radius: [f32; 4],
+    /// Optional vertical corner radii for elliptical masks.
+    pub radius_y: Option<[f32; 4]>,
     /// Screen-space clip (ancestor overflow and the content box),
     /// already mapped through `transform`. `None` means unclipped.
     pub clip: Option<[f32; 4]>,
@@ -102,6 +104,7 @@ pub fn layout_from_surface(doc: &Document, item: &SurfaceItem) -> IframeLayout {
         border: item.border,
         content: item.content,
         radius: item.radius,
+        radius_y: item.radius_y,
         clip: item.clip,
         transform: item.transform,
         opacity: item.opacity,
@@ -121,6 +124,7 @@ pub fn hidden_layout(doc: &Document, node: NodeId, last: Option<&IframeLayout>) 
         border: SurfaceRect::default(),
         content: SurfaceRect::default(),
         radius: [0.0; 4],
+        radius_y: None,
         clip: None,
         transform: style_core::TRANSFORM_IDENTITY,
         opacity: 1.0,

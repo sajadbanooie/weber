@@ -99,7 +99,8 @@ Each item type carries its own data:
 Layout produces `LayoutBox`es with resolved styles. During scene build (in `ui`/`Window::scene()`), each layout box may contribute zero or more `Scene` items:
 
 - **Backgrounds**: gradient or color rect items at `ORDER_GRADIENT`/`ORDER_RECT`
-- **Borders**: One rectangle carries independent widths, colors and patterns in top, right, bottom, left order. `border_widths` overrides the scalar `border_width`. The fragment shader fits dash periods to each side including its corner arcs. Collapsed table edges use separate segments.
+- **Borders**: One rectangle carries independent widths, colors and patterns in top, right, bottom, left order. `border_widths` overrides the scalar `border_width`. The fragment shader fits dashes and round dots to each side including its corner arcs. Double borders use two bands with a transparent gap from 3 CSS px upward. Groove, ridge, inset and outset shade the side color before filtering. Collapsed table edges use separate segments.
+- **Radii**: The UI resolves percentages against the border box. Scene items carry horizontal `radius` and optional vertical `radius_y` in TL, TR, BR, BL order. The backend scales overlapping radii together and subtracts each adjoining width independently for inner contours.
 - **Replaced elements**: `<img>` → `ImageItem` (pipeline-SDF masked to rounded corners); `<canvas>` → textured quad; `<svg>` → rasterized PNG → `ImageItem`; `<iframe>` → `SurfaceItem`
 - **Text**: each shaped run becomes a `TextItem` with its `FontSpec` and clip rect
 - **Opacity/transitions**: per-item alpha modulation
@@ -182,7 +183,7 @@ The `Scene` is the single source of truth; the backend's job is to map its items
 
 ### Known Limitations / Documented Gaps (from spec-coverage)
 
-- Dotted strokes use square dots. Double and 3D border styles render solid.
+- Pattern spacing around elliptical corners uses an approximate arc length.
 - Units: px/%/em/rem plus viewport units are layout-resolved; font-relative `ex`/`ch` are 0.5em approximations
 - `calc()` percent terms evaluate against the correct base for font-size (parent font) — anywhere the caller knows the base
 - `rem` resolves against the constant root size (16px), not a styled `<html>`

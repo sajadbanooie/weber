@@ -637,6 +637,7 @@ fn rounded_image_clips_its_corners() {
         height: 100.0,
         bytes: std::sync::Arc::new(png.into_inner()),
         radius: [50.0; 4],
+        radius_y: None,
         clip: None,
         transform: paint::TRANSFORM_IDENTITY,
         opacity: 1.0,
@@ -1541,4 +1542,42 @@ fn anchored_motion_matches_css_at_midpoint() {
     let mut reference = build("transform:translate(8px,8px) rotate(90deg) scale(1.5);opacity:0.5");
     gpu.present(reference.scene());
     assert!(sample == gpu.read_pixels());
+}
+
+#[test]
+fn border_dots_double_bands_relief_and_ellipses() {
+    use paint::BorderPattern::*;
+    let mut backend = WgpuBackend::new_headless(100, 60);
+    let mut render = |patterns, radius, radius_y| {
+        let mut scene = Scene::new();
+        scene.push_rect(RectItem::filled(0., 0., 100., 60., [0., 1., 0., 1.]));
+        let mut r = RectItem::filled(0., 0., 100., 60., [1.; 4]);
+        r.border_width = 9.;
+        r.border_patterns = patterns;
+        r.border_color = [[0.5, 0.5, 0.5, 1.]; 4];
+        r.radius = radius;
+        r.radius_y = radius_y;
+        scene.push_rect(r);
+        backend.present(&scene);
+        (backend.read_pixels(), 400)
+    };
+    let img = render([Dotted, Double, Double, Double], [0.; 4], None);
+    assert_eq!(pixel(&img, 1, 0), [255; 4]);
+    assert!(pixel(&img, 4, 0)[0] < 200);
+    assert!(pixel(&img, 1, 4)[0] < 200);
+    assert_eq!(pixel(&img, 14, 4), [255; 4]);
+    for x in [92, 98] {
+        assert!(pixel(&img, x, 30)[0] < 200);
+    }
+    assert_eq!(pixel(&img, 95, 30), [255; 4]);
+    let img = render([Groove, Inset, Ridge, Outset], [0.; 4], None);
+    assert!(pixel(&img, 50, 1)[0] < pixel(&img, 50, 7)[0]);
+    assert!(pixel(&img, 50, 58)[0] < pixel(&img, 50, 52)[0]);
+    assert!(pixel(&img, 98, 30)[0] > pixel(&img, 50, 1)[0]);
+    assert_eq!(pixel(&img, 1, 30), pixel(&img, 98, 30));
+    let img = render([Double; 4], [40.; 4], Some([12.; 4]));
+    assert_eq!(pixel(&img, 3, 1), [0, 255, 0, 255]);
+    assert!(pixel(&img, 1, 12)[0] > 80);
+    assert_eq!(pixel(&img, 4, 12), [255; 4]);
+    assert!(pixel(&img, 7, 12)[0] < 200);
 }

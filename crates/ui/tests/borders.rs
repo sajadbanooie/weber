@@ -64,3 +64,54 @@ fn inline_side_shorthands_and_width_keywords() {
     assert_eq!(r.border_widths, Some([1., 3., 3., 5.]));
     assert_eq!(r.border_patterns, [Dashed, Dashed, Dashed, Solid]);
 }
+
+#[test]
+fn elliptical_radii_and_relief_styles_reach_the_scene() {
+    let r = border(
+        "border:6px double red; border-style:groove ridge inset outset;
+        border-radius:30px 12px / 8px 6px; border-bottom-left-radius:25% 50%",
+    );
+    assert_eq!(r.border_patterns, [Groove, Ridge, Inset, Outset]);
+    assert_eq!(r.radius, [30., 12., 30., r.width / 4.]);
+    assert_eq!(r.radius_y, Some([8., 6., 8., r.height / 2.]));
+    assert_eq!(border("border:6px double red").border_patterns, [Double; 4]);
+}
+
+#[test]
+fn inline_elliptical_shorthand_and_radius_transition() {
+    let mut window = Window::from_html(
+        r#"<div id="box" style="border:6px double red; width:100px; height:60px;
+            border-radius:10px 20px/5px 15px"></div>"#,
+    );
+    window.pump();
+    let r = window
+        .scene()
+        .rects
+        .iter()
+        .find(|r| r.border_width == 6.)
+        .unwrap();
+    assert_eq!(r.border_patterns, [Double; 4]);
+    assert_eq!(r.radius, [10., 20., 10., 20.]);
+    assert_eq!(r.radius_y, Some([5., 15., 5., 15.]));
+
+    let mut window = Window::from_html(
+        r#"<style>#box {width:100px;height:60px;border:2px solid red;
+        border-radius:10px / 4px; transition:border-radius 1s linear}
+        #box.on {border-radius:30px / 12px}</style><div id="box"></div>"#,
+    );
+    window.pump();
+    window.scene();
+    let node = window.document().by_id("box").unwrap();
+    window.document().add_class(node, "on");
+    window.pump();
+    window.scene();
+    window.advance_time(std::time::Duration::from_millis(500));
+    let r = window
+        .scene()
+        .rects
+        .iter()
+        .find(|r| r.border_width == 2.)
+        .unwrap();
+    assert!(r.radius.iter().all(|v| (v - 20.).abs() < 0.1));
+    assert!(r.radius_y.unwrap().iter().all(|v| (v - 8.).abs() < 0.1));
+}

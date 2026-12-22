@@ -74,7 +74,7 @@ struct Instance {
     /// the transform fields come before the clip fields.
     xf0: [f32; 4],
     xf1: [f32; 2],
-    _pad3: [f32; 2],
+    radius_y: [f32; 4],
     /// Box-shadow radius or physical filter sigma.
     blur: f32,
     /// 1.0 for inset shadows (band inside the edge).
@@ -90,6 +90,16 @@ struct Instance {
     _pad2: [f32; 3],
 }
 
+// CSS scales all eight radii together when neighboring corners overlap.
+fn fit_radii(x: [f32; 4], y: Option<[f32; 4]>, width: f32, height: f32) -> ([f32; 4], [f32; 4]) {
+    let y = y.unwrap_or(x).map(|v| v.max(0.));
+    let x = x.map(|v| v.max(0.));
+    let w = (x[0] + x[1]).max(x[2] + x[3]);
+    let h = (y[0] + y[3]).max(y[1] + y[2]);
+    let scale = 1.0_f32.min(width / w).min(height / h).max(0.);
+    (x.map(|v| v * scale), y.map(|v| v * scale))
+}
+
 impl Instance {
     fn plain(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> Self {
         Instance {
@@ -102,7 +112,7 @@ impl Instance {
             radius: [0.0; 4],
             xf0: [1.0, 0.0, 0.0, 1.0],
             xf1: [0.0, 0.0],
-            _pad3: [0.0; 2],
+            radius_y: [0.0; 4],
             blur: 0.0,
             inset: 0.0,
             clip: [0.0; 4],
@@ -147,7 +157,7 @@ struct Instance {
     @location(9) radius: vec4f,  // tl, tr, br, bl
     @location(10) xf0: vec4f,    // transform a, b, c, d
     @location(11) xf1: vec2f,    // transform e, f
-    @location(12) _pad3: vec2f,  // keeps offsets aligned with the struct
+    @location(12) radius_y: vec4f,
     @location(13) blur: f32,     // shadow radius or filter sigma
     @location(14) inset: f32,    // 1.0 = band falls inside the edge
     @location(15) filter_m0: vec4f,
@@ -175,7 +185,8 @@ struct VOut {
     @location(13) filter_m2: vec4f,
     @location(14) filter_m3: vec4f,
     @location(15) filter_t: vec4f,
-    @location(16) @interpolate(flat) pattern: vec4f,
+    @location(16) @interpolate(flat) pattern: u32,
+    @location(18) @interpolate(flat) radius_y: vec4f,
     @location(17) @interpolate(flat) angled: u32,
 };
 
@@ -256,7 +267,8 @@ fn quad(vi: u32, inst: Instance, box_edges: bool) -> VOut {
     out.local = local;
     out.size = inst.size;
     out.border_width = inst.border_width;
-    out.pattern = inst.pattern;
+    out.pattern = pack4xU8(vec4u(inst.pattern));
+    out.radius_y = inst.radius_y;
     out.border_top = inst.border_top;
     out.border_right = inst.border_right;
     out.border_bottom = inst.border_bottom;
@@ -272,9 +284,29 @@ fn quad(vi: u32, inst: Instance, box_edges: bool) -> VOut {
     return out;
 }
 
-fn sd_rounded_box(p: vec2f, half_size: vec2f, r: f32) -> f32 {
-    let q = abs(p) - half_size + vec2f(r);
-    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+// Signed distance to the inset box. Corner centers stay fixed while
+// each radius shrinks by the width of its adjoining side.
+fn box_distance(edges: vec4f, rx: vec4f, ry: vec4f, inset: vec4f) -> f32 {
+    let e = edges - inset;
+    var d = -min(min(e.x, e.y), min(e.z, e.w));
+    let qx = rx - edges.wyyw;
+    let qy = ry - edges.xxzz;
+    if !any((qx > vec4f(0.0)) & (qy > vec4f(0.0))) { return d; }
+    let ax = rx - inset.wyyw;
+    let ay = ry - inset.xxzz;
+    for (var i = 0u; i < 4u; i++) {
+        if min(min(qx[i], qy[i]), min(ax[i], ay[i])) > 0.0 {
+            let axes = vec2f(ax[i], ay[i]);
+            let unit = vec2f(qx[i], qy[i]) / axes;
+            let len = length(unit);
+            d = max(d, (len - 1.0) * len / max(length(unit / axes), 1e-8));
+        }
+    }
+    return d;
+}
+
+fn box_edges(p: vec2f, half: vec2f) -> vec4f {
+    return vec4f(half.y + p.y, half.x - p.x, half.y - p.y, half.x + p.x);
 }
 
 fn edge_coverage(d: f32) -> f32 {
@@ -293,7 +325,7 @@ fn normal_cdf(x: f32) -> f32 {
 
 // Integrate the Gaussian over the box in local space. Square corners
 // factor exactly. For arcs, integrate horizontal spans in narrow strips.
-fn shadow_alpha(p: vec2f, half: vec2f, radii: vec4f, sigma: f32) -> f32 {
+fn shadow_alpha(p: vec2f, half: vec2f, radii: vec4f, ry: vec4f, sigma: f32) -> f32 {
     if any(half <= vec2f(0.0)) { return 0.0; }
     let lo = (-half - p) / sigma;
     let hi = (half - p) / sigma;
@@ -310,9 +342,10 @@ fn shadow_alpha(p: vec2f, half: vec2f, radii: vec4f, sigma: f32) -> f32 {
     for (var i = 1; i <= 32; i++) {
         let v = start + f32(i) * step;
         let y = p.y + (v - 0.5 * step) * sigma;
-        let r = select(radii.xy, radii.wz, y >= 0.0);
-        let dy = max(r + abs(y) - half.y, vec2f(0.0));
-        let inset = r - sqrt(max(r * r - dy * dy, vec2f(0.0)));
+        let dy = max(ry - vec4f(half.y + y, half.y + y, half.y - y, half.y - y), vec4f(0.0));
+        let t = dy / max(ry, vec4f(1e-6));
+        let cuts = radii * (1.0 - sqrt(max(1.0 - t * t, vec4f(0.0))));
+        let inset = max(cuts.xy, cuts.wz);
         let next = normal_cdf(v);
         alpha += (next - prev) * (normal_cdf(hi.x - inset.y / sigma)
                                 - normal_cdf(lo.x + inset.x / sigma));
@@ -321,32 +354,49 @@ fn shadow_alpha(p: vec2f, half: vec2f, radii: vec4f, sigma: f32) -> f32 {
     return alpha;
 }
 
-// Radius for the quadrant p falls into (tl, tr, br, bl).
-fn corner_radius(p: vec2f, r: vec4f) -> f32 {
-    if (p.x < 0.0 && p.y < 0.0) { return r.x; }
-    if (p.x >= 0.0 && p.y < 0.0) { return r.y; }
-    if (p.x >= 0.0 && p.y >= 0.0) { return r.z; }
-    return r.w;
-}
-
-// Measure along the straight edge and the adjoining circular arcs.
-// Each side starts and ends with a half dash so adjacent sides join.
-fn pattern_mask(kind: f32, width: f32, along: f32, across: f32,
-                extent: f32, radii: vec2f) -> f32 {
-    if kind == 0.0 { return 1.0; }
-    let arc = radii * 0.78539816;
-    let span = extent - radii.x - radii.y + arc.x + arc.y;
+// Fit the repeat to each side, including half of each adjoining arc.
+// Approximate ellipse arc length by its mean radius times the angle.
+fn pattern_mask(kind: u32, width: f32, along: f32, across: f32,
+                extent: f32, rx: vec2f, ry: vec2f) -> f32 {
+    let radii = select(vec2f(0.0), rx, ry > vec2f(0.0));
+    let mean = select(vec2f(0.0), max((rx + ry - width) * 0.5, vec2f(0.0)), radii > vec2f(0.0));
+    let arc = mean * 0.78539816;
+    let span = max(extent - radii.x - radii.y + arc.x + arc.y, 0.001);
     var pos = along - radii.x + arc.x;
-    if along < radii.x {
-        pos = arc.x - radii.x * atan2(radii.x - along, radii.x - across);
-    } else if extent - along < radii.y {
-        pos = span - arc.y + radii.y * atan2(radii.y - extent + along, radii.y - across);
+    if along < radii.x && mean.x > 0.0 {
+        pos = arc.x - mean.x * atan2((rx.x - along) * ry.x, (ry.x - across) * rx.x);
+    } else if extent - along < radii.y && mean.y > 0.0 {
+        pos = span - arc.y + mean.y * atan2((rx.y - extent + along) * ry.y, (ry.y - across) * rx.y);
     }
-    let period = select(5.0, 2.0, kind > 1.5) * width;
-    let count = round(span / period);
-    if count < 1.0 { return 1.0; }
-    let phase = abs(fract(pos * count / span + 0.5) - 0.5);
-    return select(0.0, 1.0, phase <= select(0.3, 0.25, kind > 1.5));
+    if kind == 2u {
+        // Keep full circles at square ends, including on short sides.
+        let start = select(0.0, width * 0.5, arc.x == 0.0);
+        let end = span - select(0.0, width * 0.5, arc.y == 0.0);
+        let count = round((end - start) / (2.0 * width));
+        var center = span * 0.5;
+        if count > 0.0 {
+            let step = (end - start) / count;
+            center = start + round((pos - start) / step) * step;
+        }
+        // Map the repeat back to box coordinates so an elliptical
+        // corner changes dot placement without stretching the dot.
+        let radius = width * 0.5;
+        var dot_center = vec2f(center + radii.x - arc.x, radius);
+        if center < arc.x && mean.x > 0.0 {
+            let angle = (arc.x - center) / mean.x;
+            let axes = vec2f(rx.x, ry.x);
+            dot_center = axes - max(axes - radius, vec2f(0.0)) * vec2f(sin(angle), cos(angle));
+        } else if center > span - arc.y && mean.y > 0.0 {
+            let angle = (center - span + arc.y) / mean.y;
+            let axes = vec2f(rx.y, ry.y);
+            dot_center = axes - max(axes - radius, vec2f(0.0)) * vec2f(sin(angle), cos(angle));
+            dot_center.x = extent - dot_center.x;
+        }
+        let d = length(vec2f(along, across) - dot_center) - radius;
+        return 1.0 - smoothstep(-0.5, 0.5, d);
+    }
+    let count = round(span / (5.0 * width));
+    return select(0.0, 1.0, abs(fract(pos * count / span + 0.5) - 0.5) <= 0.3);
 }
 
 @fragment
@@ -355,45 +405,36 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
     let c = apply_filter_matrix(in.color, in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t);
     let p = in.local - in.size * 0.5;
     let half = in.size * 0.5 - vec2f(select(1.5 * in.blur, 0.0, in.inset > 0.5));
-    let radii = clamp(in.radius, vec4f(0.0), vec4f(max(0.0, min(half.x, half.y))));
-    let r = corner_radius(p, radii);
+    let radii = in.radius;
+    let edges = box_edges(p, half);
+    let d = box_distance(edges, radii, in.radius_y, vec4f(0.0));
     if in.blur > 0.0 {
-        let alpha = shadow_alpha(p, half, radii, 0.5 * in.blur);
+        let alpha = shadow_alpha(p, half, radii, in.radius_y, 0.5 * in.blur);
         if in.inset > 0.5 {
-            let inside = 1.0 - smoothstep(-0.5, 0.5, sd_rounded_box(p, half, r));
+            let inside = 1.0 - smoothstep(-0.5, 0.5, d);
             return vec4f(c.rgb, c.a * (1.0 - alpha) * inside);
         }
         return vec4f(c.rgb, c.a * alpha);
     }
     if in.inset > 0.5 { return vec4f(0.0); }
 
-    let d = sd_rounded_box(p, half, r);
-    // For axis-aligned boxes the rasterizer clips the quad to its straight edges.
-    // Applying the SDF fade again leaks background through square corners.
-    let q = abs(p) - half + vec2f(r);
+    let corner = any((radii > edges.wyyw) & (in.radius_y > edges.xxzz));
     let w = max(fwidth(d), 0.0001);
     let rounded = 1.0 - smoothstep(-w, w, d);
-    let cov = select(select(1.0, rounded, all(q > vec2f(0.0))), edge_coverage(d), in.angled != 0u);
+    let cov = select(select(1.0, rounded, corner), edge_coverage(d), in.angled != 0u);
 
     let bw = in.border_width;
     if all(bw <= vec4f(0.0)) {
         return vec4f(c.rgb, c.a * cov);
     }
 
-    // Inset each edge independently. The inner corner is elliptical
-    // when the two adjoining widths differ.
-    let edges = vec4f(half.y + p.y, half.x - p.x, half.y - p.y, half.x + p.x);
+    let inner_d = box_distance(edges, radii, in.radius_y, bw);
+    // Match rasterization's half-open pixel bounds on straight edges.
     let inner = edges - bw;
     let inside = inner.w >= 0.0 && inner.x >= 0.0 && inner.y > 0.0 && inner.z > 0.0;
-    var inner_d = -min(min(inner.x, inner.y), min(inner.z, inner.w));
-    var inner_cov = select(0.0, 1.0, inside);
-    let adjacent = vec2f(select(bw.w, bw.y, p.x >= 0.0), select(bw.x, bw.z, p.y >= 0.0));
-    let axes = vec2f(r) - adjacent;
-    if all(axes > vec2f(0.0)) && all(q > vec2f(0.0)) {
-        inner_d = (length(q / axes) - 1.0) * min(axes.x, axes.y);
-        inner_cov = 1.0 - smoothstep(-0.5, 0.5, inner_d);
-    }
-    inner_cov = select(inner_cov, edge_coverage(inner_d), in.angled != 0u);
+    let curved = any((radii > max(edges.wyyw, bw.wyyw)) & (in.radius_y > max(edges.xxzz, bw.xxzz)));
+    let aligned_cov = select(select(0.0, 1.0, inside), 1.0 - smoothstep(-0.5, 0.5, inner_d), curved);
+    let inner_cov = select(aligned_cov, edge_coverage(inner_d), in.angled != 0u);
 
     // Bisect joins in proportion to the adjacent widths.
     let dist = select(vec4f(1e30), edges / max(bw, vec4f(0.00001)), bw > vec4f(0.0));
@@ -404,9 +445,30 @@ fn fs_rect(in: VOut) -> @location(0) vec4f {
     let colors = array<vec4f, 4>(in.border_top, in.border_right, in.border_bottom, in.border_left);
     let horizontal = side == 0u || side == 2u;
     let starts = vec4f(edges.w, edges.x, edges.y, edges.z);
-    let mask = pattern_mask(in.pattern[side], bw[side], starts[side], edges[side],
-        2.0 * select(half.y, half.x, horizontal), vec2f(radii[side], radii[(side + 1u) % 4u]));
-    let border_c = apply_filter_matrix(colors[side],
+    let kind = unpack4xU8(in.pattern)[side];
+    var mask = 1.0;
+    var color = colors[side];
+    let width = bw[side];
+    if kind == 1u || kind == 2u {
+        let next = (side + 1u) % 4u;
+        let x = vec2f(radii[side], radii[next]);
+        let y = vec2f(in.radius_y[side], in.radius_y[next]);
+        mask = pattern_mask(kind, width, starts[side], edges[side],
+            2.0 * select(half.y, half.x, horizontal), select(y, x, horizontal), select(x, y, horizontal));
+    } else if kind == 3u && width >= 3.0 {
+        let outer = box_distance(edges, radii, in.radius_y, bw / 3.0);
+        let inner = box_distance(edges, radii, in.radius_y, bw * (2.0 / 3.0));
+        mask = 1.0 + smoothstep(-0.5, 0.5, outer) - smoothstep(-0.5, 0.5, inner);
+    } else if kind >= 4u {
+        // Groove and ridge reverse the inset/outset lighting halfway in.
+        let leading = side == 0u || side == 3u;
+        var dark = leading == (kind == 4u || kind == 6u);
+        if kind <= 5u && box_distance(edges, radii, in.radius_y, bw * 0.5) < 0.0 {
+            dark = !dark;
+        }
+        color = vec4f(select(color.rgb * 0.65 + 0.35, color.rgb * 0.6, dark), color.a);
+    }
+    let border_c = apply_filter_matrix(color,
         in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t);
     // The background extends under translucent borders and through gaps.
     let ba = border_c.a * max(cov - inner_cov, 0.0) * mask;
@@ -480,7 +542,7 @@ fn fs_group_vertical(in: VOut) -> @location(0) vec4f {
 fn fs_vertical(in: VOut) -> @location(0) vec4f {
     let half = in.size * 0.5;
     let p = in.local - half;
-    let d = sd_rounded_box(p, half, corner_radius(p, in.radius));
+    let d = box_distance(box_edges(p, half), in.radius, in.radius_y, vec4f(0.0));
     let coverage = 1.0 - smoothstep(-0.5, 0.5, d);
     return gaussian(vec2i(in.position.xy), vec2i(0, 1), in.blur, false) * (coverage * in.color.a);
 }
@@ -510,9 +572,8 @@ fn fs_image(in: VOut) -> @location(0) vec4f {
     // Rounded-rectangle mask (border-radius) + element opacity.
     let half = in.size * 0.5;
     let p = in.local - half;
-    let r = min(corner_radius(p, in.radius), min(half.x, half.y));
-    let d = sd_rounded_box(p, half, r);
-    let cov = select(1.0, edge_coverage(d), r > 0.0 || in.angled != 0u);
+    let d = box_distance(box_edges(p, half), in.radius, in.radius_y, vec4f(0.0));
+    let cov = select(1.0, edge_coverage(d), any(in.radius > vec4f(0.0)) || in.angled != 0u);
     // Apply CSS filter color matrix to the image color.
     let f = apply_filter_matrix(
         vec4f(c.rgb * in.color.rgb, c.a * in.color.a),
@@ -722,7 +783,7 @@ fn instance_attrs() -> [wgpu::VertexAttribute; 20] {
         9 => Float32x4,
         10 => Float32x4,
         11 => Float32x2,
-        12 => Float32x2,
+        12 => Float32x4,
         13 => Float32,
         14 => Float32,
         15 => Float32x4,
@@ -1824,7 +1885,8 @@ impl PaintBackend for WgpuBackend {
                         let r = &scene.rects[i as usize];
                         let mut mask = Instance::plain([r.x, r.y], [r.width, r.height], r.color)
                             .with_transform(r.transform);
-                        mask.radius = r.radius.map(|v| v.min(0.5 * r.width.min(r.height)));
+                        (mask.radius, mask.radius_y) =
+                            fit_radii(r.radius, r.radius_y, r.width, r.height);
                         mask.blur = r.blur * self.scale;
                         ops.push(DrawOp::Backdrop {
                             offset: rect_instances.len() as u32,
@@ -1842,6 +1904,9 @@ impl PaintBackend for WgpuBackend {
                         }
                         let r = &scene.rects[i as usize];
                         idxs.push(i);
+                        let pad = if r.inset { 0. } else { 3. * r.blur };
+                        let (radius, radius_y) =
+                            fit_radii(r.radius, r.radius_y, r.width - pad, r.height - pad);
                         rect_instances.push(Instance {
                             pos: [r.x, r.y],
                             size: [r.width, r.height],
@@ -1851,14 +1916,14 @@ impl PaintBackend for WgpuBackend {
                                 paint::BorderPattern::Solid => 0.0,
                                 paint::BorderPattern::Dashed => 1.0,
                                 paint::BorderPattern::Dotted => 2.0,
+                                paint::BorderPattern::Double => 3.0,
+                                paint::BorderPattern::Groove => 4.0,
+                                paint::BorderPattern::Ridge => 5.0,
+                                paint::BorderPattern::Inset => 6.0,
+                                paint::BorderPattern::Outset => 7.0,
                             }),
                             border_color: r.border_color,
-                            radius: [
-                                r.radius[0].min(r.width * 0.5).min(r.height * 0.5),
-                                r.radius[1].min(r.width * 0.5).min(r.height * 0.5),
-                                r.radius[2].min(r.width * 0.5).min(r.height * 0.5),
-                                r.radius[3].min(r.width * 0.5).min(r.height * 0.5),
-                            ],
+                            radius,
                             xf0: [
                                 r.transform[0],
                                 r.transform[1],
@@ -1866,7 +1931,7 @@ impl PaintBackend for WgpuBackend {
                                 r.transform[3],
                             ],
                             xf1: [r.transform[4], r.transform[5]],
-                            _pad3: [0.0; 2],
+                            radius_y,
                             blur: r.blur,
                             inset: if r.inset { 1.0 } else { 0.0 },
                             clip: r.clip.unwrap_or([0.0; 4]),
@@ -1893,7 +1958,8 @@ impl PaintBackend for WgpuBackend {
                             [1.0, 1.0, 1.0, img.opacity],
                         )
                         .with_transform(img.transform);
-                        inst.radius = img.radius;
+                        (inst.radius, inst.radius_y) =
+                            fit_radii(img.radius, img.radius_y, img.width, img.height);
                         inst.filter_matrix = img.filter_matrix;
                         inst.filter_translation = img.filter_translation;
                         textured_instances.push(inst);
@@ -1915,7 +1981,8 @@ impl PaintBackend for WgpuBackend {
                             [1.0, 1.0, 1.0, g.opacity],
                         )
                         .with_transform(g.transform);
-                        inst.radius = g.radius;
+                        (inst.radius, inst.radius_y) =
+                            fit_radii(g.radius, g.radius_y, g.width, g.height);
                         inst.filter_matrix = g.filter_matrix;
                         inst.filter_translation = g.filter_translation;
                         textured_instances.push(inst);

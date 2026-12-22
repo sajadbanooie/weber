@@ -321,6 +321,7 @@ pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
                 style.border_width = Sides::new(1.0);
                 style.border_color = Sides::new(Color::rgb(136, 136, 136));
                 style.border_radius = Corners::new(6.0);
+                style.border_radius_y = style.border_radius;
                 style.padding = Sides::new(Length::px(16.0));
                 style.z_index = Some(1000);
             }
@@ -334,6 +335,7 @@ pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
                 style.border_width = Sides::new(1.0);
                 style.border_color = Sides::new(Color::rgb(136, 136, 136));
                 style.border_radius = Corners::new(4.0);
+                style.border_radius_y = style.border_radius;
                 style.background = Color::rgb(240, 240, 240);
                 let disabled = el.attr("disabled").is_some_and(|v| v != "false");
                 if disabled {

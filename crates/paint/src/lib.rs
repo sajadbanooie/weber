@@ -27,6 +27,11 @@ pub enum BorderPattern {
     Solid,
     Dashed,
     Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
 }
 
 /// An axis-aligned rectangle with rounded corners and an optional
@@ -39,6 +44,8 @@ pub struct RectItem {
     pub height: f32,
     /// Corner radii `[top_left, top_right, bottom_right, bottom_left]`.
     pub radius: [f32; 4],
+    /// Vertical radii in the same order. None uses circular corners.
+    pub radius_y: Option<[f32; 4]>,
     /// Fill color, straight alpha sRGB.
     pub color: [f32; 4],
     /// Uniform border width; 0 means no border.
@@ -77,6 +84,7 @@ impl RectItem {
             width,
             height,
             radius: [0.0; 4],
+            radius_y: None,
             color,
             border_width: 0.0,
             border_widths: None,
@@ -283,6 +291,8 @@ pub struct ImageItem {
     /// `border-radius` masking: [tl, tr, br, bl] in CSS px. Backends
     /// clip the bitmap to this rounded rectangle (zero = square).
     pub radius: [f32; 4],
+    /// Vertical radii in the same order. None uses circular corners.
+    pub radius_y: Option<[f32; 4]>,
     pub clip: Option<Clip>,
     /// Affine transform applied at draw time (identity = none).
     pub transform: Transform,
@@ -304,6 +314,7 @@ impl ImageItem {
             height,
             bytes,
             radius: [0.0; 4],
+            radius_y: None,
             clip: None,
             transform: TRANSFORM_IDENTITY,
             opacity: 1.0,
@@ -342,6 +353,8 @@ pub struct GradientItem {
     pub height: f32,
     /// `border-radius` mask `[tl, tr, br, bl]` in CSS px.
     pub radius: [f32; 4],
+    /// Vertical radii in the same order. None uses circular corners.
+    pub radius_y: Option<[f32; 4]>,
     pub kind: GradientKind,
     /// Color stops in ascending offset order (at least two).
     pub stops: Vec<GradientStop>,
@@ -411,6 +424,8 @@ pub struct SurfaceItem {
     /// in CSS px. Compositors clip the host texture to this rounded
     /// rectangle (zero = square).
     pub radius: [f32; 4],
+    /// Vertical radii in the same order. None uses circular corners.
+    pub radius_y: Option<[f32; 4]>,
     /// Screen-space clip (ancestor overflow and the content box),
     /// already mapped through `transform`.
     pub clip: Option<Clip>,
