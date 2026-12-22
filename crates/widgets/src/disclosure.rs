@@ -269,17 +269,17 @@ impl Fieldset {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let field = doc.create_element("div");
-        doc.set_attribute(
+        doc.set_attribute(field, "part", "field");
+        doc.set_default_style(
             field,
-            "style",
             "position: relative; border: 1px solid #999; border-radius: 4px; \
              padding: 14px 8px 8px; margin-top: 10px; background: white;",
         );
         let legend_slot = doc.create_element("slot");
+        doc.set_attribute(legend_slot, "part", "legend");
         doc.set_attribute(legend_slot, "name", "legend");
-        doc.set_attribute(
+        doc.set_default_style(
             legend_slot,
-            "style",
             "position: absolute; top: -11px; left: 10px; padding: 0 4px; background: white;",
         );
         doc.append(field, legend_slot);

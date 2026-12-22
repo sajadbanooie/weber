@@ -121,7 +121,9 @@ impl Input {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let field = doc.create_element("div");
+        doc.set_attribute(field, "part", "field");
         let text = doc.create_element("span");
+        doc.set_attribute(text, "part", "value");
         doc.append(field, text);
         doc.append(root, field);
 
@@ -294,15 +296,14 @@ impl Input {
         };
 
         doc.set_text(self.text, display);
-        doc.set_attribute(
+        doc.set_default_style(
             self.text,
-            "style",
             // white-space: pre keeps trailing spaces significant and
             // the value single-line; overflow clips the spill.
             if placeholder {
                 "color: var(--input-placeholder-color, #999); white-space: pre; overflow: hidden;"
             } else {
-                "color: var(--input-text-color, black); caret-color: var(--input-caret-color); \
+                "color: var(--input-text-color); caret-color: var(--input-caret-color); \
                  white-space: pre; overflow: hidden;"
             },
         );
@@ -320,9 +321,8 @@ impl Input {
         } else {
             "var(--input-border-color, #888)"
         };
-        doc.set_attribute(
+        doc.set_default_style(
             self.field,
-            "style",
             &format!(
                 "display: block; padding: 6px; border: 1px solid {border_color}; \
                  border-radius: 4px; background-color: var(--input-background, white); \
@@ -744,20 +744,7 @@ pub fn register_input(window: &mut Window) {
             }
             "hidden" => {
                 let doc = window.document();
-                let style = doc
-                    .dom()
-                    .element(host)
-                    .and_then(|el| el.attr("style"))
-                    .unwrap_or("")
-                    .to_string();
-                if !style.contains("display: none") && !style.contains("display:none") {
-                    let merged = if style.is_empty() {
-                        "display: none;".to_string()
-                    } else {
-                        format!("display: none; {style}")
-                    };
-                    doc.set_attribute(host, "style", &merged);
-                }
+                doc.set_default_style(host, "display:none;");
                 if doc
                     .dom()
                     .element(host)
@@ -881,6 +868,7 @@ impl Textarea {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let field = doc.create_element("div");
+        doc.set_attribute(field, "part", "field");
         doc.append(root, field);
 
         // Initial value: the attribute, else the element's text
@@ -954,10 +942,14 @@ impl Textarea {
 
     fn push_line(doc: &mut Document, parent: NodeId, text: &str, placeholder: bool) -> NodeId {
         let span = doc.create_element("span");
-        let color = if placeholder { "#999" } else { "black" };
-        doc.set_attribute(
+        doc.set_attribute(span, "part", "value");
+        let color = if placeholder {
+            "var(--input-placeholder-color, #999)"
+        } else {
+            "var(--input-text-color)"
+        };
+        doc.set_default_style(
             span,
-            "style",
             &format!("display: block; min-height: 19px; white-space: pre-wrap; color: {color};"),
         );
         let t = doc.dom_mut().create_text(text);
@@ -1043,13 +1035,16 @@ impl Textarea {
         }
 
         // Focus ring on the field box.
-        let border_color = if self.focused { "#06c" } else { "#888" };
-        doc.set_attribute(
+        let border_color = if self.focused {
+            "var(--input-focus-border-color, #06c)"
+        } else {
+            "var(--input-border-color, #888)"
+        };
+        doc.set_default_style(
             self.field,
-            "style",
             &format!(
                 "display: block; padding: 6px; border: 1px solid {border_color}; \
-                 border-radius: 4px; background: white; min-height: 60px;"
+                 border-radius: 4px; background: var(--input-background, white); min-height: 60px;"
             ),
         );
 

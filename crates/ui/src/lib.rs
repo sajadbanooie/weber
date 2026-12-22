@@ -542,6 +542,13 @@ impl Document {
         self.doc.attach_shadow_with(host, closed, delegates_focus)
     }
 
+    /// Replace a component's fallback declarations without touching the
+    /// author's style attribute. Stylesheet and inline declarations win.
+    pub fn set_default_style(&mut self, node: NodeId, css: &str) {
+        self.doc.set_default_style(node, css);
+        self.mark_dirty();
+    }
+
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
         let old_value = self
             .doc

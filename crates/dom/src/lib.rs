@@ -66,6 +66,8 @@ fn sync_class_attr(el: &mut ElementData) {
 #[derive(Debug, Default)]
 pub struct Document {
     nodes: Vec<Node>,
+    // Component-owned defaults are separate from author attributes.
+    default_styles: HashMap<NodeId, String>,
     /// id attribute -> node, kept roughly in sync by mutation methods.
     id_index: HashMap<String, NodeId>,
     /// shadow root -> its host element.
@@ -82,6 +84,18 @@ impl Document {
             children: Vec::new(),
         });
         doc
+    }
+
+    pub fn set_default_style(&mut self, node: NodeId, css: &str) {
+        if css.is_empty() {
+            self.default_styles.remove(&node);
+        } else {
+            self.default_styles.insert(node, css.to_owned());
+        }
+    }
+
+    pub fn default_style(&self, node: NodeId) -> Option<&str> {
+        self.default_styles.get(&node).map(String::as_str)
     }
 
     pub fn root(&self) -> NodeId {

@@ -210,12 +210,12 @@ impl Cell {
         Self {
             label: label.into(),
             action: action.into(),
-            style: "background:#edf2f7;".into(),
+            style: "background:var(--popup-item-background, #edf2f7);".into(),
         }
     }
     fn selected(mut self, yes: bool) -> Self {
         if yes {
-            self.style = "background:#195abb;color:white;".into()
+            self.style = "background:var(--popup-selected-background, #195abb);color:var(--popup-selected-color, white);".into()
         }
         self
     }
@@ -415,38 +415,37 @@ impl Dialog {
         let doc = w.document();
         doc.set_attribute(self.node, "data-picker", choice.ty());
         doc.set_attribute(self.node, "aria-label", &format!("Choose {}", choice.ty()));
-        doc.set_attribute(
+        doc.set_default_style(
             self.node,
-            "style",
             &format!(
                 "display:block;position:fixed;z-index:10000;left:{left}px;top:{top}px;\
              width:{width}px;max-height:96vh;overflow:auto;box-sizing:border-box;\
-             padding:12px;border:1px solid #adbacb;border-radius:12px;background:white;\
-             color:#172437;font-size:14px;box-shadow:0 8px 28px #0003;"
+             padding:12px;border:1px solid var(--popup-border-color, #adbacb);\
+             border-radius:var(--popup-radius, 12px);background:var(--popup-background, white);\
+             color:var(--popup-color, #172437);font-size:14px;box-shadow:var(--popup-shadow, 0 8px 28px #0003);"
             ),
         );
         for (i, row) in rows.iter().enumerate() {
             if self.rows.len() == i {
                 let n = doc.create_element("div");
-                doc.append(self.node, n);
                 self.rows.push((n, vec![]));
             }
             let (node, cells) = &mut self.rows[i];
-            doc.set_attribute(
-                *node,
-                "style",
-                &format!("display:flex;gap:4px;height:{height}px;"),
-            );
+            if doc.dom().parent(*node).is_none() {
+                doc.append(self.node, *node);
+            }
+            doc.set_default_style(*node, &format!("display:flex;gap:4px;height:{height}px;"));
             for (j, cell) in row.iter().enumerate() {
                 if cells.len() == j {
                     let n = doc.create_element("div");
-                    doc.append(*node, n);
                     cells.push(n);
                 }
                 let n = cells[j];
-                doc.set_attribute(
+                if doc.dom().parent(n).is_none() {
+                    doc.append(*node, n);
+                }
+                doc.set_default_style(
                     n,
-                    "style",
                     &format!(
                         "display:block;flex:1;min-width:0;height:{}px;line-height:{}px;\
                      border-radius:5px;text-align:center;white-space:nowrap;overflow:hidden;{}",
@@ -479,13 +478,15 @@ impl Dialog {
                 }
             }
             for &n in &cells[row.len()..] {
-                hide(doc, n)
+                if doc.dom().parent(n).is_some() {
+                    doc.remove(n);
+                }
             }
         }
-        for (node, cells) in &self.rows[rows.len()..] {
-            hide(doc, *node);
-            for &n in cells {
-                hide(doc, n)
+        // A broad application display rule must not revive unused pooled rows.
+        for (node, _) in &self.rows[rows.len()..] {
+            if doc.dom().parent(*node).is_some() {
+                doc.remove(*node);
             }
         }
     }
@@ -541,12 +542,6 @@ impl Dialog {
             }
         }
     }
-}
-
-fn hide(doc: &mut ui::Document, node: NodeId) {
-    doc.set_attribute(node, "style", "display:none;");
-    doc.remove_attribute(node, "tabindex");
-    doc.remove_attribute(node, "data-action");
 }
 
 impl Choice {

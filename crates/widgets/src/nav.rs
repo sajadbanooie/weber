@@ -19,14 +19,7 @@ impl Link {
     fn new(host: NodeId, window: &mut Window) -> Self {
         let doc = window.document();
         // Default link affordance; author styles win when present.
-        if doc
-            .dom()
-            .element(host)
-            .and_then(|el| el.attr("style"))
-            .is_none()
-        {
-            doc.set_attribute(host, "style", "color: #0645ad;");
-        }
+        doc.set_default_style(host, "color: #0645ad;");
         Link { host }
     }
 

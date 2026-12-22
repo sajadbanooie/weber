@@ -27,20 +27,18 @@ impl Checkbox {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let row = doc.create_element("div");
-        doc.set_attribute(
-            row,
-            "style",
-            "display: flex; gap: 6px; align-items: center;",
-        );
+        doc.set_default_style(row, "display: flex; gap: 6px; align-items: center;");
         let box_ = doc.create_element("div");
+        doc.set_attribute(box_, "part", "control");
         let mark = doc.dom_mut().create_text("");
         doc.append(box_, mark);
         doc.append(row, box_);
         let track = doc.create_element("div");
+        doc.set_attribute(track, "part", "track");
         let thumb = doc.create_element("div");
-        doc.set_attribute(
+        doc.set_attribute(thumb, "part", "thumb");
+        doc.set_default_style(
             thumb,
-            "style",
             "width:14px; height:14px; border-radius:7px; background:white;",
         );
         doc.append(track, thumb);
@@ -101,9 +99,8 @@ impl Checkbox {
             .attr("switch")
             .is_some();
         let box_display = if is_switch { "none" } else { "block" };
-        doc.set_attribute(
+        doc.set_default_style(
             self.box_,
-            "style",
             &format!(
                 "display:{box_display}; width:14px; height:14px; border:1px solid #888; \
                  border-radius:3px; background:white; text-align:center; \
@@ -118,9 +115,8 @@ impl Checkbox {
             (false, false) => "#626b76",
         };
         let alignment = if checked { "flex-end" } else { "flex-start" };
-        doc.set_attribute(
+        doc.set_default_style(
             self.track,
-            "style",
             &format!(
                 "display:{display}; box-sizing:border-box; width:34px; height:18px; \
                  padding:2px; border-radius:9px; background:{background}; \
@@ -194,15 +190,11 @@ impl Radio {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let row = doc.create_element("div");
-        doc.set_attribute(
-            row,
-            "style",
-            "display: flex; gap: 6px; align-items: center;",
-        );
+        doc.set_default_style(row, "display: flex; gap: 6px; align-items: center;");
         let circle = doc.create_element("div");
-        doc.set_attribute(
+        doc.set_attribute(circle, "part", "control");
+        doc.set_default_style(
             circle,
-            "style",
             "display: block; width: 14px; height: 14px; border: 1px solid #888; \
              border-radius: 7px; background: white; text-align: center; \
              line-height: 12px; font-size: 10px;",
@@ -361,24 +353,18 @@ impl Select {
             doc.set_attribute(host, "tabindex", "0");
         }
         // The popup positions against the host.
-        if doc
-            .dom()
-            .element(host)
-            .and_then(|el| el.attr("style"))
-            .is_none()
-        {
-            doc.set_attribute(host, "style", "position: relative; display: inline-block;");
-        }
+        doc.set_default_style(host, "position: relative; display: inline-block;");
         doc.set_attribute(host, "aria-expanded", "false");
         let root = doc.dom_mut().attach_shadow(host);
         let box_ = doc.create_element("div");
-        doc.set_attribute(
+        doc.set_attribute(box_, "part", "control");
+        doc.set_default_style(
             box_,
-            "style",
             "display: block; border: 1px solid #888; border-radius: 4px; \
-             padding: 3px 8px; background: white; min-width: 80px;",
+             padding: 3px 8px; background: var(--input-background, white); min-width: 80px;",
         );
         let display = doc.create_element("span");
+        doc.set_attribute(display, "part", "value");
         doc.append(box_, display);
         doc.append(root, box_);
         let mut sel = Select {
@@ -467,33 +453,37 @@ impl Select {
         let selected = self.selected_index(window);
         let options = self.options(window);
         let popup = window.document().create_element("div");
+
         let doc = window.document();
         doc.set_attribute(self.host, "aria-expanded", "true");
+        doc.set_attribute(popup, "part", "popup");
         doc.set_attribute(popup, "role", "listbox");
-        doc.set_attribute(
+        doc.set_default_style(
             popup,
-            "style",
             "position: absolute; top: 26px; left: 0; min-width: 100px; \
-             background: white; border: 1px solid #888; border-radius: 4px; \
-             box-shadow: 0 2px 6px rgba(0,0,0,0.2);",
+             background: var(--popup-background, white); color: var(--popup-color, black); \
+             border: 1px solid var(--popup-border-color, #888); border-radius: var(--popup-radius, 4px); \
+             box-shadow: var(--popup-shadow, 0 2px 6px rgba(0,0,0,0.2));",
         );
         self.rows.clear();
         for (index, (_node, label)) in options.iter().enumerate() {
             let row = doc.create_element("div");
-            doc.set_attribute(row, "role", "option");
+            let active = selected == Some(index);
             doc.set_attribute(
                 row,
-                "aria-selected",
-                if selected == Some(index) {
-                    "true"
-                } else {
-                    "false"
-                },
+                "part",
+                if active { "option selected" } else { "option" },
             );
-            doc.set_attribute(
+            doc.set_attribute(row, "role", "option");
+            doc.set_attribute(row, "aria-selected", if active { "true" } else { "false" });
+            doc.set_default_style(
                 row,
-                "style",
-                "padding: 3px 8px; background: white; color: black;",
+                if active {
+                    "padding: 3px 8px; color: var(--popup-selected-color); \
+                     background: var(--popup-selected-background, var(--popup-item-background, transparent));"
+                } else {
+                    "padding: 3px 8px; background: var(--popup-item-background, transparent);"
+                },
             );
             let t = doc.dom_mut().create_text(label.clone());
             doc.append(row, t);

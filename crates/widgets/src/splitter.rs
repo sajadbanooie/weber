@@ -64,6 +64,7 @@ impl Splitter {
         let row = doc.create_element("div");
         let primary = doc.create_element("div");
         let divider = doc.create_element("div");
+        doc.set_attribute(divider, "part", "divider");
         let secondary = doc.create_element("div");
         for (pane, name) in [(primary, "primary"), (secondary, "secondary")] {
             // The clipping wrapper should not add a Tab stop.
@@ -129,12 +130,11 @@ impl Splitter {
         ] {
             doc.set_attribute(self.divider, name, &value);
         }
-        doc.set_attribute(
+        doc.set_default_style(
             self.row,
-            "style",
             &format!("display:flex; flex-direction:{direction}; width:100%; height:100%;"),
         );
-        doc.set_attribute(self.divider, "style", &format!("cursor:{cursor};"));
+        doc.set_default_style(self.divider, &format!("cursor:{cursor};"));
         for (pane, size) in [(self.primary, value), (self.secondary, 100 - value)] {
             let style = if size == 0 {
                 doc.set_attribute(pane, "inert", "");
@@ -143,7 +143,7 @@ impl Splitter {
                 doc.remove_attribute(pane, "inert");
                 format!("flex:{size} 1 0px; min-width:0; min-height:0; overflow:hidden;")
             };
-            doc.set_attribute(pane, "style", &style);
+            doc.set_default_style(pane, &style);
         }
     }
 

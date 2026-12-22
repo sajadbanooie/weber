@@ -1,5 +1,19 @@
 # Widgets
 
+## Styling widgets
+
+Use `Document::set_default_style` for component-owned declarations, including
+those refreshed on state changes. They live separately from DOM attributes.
+Stylo collects custom properties before applying defaults, so resolving a
+fallback cannot overwrite an application declaration. Preserve intentional
+visibility state for closed disclosures and inactive tab panels.
+
+Expose shadow controls with `part`. Stylo matches `::part()` against the
+host's outer stylesheet. Select rows expose `option` and the current row also
+exposes `selected`. Picker dialogs are ordinary light DOM under the body.
+Use `:root` for shared `--popup-*` properties because a dialog does not
+inherit from its triggering input. See `docs/spec-coverage-html.md` for CSS.
+
 ## Switch appearance
 
 Use `<input type="checkbox" switch>` with a label for an on/off switch.

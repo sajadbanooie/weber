@@ -161,3 +161,31 @@ fn date_picker_clears_the_editing_caret_and_compares_extended_years() {
     assert_eq!(value(&mut w), "10000-01-03");
     assert_eq!(w.active_element(), h);
 }
+
+#[test]
+fn picker_author_styles_survive_navigation() {
+    let mut w = Window::from_html(
+        r#"<style>
+        :root { --popup-background: #ff00ff; --popup-color: red; }
+        dialog[data-picker] { color: #00ff00; }
+        dialog [data-action="apply"] { background: #0000ff; }
+    </style><input type=date value=2024-01-30>"#,
+    );
+    widgets::register_all(&mut w);
+    w.set_viewport(720., 520.);
+    w.pump();
+    let host = w.document().query_selector("input").unwrap();
+    click(&mut w, host);
+    for _ in 0..2 {
+        let scene = w.scene();
+        assert!(scene.rects.iter().any(|r| r.color == [1., 0., 1., 1.]));
+        assert!(scene.rects.iter().any(|r| r.color == [0., 0., 1., 1.]));
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.content == "Cancel" && t.color == [0., 1., 0., 1.])
+        );
+        pick(&mut w, "next-month");
+    }
+}

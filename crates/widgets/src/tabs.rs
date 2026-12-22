@@ -59,12 +59,9 @@ impl Tabs {
         }
         let root = doc.dom_mut().attach_shadow(host);
         let headers = doc.create_element("div");
+        doc.set_attribute(headers, "part", "tablist");
         doc.set_attribute(headers, "role", "tablist");
-        doc.set_attribute(
-            headers,
-            "style",
-            "display: flex; border-bottom: 1px solid #bbb;",
-        );
+        doc.set_default_style(headers, "display: flex; border-bottom: 1px solid #bbb;");
         let panels = doc.create_element("div");
         doc.append(root, headers);
         doc.append(root, panels);
@@ -167,12 +164,12 @@ impl Tabs {
         parent.header_nodes.clear();
         for (i, item) in items.iter().enumerate() {
             let h = doc.create_element("div");
+            doc.set_attribute(h, "part", "tab");
             let active = i == selected;
             doc.set_attribute(h, "role", "tab");
             doc.set_attribute(h, "aria-selected", if active { "true" } else { "false" });
-            doc.set_attribute(
+            doc.set_default_style(
                 h,
-                "style",
                 &format!(
                     "padding: 6px 12px; cursor: default; \
                      border-bottom: 2px solid {}; color: {};",
@@ -219,9 +216,7 @@ impl Tabs {
         for (i, &h) in parent.header_nodes.iter().enumerate() {
             let active = i == selected;
             doc.set_attribute(h, "aria-selected", if active { "true" } else { "false" });
-            doc.set_attribute(
-                h,
-                "style",
+            doc.set_default_style(h,
                 &format!(
                     "padding: 6px 12px; cursor: default;                      border-bottom: 2px solid {}; color: {};",
                     if active { "#06c" } else { "transparent" },

@@ -293,11 +293,6 @@ pub struct StyloEngine {
     scoped: std::collections::HashMap<NodeId, Vec<Rule>>,
     /// `::slotted(...)` rules per scope: (compound, declarations).
     scoped_slotted: std::collections::HashMap<NodeId, Vec<(String, Vec<(String, String)>)>>,
-    /// `::part(name)` rules per scope.
-    scoped_part: std::collections::HashMap<NodeId, Vec<(String, Vec<(String, String)>)>>,
-    /// Document-scope `::part(name)` rules (the page is the outer
-    /// scope of top-level components).
-    document_part: Vec<(String, Vec<(String, String)>)>,
     /// Viewport for `@media` evaluation.
     media_size: (f32, f32),
     /// UA dark-mode flag for `prefers-color-scheme`.
@@ -320,10 +315,8 @@ impl StyloEngine {
         static_prefs::set_pref!("layout.css.has-selector.enabled", true);
         // `::slotted(...)` is only valid in shadow-tree styles; drop any
         // document-scope uses so their selectors don't confuse the
-        // parser. `::part(...)` is the reverse: the page is the outer
-        // scope for top-level components, so keep those declarations.
+        // parser. Stylo handles ::part selectors directly.
         let (css, _document_slotted) = style_core::decls::extract_slotted_rules(css);
-        let (css, document_part) = style_core::decls::extract_part_rules(&css);
         let (rules, keyframes_all, font_faces) = parse_rules(&css, 0);
         let mut engine = StyloEngine {
             rules,
@@ -331,8 +324,6 @@ impl StyloEngine {
             keyframes: style_core::KeyframesMap::new(),
             scoped: std::collections::HashMap::new(),
             scoped_slotted: std::collections::HashMap::new(),
-            scoped_part: std::collections::HashMap::new(),
-            document_part,
             media_size: (800.0, 600.0),
             dark_scheme: false,
             has_pseudo: false,
@@ -359,12 +350,7 @@ impl StyloEngine {
                 check(&decl.name);
             }
         }
-        for (_, declarations) in self
-            .document_part
-            .iter()
-            .chain(self.scoped_part.values().flatten())
-            .chain(self.scoped_slotted.values().flatten())
-        {
+        for (_, declarations) in self.scoped_slotted.values().flatten() {
             for (name, _) in declarations {
                 check(name);
             }
@@ -511,7 +497,8 @@ impl<'a> Element for El<'a> {
     }
 
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        let root = style_core::scope_of(self.doc, self.node)?;
+        El::new(self.doc, self.doc.shadow_host(root)?, self.state)
     }
 
     fn prev_sibling_element(&self) -> Option<Self> {
@@ -660,8 +647,8 @@ impl<'a> Element for El<'a> {
         None
     }
 
-    fn is_part(&self, _name: &style::values::AtomIdent) -> bool {
-        false
+    fn is_part(&self, name: &style::values::AtomIdent) -> bool {
+        style_core::decls::matches_part(self.doc, self.node, &name.0)
     }
 
     fn is_empty(&self) -> bool {
@@ -711,10 +698,6 @@ impl StyleEngine for StyloEngine {
         if !slotted.is_empty() {
             self.scoped_slotted.insert(scope, slotted);
         }
-        let (cleaned, parts) = style_core::decls::extract_part_rules(&cleaned);
-        if !parts.is_empty() {
-            self.scoped_part.insert(scope, parts);
-        }
         let start = self.rules.len() as usize + self.scoped.values().map(Vec::len).sum::<usize>();
         let (rules, kf, faces) = parse_rules(&cleaned, start);
         self.font_faces.extend(faces);
@@ -738,8 +721,6 @@ impl StyleEngine for StyloEngine {
 
         // Tree-order walk (document + every shadow tree) gives
         // correct inheritance: parents compute before children.
-        // Document styles match shadow content too — scoped
-        // stylesheets per component are a documented gap.
         let mut roots = doc.tree_roots();
         roots.reverse();
         let mut stack: Vec<NodeId> = roots;
@@ -801,81 +782,93 @@ impl StyleEngine for StyloEngine {
                 None => &self.rules,
                 Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
             };
-            for rule in rules {
-                if rule
-                    .media
-                    .as_ref()
-                    .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
-                    || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
-                {
-                    continue;
+            // Match ::part in the host's scope, retaining Stylo's selector
+            // specificity, state, conditional rules and shorthand expansion.
+            let outer = if el.element().attr("part").is_some() {
+                el.containing_shadow_host()
+            } else {
+                None
+            };
+            let outer_rules = outer.map(|host| match style_core::scope_of(doc, host.node) {
+                Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
+                None => &self.rules,
+            });
+            for (part, sheet) in [
+                (false, rules),
+                (true, outer_rules.map_or(&[][..], Vec::as_slice)),
+            ] {
+                let start = matched.len();
+                for rule in sheet {
+                    if rule.selector.is_part() != part
+                        || rule
+                            .media
+                            .as_ref()
+                            .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
+                        || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
+                    {
+                        continue;
+                    }
+                    let matches = |ctx: &mut MatchingContext<SelectorImpl>| {
+                        matches_selector(&rule.selector, 0, None, el, ctx)
+                    };
+                    let matched_selector = if part {
+                        context.with_shadow_host(outer, matches)
+                    } else {
+                        matches(&mut context)
+                    };
+                    if matched_selector {
+                        for decl in &rule.decls {
+                            matched.push((rule.specificity, rule.order, decl));
+                        }
+                    }
                 }
-                if matches_selector(&rule.selector, 0, None, el, &mut context) {
-                    for decl in &rule.decls {
-                        matched.push((rule.specificity, rule.order, decl));
+                matched[start..].sort_by_key(|&(spec, order, _)| (spec, order));
+            }
+            let mut slotted_decls = Vec::new();
+            if let Some(sr) = doc.parent(node).and_then(|host| doc.shadow_root(host))
+                && let Some(slotted) = self.scoped_slotted.get(&sr)
+            {
+                for (compound, decls) in slotted {
+                    if style_core::decls::matches_compound(doc, node, compound) {
+                        slotted_decls.extend(decls);
                     }
                 }
             }
+            let defaults = doc
+                .default_style(node)
+                .map(parse_declarations)
+                .unwrap_or_default();
+            let inline = doc
+                .element(node)
+                .and_then(|el| el.attr("style"))
+                .map(parse_declarations)
+                .unwrap_or_default();
 
-            // `::part(...)`: outer-scope rule matching a `part=` name
-            // on an element inside a shadow tree.
-            if let Some(scope) = style_core::scope_of(doc, node) {
-                // find the outer scope: the shadow root's parent scope
-                if let Some(host) = doc.shadow_host(scope) {
-                    let outer = style_core::scope_of(doc, host);
-                    let key = outer.unwrap_or(doc.root());
-                    let key2 = scope; // shadow root itself is where shadow-side ::part lives
-                    for &k in [key, key2, scope].iter() {
-                        if let Some(parts) = self.scoped_part.get(&k) {
-                            for (name, decls) in parts {
-                                if style_core::decls::matches_part(doc, node, name) {
-                                    apply_declarations(&mut style, decls);
-                                }
-                            }
-                        }
-                    }
-                    // The document is the outer scope for top-level
-                    // components: page-level `host::part(name)` rules.
-                    if outer.is_none() {
-                        for (name, decls) in &self.document_part {
-                            if style_core::decls::matches_part(doc, node, name) {
-                                apply_declarations(&mut style, decls);
-                            }
-                        }
-                    }
+            // Collect variables first so each var() resolves at its original
+            // cascade position. A fallback must never replay over author CSS.
+            let custom = |important| {
+                matched.iter().filter_map(move |(_, _, d)| {
+                    (d.important == important && d.name.starts_with("--"))
+                        .then_some((&d.name, &d.value))
+                })
+            };
+            for (name, value) in defaults
+                .iter()
+                .map(|(n, v)| (n, v))
+                .chain(custom(false))
+                .chain(
+                    slotted_decls
+                        .iter()
+                        .copied()
+                        .chain(&inline)
+                        .map(|(n, v)| (n, v)),
+                )
+                .chain(custom(true))
+            {
+                if name.starts_with("--") {
+                    style.custom.insert(name.clone(), value.clone());
                 }
             }
-            // `::slotted(...)`: shadow-side hook for the host's
-            // direct light children (light tree — keyed by the
-            // parent's shadow root). After scoped rules, before
-            // inline.
-            if let Some(host) = doc.parent(node) {
-                if let Some(sr) = doc.shadow_root(host) {
-                    if let Some(slotted) = self.scoped_slotted.get(&sr) {
-                        for (compound, decls) in slotted {
-                            if style_core::decls::matches_compound(doc, node, compound) {
-                                apply_declarations(&mut style, decls);
-                            }
-                        }
-                    }
-                }
-            }
-            // Cascade: normal declarations by (specificity, order),
-            // then inline style (author-normal, highest precedence),
-            // then !important (inline !important unsupported).
-            matched.sort_by_key(|&(spec, order, _)| (spec, order));
-            apply_sorted(&mut style, &matched, false);
-            if let Some(inline) = doc.element(node).and_then(|el| el.attr("style")) {
-                let inline_decls = parse_declarations(inline);
-                apply_declarations(&mut style, &inline_decls);
-            }
-            apply_sorted(&mut style, &matched, true);
-
-            // css-variables: resolve after the full cascade (custom
-            // properties resolve against their final values, so the
-            // pass runs last). First substitute inside the custom
-            // properties themselves, then re-apply the declarations
-            // that referenced them — in cascade order.
             if style.custom.values().any(|v| v.contains("var(")) {
                 let lookups = style.custom.clone();
                 for v in style.custom.values_mut() {
@@ -884,33 +877,19 @@ impl StyleEngine for StyloEngine {
                     }
                 }
             }
-            let var_decls: Vec<(String, String)> = matched
-                .iter()
-                .filter(|(_, _, d)| d.value.contains("var("))
-                .filter_map(|(_, _, d)| {
-                    style_core::decls::substitute_vars(&d.value, &style.custom)
-                        .map(|v| (d.name.clone(), v))
-                })
-                .collect();
-            apply_declarations(&mut style, &var_decls);
-            // Inline style can use var() too.
-            if let Some(inline) = doc.element(node).and_then(|el| el.attr("style")) {
-                if inline.contains("var(") {
-                    let resolved: Vec<(String, String)> = parse_declarations(inline)
-                        .into_iter()
-                        .filter_map(|(n, v)| {
-                            style_core::decls::substitute_vars(&v, &style.custom).map(|v| (n, v))
-                        })
-                        .collect();
-                    apply_declarations(&mut style, &resolved);
-                }
+            for decl in &defaults {
+                apply_resolved(&mut style, decl);
             }
+            apply_sorted(&mut style, &matched, false);
+            for decl in slotted_decls.into_iter().chain(&inline) {
+                apply_resolved(&mut style, decl);
+            }
+            apply_sorted(&mut style, &matched, true);
 
             // Pseudo-elements: `::before`/`::after` styles inherit
             // from the host's computed style; their rules match
             // against the pseudo-element parameter (inline styles do
-            // NOT apply to pseudos, per css-pseudo-4; var() in pseudo
-            // declarations is a v1 gap).
+            // NOT apply to pseudos, per css-pseudo-4).
             if self.has_pseudo {
                 for (kind, pseudo_arg) in [
                     (0u8, style::selector_parser::PseudoElement::Before),
@@ -986,10 +965,23 @@ fn resolve_border_widths(style: &mut ComputedStyle) {
     }
 }
 
+fn apply_resolved(style: &mut ComputedStyle, decl: &(String, String)) {
+    if decl.0.starts_with("--") {
+        return;
+    }
+    if decl.1.contains("var(") {
+        if let Some(value) = style_core::decls::substitute_vars(&decl.1, &style.custom) {
+            apply_declarations(style, &[(decl.0.clone(), value)]);
+        }
+    } else {
+        apply_declarations(style, std::slice::from_ref(decl));
+    }
+}
+
 fn apply_sorted(style: &mut ComputedStyle, matched: &[(u32, usize, &Decl)], important: bool) {
     for (_, _, decl) in matched.iter().filter(|(_, _, d)| d.important == important) {
         if !apply_typed(style, &decl.typed) {
-            apply_declarations(style, &[(decl.name.clone(), decl.value.clone())]);
+            apply_resolved(style, &(decl.name.clone(), decl.value.clone()));
         }
     }
 }

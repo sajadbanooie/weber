@@ -72,3 +72,65 @@ fn supports_blocks_filter_by_property_support() {
         "not-block applies"
     );
 }
+
+#[test]
+fn widget_variables_resolve_before_author_and_inline_overrides() {
+    use style_core::Color;
+    let mut doc = dom::Document::new();
+    let node = doc.create_element("a");
+    doc.append_child(doc.root(), node);
+    doc.set_default_style(
+        node,
+        "color:var(--ink, red);background:var(--surface, red);",
+    );
+    doc.set_attribute(node, "style", "color:blue;");
+    let engine = style_stylo::StyloEngine::new("a { --surface:#00ff00; color:var(--ink, red); }");
+    let styles = engine.compute_styles(&doc);
+    let style = styles.get(node).unwrap();
+    assert_eq!(style.color, Color::rgb(0, 0, 255));
+    assert_eq!(style.background, Color::rgb(0, 255, 0));
+    let engine = style_stylo::StyloEngine::new(
+        "* { background:blue; color:var(--ink, #00ff00) !important; }",
+    );
+    let styles = engine.compute_styles(&doc);
+    let style = styles.get(node).unwrap();
+    assert_eq!(style.background, Color::rgb(0, 0, 255));
+    assert_eq!(style.color, Color::rgb(0, 255, 0));
+}
+
+#[test]
+fn nested_popup_parts_follow_host_scope_specificity_and_hover() {
+    use style_core::{Color, StyleState};
+    let mut doc = dom::Document::new();
+    let panel = doc.create_element("app-panel");
+    doc.append_child(doc.root(), panel);
+    let outer = doc.attach_shadow(panel);
+    let select = doc.create_element("select");
+    doc.set_attribute(select, "class", "themed");
+    doc.append_child(outer, select);
+    let inner = doc.attach_shadow(select);
+    let row = doc.create_element("div");
+    doc.set_attribute(row, "part", "option");
+    doc.append_child(inner, row);
+    let mut engine = style_stylo::StyloEngine::new("select::part(option) { background: red; }");
+    engine.set_scoped_styles(
+        outer,
+        "
+        select.themed::part(option):hover { color: var(--highlight); }
+        select { --highlight: #00ff00; }
+        select::part(option) { color: blue; }
+    ",
+    );
+    engine.set_scoped_styles(inner, "div { color: red; }");
+    let styles = engine.compute_styles(&doc);
+    assert_eq!(styles.get(row).unwrap().color, Color::rgb(0, 0, 255));
+    assert_ne!(styles.get(row).unwrap().background, Color::rgb(255, 0, 0));
+    let styles = engine.compute_styles_with(
+        &doc,
+        &StyleState {
+            hovered: Some(row),
+            ..Default::default()
+        },
+    );
+    assert_eq!(styles.get(row).unwrap().color, Color::rgb(0, 255, 0));
+}

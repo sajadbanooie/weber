@@ -113,3 +113,26 @@ fn enter_on_focused_link_activates() {
     window.pump();
     assert_eq!(navigations.borrow().len(), 1, "Enter activates");
 }
+
+#[test]
+fn link_defaults_yield_to_stylesheets_and_inline_color() {
+    let mut window = Window::from_html(
+        r#"<style>a { color: #ff0000; }</style>
+        <a href="x">styled</a><a href="y" style="color:#00ff00">inline</a>"#,
+    );
+    widgets::register_link(&mut window);
+    window.pump();
+    let scene = window.scene();
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.content == "styled" && t.color == [1., 0., 0., 1.])
+    );
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.content == "inline" && t.color == [0., 1., 0., 1.])
+    );
+}

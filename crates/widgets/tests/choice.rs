@@ -368,3 +368,37 @@ fn select_popup_clicks_do_not_fall_through_to_content_below() {
         .and_then(|el| el.attr("value"));
     assert_eq!(value, Some("green"), "the row was chosen");
 }
+
+#[test]
+fn popup_uses_shared_theme_and_host_scoped_parts() {
+    let mut window = fixture(
+        r#"<style>
+        :root { --popup-background: #ff00ff; --popup-color: #00ff00; --accent: #0000ff; }
+        select#s::part(selected) { color: var(--accent); }
+        select#other::part(option) { color: red; }
+        select::part(control) { background: #00ffff; }
+    </style>
+    <select id="s" style="font-size: 15px"><option>one</option><option>two</option></select>"#,
+    );
+    let host = window.document().by_id("s").unwrap();
+    click(&mut window, host);
+    let scene = window.scene();
+    assert!(scene.rects.iter().any(|r| r.color == [1., 0., 1., 1.]));
+    assert!(scene.rects.iter().any(|r| r.color == [0., 1., 1., 1.]));
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.content == "one" && t.color == [0., 0., 1., 1.])
+    );
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.content == "two" && t.color == [0., 1., 0., 1.])
+    );
+    assert_eq!(
+        window.document().dom().element(host).unwrap().attr("style"),
+        Some("font-size: 15px")
+    );
+}

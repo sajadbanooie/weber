@@ -35,17 +35,18 @@ impl Range {
     pub fn new(host: NodeId, window: &mut Window) -> Self {
         let track = mount(window, host);
         let doc = window.document();
-        doc.set_attribute(
+        doc.set_attribute(track, "part", "track");
+        doc.set_default_style(
             track,
-            "style",
             "display:block; width:100%; min-width:100px; height:6px; margin:10px 0; \
              background:#bbb; border-radius:3px;",
         );
         let fill = doc.create_element("div");
+        doc.set_attribute(fill, "part", "fill");
         let thumb = doc.create_element("div");
-        doc.set_attribute(
+        doc.set_attribute(thumb, "part", "thumb");
+        doc.set_default_style(
             thumb,
-            "style",
             "position:absolute; right:-7px; top:-4px; width:14px; height:14px; \
              border-radius:7px; background:#06c;",
         );
@@ -77,9 +78,8 @@ impl Range {
             0.
         };
         doc.set_attribute(self.host, "value", &value);
-        doc.set_attribute(
+        doc.set_default_style(
             self.fill,
-            "style",
             &format!(
                 "display:block; position:relative; width:{percent}%; height:6px; \
                       background:#06c; border-radius:3px;"
@@ -169,9 +169,9 @@ impl FileInput {
     pub fn new(host: NodeId, w: &mut Window) -> Self {
         let row = mount(w, host);
         let doc = w.document();
-        doc.set_attribute(
+        doc.set_attribute(row, "part", "field");
+        doc.set_default_style(
             row,
-            "style",
             "display:block; padding:6px; border:1px solid #888; border-radius:4px; \
              background:#eee; color:black;",
         );

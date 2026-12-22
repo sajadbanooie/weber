@@ -213,6 +213,34 @@ click/keyboard selection, `value` + `Input` events). The style engine
 matches state pseudo-classes — `:hover`/`:focus`/`:active`/`:disabled`/
 `:enabled`/`:checked`.
 
+**Widget styling.** Application rules override widget defaults property by
+property. Use `::part()` for shadow controls. A select exposes `control`,
+`value`, `popup`, `option` and `selected`. Text fields expose `field` and
+`value`. Checkboxes and radios expose `control`, switches expose `track`
+and `thumb`, and ranges also expose `fill`. Other parts include `field`
+on file inputs, `field` and `legend` on fieldsets, `tablist` and `tab`
+on tabs, and `divider` on splitters.
+
+Set shared popup properties on `:root` so they reach both select menus
+and the date, color and file dialogs mounted under the document body.
+The dialogs also accept ordinary selectors such as `dialog[data-picker]`
+and `dialog[data-picker] [data-action="apply"]`.
+
+```css
+:root {
+  --popup-background: #172437;
+  --popup-color: #ffffff;
+  --popup-border-color: #526580;
+  --popup-radius: 8px;
+  --popup-shadow: 0 4px 12px #0003;
+  --popup-item-background: #263850;
+  --popup-selected-background: #195abb;
+  --popup-selected-color: #ffffff;
+}
+select::part(option):hover { background: #355479; }
+input::part(field) { border-radius: 6px; }
+```
+
 `<ui-splitter>` resizes two slotted panes with pointer dragging or
 keyboard commands on a focusable separator. It supports both divider
 orientations and exposes its value and limits to desktop accessibility.
@@ -247,7 +275,7 @@ custom properties on the host or an ancestor.
 | `--input-background` | Field background color | `white` |
 | `--input-border-color` | Unfocused field border | `#888` |
 | `--input-focus-border-color` | Focused field border | `#06c` |
-| `--input-text-color` | Entered text color | `black` |
+| `--input-text-color` | Entered text color | Inherited |
 | `--input-placeholder-color` | Placeholder and typed input hint color | `#999` |
 | `--input-caret-color` | Insertion caret color | Dark gray |
 
