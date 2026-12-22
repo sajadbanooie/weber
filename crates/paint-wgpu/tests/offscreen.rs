@@ -1223,3 +1223,71 @@ fn square_boxes_cover_every_pixel_including_corners() {
         }
     }
 }
+
+fn png_row(pixels: &[u8]) -> std::sync::Arc<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            pixels,
+            (pixels.len() / 4) as u32,
+            1,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    bytes.into()
+}
+
+#[test]
+fn scaling_ignores_rgb_of_transparent_texels() {
+    let mut scene = Scene::new();
+    scene.push_rect(RectItem::filled(0., 0., 9., 9., color_u8(0, 0, 0, 255)));
+    let bytes = png_row(&[255, 0, 0, 255, 0, 0, 255, 0]);
+    scene.push_image(paint::ImageItem::plain(0., 0., 9., 9., bytes));
+    let mut backend = WgpuBackend::new_headless(9, 9);
+    backend.present(&scene);
+    let pixels = backend.read_pixels();
+    // Halfway between opaque red and transparent blue over black.
+    let center = &pixels[40 * 4..41 * 4];
+    assert!(
+        center[0].abs_diff(128) <= 1 && center[1..] == [0, 0, 255],
+        "{center:?}"
+    );
+}
+
+#[test]
+fn rounded_white_image_stays_white_over_white() {
+    let mut scene = Scene::new();
+    scene.push_rect(RectItem::filled(
+        0.,
+        0.,
+        16.,
+        16.,
+        color_u8(255, 255, 255, 255),
+    ));
+    let mut image = paint::ImageItem::plain(0., 0., 16., 16., png_row(&[255; 4]));
+    image.radius = [8.; 4];
+    scene.push_image(image);
+    let mut backend = WgpuBackend::new_headless(16, 16);
+    backend.present(&scene);
+    let pixels = backend.read_pixels();
+    assert!(pixels.iter().all(|&channel| channel >= 254));
+}
+
+#[test]
+fn fractional_square_image_has_no_edge_fade() {
+    let mut scene = Scene::new();
+    scene.push_rect(RectItem::filled(0., 0., 8., 8., color_u8(0, 0, 0, 255)));
+    scene.push_image(paint::ImageItem::plain(
+        0.25,
+        0.25,
+        7.,
+        7.,
+        png_row(&[255; 4]),
+    ));
+    let mut backend = WgpuBackend::new_headless(8, 8);
+    backend.present(&scene);
+    let pixels = backend.read_pixels();
+    assert_eq!(&pixels[..4], &[255; 4]);
+    assert_eq!(&pixels[7 * 4..8 * 4], &[0, 0, 0, 255]);
+}

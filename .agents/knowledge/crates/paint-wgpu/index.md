@@ -15,6 +15,12 @@ the values again, turning gray 128 into approximately 188.
 The GPU test `css_colors_survive_both_surface_encodings` checks opaque
 colors and alpha blending on both texture formats.
 
+Images and rasterized gradients share `rgba_texture`, which premultiplies
+encoded RGB by alpha before linear sampling. This prevents transparent
+texels from bleeding color into scaled edges. `fs_image` restores straight
+RGB before CSS filters and applies rounded coverage only to alpha because
+the pipeline uses `ALPHA_BLENDING`. Square image edges rely on quad coverage.
+
 ## Square corners
 
 For unblurred square corners, `fs_rect` uses the rasterized quad for outer

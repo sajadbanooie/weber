@@ -401,19 +401,25 @@ fn fs_text(in: VOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_image(in: VOut) -> @location(0) vec4f {
-    let c = textureSample(src_tex, src_sampler, in.local / in.size);
+    // Interpolate premultiplied texels, then restore straight RGB for
+    // CSS filters and the pipeline's source-alpha blend.
+    let sample_color = textureSample(src_tex, src_sampler, in.local / in.size);
+    let c = vec4f(sample_color.rgb / max(sample_color.a, 1e-8), sample_color.a);
     // Rounded-rectangle mask (border-radius) + element opacity.
     let half = in.size * 0.5;
     let p = in.local - half;
     let r = min(corner_radius(p, in.radius), min(half.x, half.y));
     let d = sd_rounded_box(p, half, r);
-    let cov = 1.0 - smoothstep(-0.5, 0.5, d);
+    // The quad already clips square edges. Keep the rounded transition
+    // one device pixel wide under DPI scaling and transforms.
+    let aa = max(0.5 * fwidth(d), 0.0001);
+    let cov = select(1.0, 1.0 - smoothstep(-aa, aa, d), r > 0.0);
     // Apply CSS filter color matrix to the image color.
     let f = apply_filter_matrix(
         vec4f(c.rgb * in.color.rgb, c.a * in.color.a),
         in.filter_m0, in.filter_m1, in.filter_m2, in.filter_m3, in.filter_t,
     );
-    return vec4f(f.rgb * cov, f.a * cov);
+    return vec4f(f.rgb, f.a * cov);
 }
 "#;
 
@@ -1127,7 +1133,7 @@ impl WgpuBackend {
         let key = gradient_key(g);
         if !self.gradient_renderer().cache.contains_key(&key) {
             let entry = render_gradient_texture(g).map(|(w, h, data)| {
-                let (_texture, view) = self.rgba_texture(w, h, &data);
+                let (_texture, view) = self.rgba_texture(w, h, data);
                 let bind_group = self.textured_bind_group(&view, &self.textured_layout());
                 ImageTexture { bind_group }
             });
@@ -1186,12 +1192,12 @@ impl WgpuBackend {
         if !self.image_renderer().cache.contains_key(&key) {
             let decoded = image::load_from_memory(bytes)
                 .ok()
-                .map(|img| img.to_rgba8());
+                .map(|img| img.into_rgba8());
             let entry = decoded
                 .filter(|img| img.width() > 0 && img.height() > 0)
                 .map(|img| {
                     let (w, h) = (img.width(), img.height());
-                    let (_texture, view) = self.rgba_texture(w, h, img.as_raw());
+                    let (_texture, view) = self.rgba_texture(w, h, img.into_raw());
                     let bind_group = self.textured_bind_group(&view, &self.textured_layout());
                     ImageTexture { bind_group }
                 });
@@ -1271,8 +1277,21 @@ impl WgpuBackend {
         (texture, view)
     }
 
-    /// RGBA texture (images). Row pitch padded to 256 bytes.
-    fn rgba_texture(&self, w: u32, h: u32, data: &[u8]) -> (wgpu::Texture, wgpu::TextureView) {
+    /// Premultiply images and rasterized gradients once before linear sampling.
+    fn rgba_texture(
+        &self,
+        w: u32,
+        h: u32,
+        mut data: Vec<u8>,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        for pixel in data.chunks_exact_mut(4) {
+            let alpha = u16::from(pixel[3]);
+            if alpha != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+                }
+            }
+        }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rgba-texture"),
             size: wgpu::Extent3d {
@@ -1287,13 +1306,7 @@ impl WgpuBackend {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let row_bytes = w * 4;
-        let pitch = (row_bytes + 255) & !255;
-        let mut padded = vec![0u8; (pitch * h) as usize];
-        for row in 0..h as usize {
-            padded[row * pitch as usize..row * pitch as usize + row_bytes as usize]
-                .copy_from_slice(&data[row * row_bytes as usize..(row + 1) * row_bytes as usize]);
-        }
+        // Queue writes accept tightly packed rows, including odd widths.
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -1301,10 +1314,10 @@ impl WgpuBackend {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &padded,
+            &data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(pitch),
+                bytes_per_row: Some(w * 4),
                 rows_per_image: None,
             },
             wgpu::Extent3d {
