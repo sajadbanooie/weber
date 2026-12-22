@@ -81,3 +81,42 @@ fn auto_width_buttons_fit_their_labels_and_padding() {
         "expected four times the content width, got buttons {short} and {long}"
     );
 }
+
+#[test]
+fn button_svg_aligns_with_label_unless_baseline_is_requested() {
+    let pixels = render(
+        r#"<style>
+          body { margin: 0; background: white }
+          button { height: 40px; font-size: 20px; color: black;
+                   background: white; border: 0; padding: 0 }
+          #baseline { vertical-align: baseline }
+        </style>
+        <button><svg width="24" height="24"><rect width="24" height="24" fill="red"/></svg>xxx</button>
+        <button><svg id="baseline" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>xxx</button>"#,
+    );
+
+    // Lowercase x has no ascenders or descenders. Its ink approximates
+    // the x-height used by vertical-align: middle.
+    let bounds = |row: &[u8], icon: bool| {
+        let mut ys = row
+            .chunks_exact(4)
+            .enumerate()
+            .filter_map(|(i, p)| (p[1] < 100 && (p[0] > 128) == icon).then_some(i / WIDTH));
+        let top = ys.next().expect("missing SVG or label");
+        (top, ys.next_back().unwrap_or(top))
+    };
+    let (default, baseline) = pixels.split_at(40 * WIDTH * 4);
+    let (top, bottom) = bounds(default, true);
+    let (first, last) = bounds(default, false);
+    assert_eq!(bottom - top + 1, 24);
+    assert!(
+        (top + bottom).abs_diff(first + last) <= 6,
+        "icon {top}..{bottom} and label {first}..{last} centers differ by more than 3px"
+    );
+    let (_, bottom) = bounds(baseline, true);
+    let (_, last) = bounds(baseline, false);
+    assert!(
+        bottom.abs_diff(last) <= 2,
+        "baseline override: icon bottom {bottom}, label bottom {last}"
+    );
+}

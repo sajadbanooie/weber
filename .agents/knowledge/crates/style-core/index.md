@@ -17,6 +17,12 @@ Key public surface (`src/lib.rs`):
   (paint-only changes can reuse the cached layout; see
   `../../architecture/dirty-model.md`).
 
+## Button icons
+
+`apply_ua_style` gives direct `button > svg` children `vertical-align: middle`
+so inline icons align with the label’s x-height. Author CSS can override
+this default. Flex buttons use flex alignment for their items.
+
 ## Dialog styling
 
 `apply_ua_style` supplies the default fixed position, size, background,

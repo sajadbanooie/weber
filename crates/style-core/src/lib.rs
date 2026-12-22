@@ -305,6 +305,17 @@ pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
             }
             "canvas" | "svg" | "iframe" => {
                 style.display = Display::Inline;
+                // Center button icons on the label's x-height instead of
+                // resting the bottom of the SVG on the text baseline.
+                if el.tag == "svg"
+                    && doc
+                        .parent(node)
+                        .and_then(|p| doc.element(p))
+                        .is_some_and(|p| p.tag == "button")
+                {
+                    style.alignment_baseline = VerticalAlign::Middle;
+                    style.vertical_align = VerticalAlign::Middle;
+                }
             }
             "b" | "strong" => {
                 style.display = Display::Inline;
