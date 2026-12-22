@@ -1567,9 +1567,9 @@ impl Document {
     /// children first, text runs resolving to their parent element.
     /// Component retargeting happens in `Window`.
     pub fn hit_test(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<NodeId> {
-        let layout: LayoutBox = self.layout_tree(viewport).clone();
-        let doc: &dom::Document = &self.doc;
-        hit_node(&layout, &self.visual_styles(), point, doc)
+        self.relayout_if_needed(viewport);
+        let layout = self.layout.as_ref()?;
+        hit_node(layout, &self.visual_styles(), point, &self.doc)
     }
 
     fn visual_styles(&self) -> VisualStyles<'_> {

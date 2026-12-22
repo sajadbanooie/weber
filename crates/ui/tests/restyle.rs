@@ -34,7 +34,11 @@ impl StyleEngine for CountingEngine {
 }
 
 fn mouse_move(target: Option<ui::dom::NodeId>, x: f32, y: f32) -> Event {
-    Event::MouseMove(ui::MouseData {
+    Event::MouseMove(mouse_data(target, x, y))
+}
+
+fn mouse_data(target: Option<ui::dom::NodeId>, x: f32, y: f32) -> ui::MouseData {
+    ui::MouseData {
         target,
         x,
         y,
@@ -43,7 +47,7 @@ fn mouse_move(target: Option<ui::dom::NodeId>, x: f32, y: f32) -> Event {
         modifiers: ui::Modifiers::NONE,
         detail: 0,
         related_target: None,
-    })
+    }
 }
 
 #[test]
@@ -396,4 +400,57 @@ fn sizing_matches_css_for_wrapping_constraints_and_siblings() {
         w.layout_override(pane).clear();
         assert_eq!(snapshot(&mut w), original);
     }
+}
+
+#[test]
+fn input_turns_share_one_layout_and_scene_until_a_read() {
+    let mut w = Window::from_html(
+        "<style>body{margin:0} #pane{background:red;width:20px;height:40px}</style><div id=pane></div>",
+    );
+    let pane = w.document().by_id("pane").unwrap();
+    w.pump();
+    w.dispatch(mouse_move(Some(pane), 1., 10.));
+    w.pump();
+    w.scene();
+    let layouts = w.document().relayout_count();
+    let builds = w.document().scene_build_count();
+    let moves = Rc::new(Cell::new(0));
+    let seen = moves.clone();
+    w.add_event_listener(pane, move |w, ev| match &ev.event {
+        Event::MouseMove(d) => {
+            seen.set(seen.get() + 1);
+            w.layout_override(pane).width_px(d.x);
+        }
+        Event::MouseUp(_) => w.layout_override(pane).clear(),
+        _ => {}
+    });
+
+    for i in 1..=100 {
+        w.dispatch(mouse_move(Some(pane), i as f32, 10.));
+        w.pump();
+        assert_eq!(moves.get(), i);
+    }
+    assert_eq!(w.document().relayout_count(), layouts);
+    assert_eq!(w.document().scene_build_count(), builds);
+    assert!(w.scene().rects.iter().any(|r| r.width == 100.));
+    w.scene();
+    assert_eq!(w.document().relayout_count(), layouts + 1);
+    assert_eq!(w.document().scene_build_count(), builds + 1);
+
+    for i in 1..=100 {
+        w.dispatch(mouse_move(Some(pane), i as f32, 10.));
+        w.pump();
+        if i == 50 {
+            assert_eq!(w.hit_test((49., 10.)), Some(pane));
+            assert_ne!(w.hit_test((51., 10.)), Some(pane));
+            assert_eq!(w.document().relayout_count(), layouts + 2);
+            assert_eq!(w.document().scene_build_count(), builds + 1);
+        }
+    }
+    w.dispatch(Event::MouseUp(mouse_data(Some(pane), 100., 10.)));
+    w.pump();
+    assert!(w.scene().rects.iter().any(|r| r.width == 20.));
+    assert_ne!(w.hit_test((49., 10.)), Some(pane));
+    assert_eq!(w.document().relayout_count(), layouts + 3);
+    assert_eq!(w.document().scene_build_count(), builds + 2);
 }

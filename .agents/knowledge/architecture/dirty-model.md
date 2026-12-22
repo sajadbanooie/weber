@@ -17,6 +17,21 @@ mark_repaint  → scene rebuild only (no layout, no restyle)
 Pending style and geometry changes can coexist. Each layout consumes the
 pending sizing changes, including when a restyle also changes geometry.
 
+## Rendering within a frame
+
+Each input turn dispatches events and pumps tasks synchronously. Visual and
+sizing writes replace the current values immediately, so clearing a preview
+on release leaves no queued move to replay. A layout read or hit test flushes
+pending geometry and leaves scene construction for the next scene read.
+Platform pointer targeting can itself require a hit test between moves.
+Compare `Document::relayout_count()` and `scene_build_count()` to distinguish
+these costs. See `crates/ui/tests/restyle.rs`.
+
+The desktop shell keeps one redraw request outstanding across input, timer
+and accessibility turns. It resets that flag when redraw starts so animations
+can request the following frame. IME focus and composition follow input
+synchronously. The shell positions the IME cursor using the rendered layout.
+
 ## Tier Details
 
 ### 1. `mark_dirty` — Full Relayout + Restyle

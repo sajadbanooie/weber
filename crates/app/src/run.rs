@@ -92,12 +92,31 @@ impl RunConfig {
     }
 }
 
+#[derive(Default)]
+struct Redraw {
+    pending: bool,
+}
+
+impl Redraw {
+    fn request(&mut self, notify: impl FnOnce()) {
+        if !self.pending {
+            self.pending = true;
+            notify();
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.pending = false;
+    }
+}
+
 struct Shell {
     window: Window,
     window_handle: Option<Arc<WinitWindow>>,
     backend: Option<WgpuBackend>,
     mapper: ui::winit::WinitMapper,
     ime_target: Option<ui::NodeId>,
+    redraw: Redraw,
     accessibility: Option<Adapter>,
     accessibility_active: bool,
     accessibility_tree: Option<TreeUpdate>,
@@ -121,10 +140,18 @@ impl Shell {
         for ev in events {
             self.window.dispatch(ev);
         }
+        self.finish_turn();
+    }
+
+    fn finish_turn(&mut self) {
         self.window.pump();
         self.sync_ime();
-        if let Some(w) = &self.window_handle {
-            w.request_redraw();
+        self.schedule_redraw();
+    }
+
+    fn schedule_redraw(&mut self) {
+        if let Some(handle) = &self.window_handle {
+            self.redraw.request(|| handle.request_redraw());
         }
     }
 
@@ -167,7 +194,12 @@ impl Shell {
                 handle.set_ime_allowed(true);
             }
         }
-        if editable {
+    }
+
+    // Keep composition and focus synchronous. Reading the caret geometry
+    // after each input task would force pending sizing writes through layout.
+    fn position_ime(&mut self) {
+        if let (Some(handle), Some(target)) = (&self.window_handle, self.ime_target) {
             let viewport = self.window.viewport();
             let document = self.window.document();
             let caret = document.caret().map(|(point, _)| point);
@@ -236,11 +268,7 @@ impl Shell {
             })),
             _ => return,
         }
-        self.window.pump();
-        self.sync_ime();
-        if let Some(handle) = &self.window_handle {
-            handle.request_redraw();
-        }
+        self.finish_turn();
     }
 }
 
@@ -302,8 +330,7 @@ impl ApplicationHandler<AccessibilityEvent> for Shell {
         ));
         window.set_visible(true);
         self.window_handle = Some(window);
-        self.window.pump();
-        self.sync_ime();
+        self.finish_turn();
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AccessibilityEvent) {
@@ -333,11 +360,7 @@ impl ApplicationHandler<AccessibilityEvent> for Shell {
         // A timer deadline was reached (the wait-until from
         // `about_to_wait`): run the engine's tasks and repaint.
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            self.window.pump();
-            self.sync_ime();
-            if let Some(w) = &self.window_handle {
-                w.request_redraw();
-            }
+            self.finish_turn();
         }
     }
 
@@ -387,18 +410,18 @@ impl ApplicationHandler<AccessibilityEvent> for Shell {
                 self.handle_winit(&event);
             }
             WindowEvent::RedrawRequested => {
+                self.redraw.begin_frame();
                 let Some(backend) = &mut self.backend else {
                     return;
                 };
                 let scene = self.window.scene();
                 backend.present(scene);
+                self.position_ime();
                 self.update_accessibility();
                 // Keep frames coming while anything animates (CSS
                 // transitions/animations, a requestAnimationFrame loop).
                 if self.window.wants_frame() {
-                    if let Some(w) = &self.window_handle {
-                        w.request_redraw();
-                    }
+                    self.schedule_redraw();
                 }
             }
             other => {
@@ -419,6 +442,7 @@ pub fn run(window: Window, config: RunConfig) {
         backend: None,
         mapper: ui::winit::WinitMapper::new(),
         ime_target: None,
+        redraw: Redraw::default(),
         accessibility: None,
         accessibility_active: false,
         accessibility_tree: None,
@@ -431,6 +455,19 @@ pub fn run(window: Window, config: RunConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_redraw_per_burst_and_animation_can_request_the_next_frame() {
+        let mut redraw = Redraw::default();
+        let mut requests = 0;
+        for _ in 0..100 {
+            redraw.request(|| requests += 1);
+        }
+        assert_eq!(requests, 1);
+        redraw.begin_frame();
+        redraw.request(|| requests += 1);
+        assert_eq!(requests, 2);
+    }
 
     #[test]
     fn default_window_uses_platform_sizing() {
