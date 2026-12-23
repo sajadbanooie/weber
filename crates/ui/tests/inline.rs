@@ -291,3 +291,128 @@ fn inline_padding_pushes_text_apart() {
     assert!((gap_left - 10.0).abs() < 0.5, "left padding: {gap_left}");
     assert!((gap_right - 10.0).abs() < 0.5, "right padding: {gap_right}");
 }
+
+fn decorated_lines(
+    mode: &str,
+    width: f32,
+    text: &str,
+) -> (Vec<ui::paint::RectItem>, Vec<ui::layout::LayoutBox>) {
+    let mut window = Window::from_html(&format!(
+        r#"<div style="width:{width}px;font-size:16px;line-height:24px"><span>{text}</span></div>
+        <style>span {{background: #00ff00; padding: 5px 8px; border: 2px solid red;
+        border-radius: 4px; {mode} }}</style>"#
+    ));
+    window.pump();
+    let boxes = boxes_with_text(&mut window, "word");
+    let rects = window
+        .scene()
+        .rects
+        .iter()
+        .copied()
+        .filter(|r| r.color == [0., 1., 0., 1.])
+        .collect();
+    (rects, boxes)
+}
+
+#[test]
+fn inline_slice_keeps_only_outer_edges_and_preserves_line_height() {
+    let (rects, runs) = decorated_lines("", 70., "word word word");
+    assert_eq!(rects.len(), 3);
+    assert_eq!(runs.len(), 3);
+    for (i, (rect, run)) in rects.iter().zip(&runs).enumerate() {
+        let left = i == 0;
+        let right = i == 2;
+        assert_eq!(
+            rect.border_widths,
+            Some([
+                2.,
+                if right { 2. } else { 0. },
+                2.,
+                if left { 2. } else { 0. }
+            ])
+        );
+        assert_eq!(rect.radius[0], if left { 4. } else { 0. });
+        assert_eq!(rect.radius[1], if right { 4. } else { 0. });
+        assert!((rect.height - 30.).abs() < 0.01);
+        assert!(rect.y < run.y && rect.y + rect.height > run.y + run.height);
+        assert!((run.x - rect.x - if left { 10. } else { 0. }).abs() < 0.01);
+        assert!((run.y - runs[0].y - 24. * i as f32).abs() < 0.01);
+    }
+}
+
+#[test]
+fn cloned_inline_edges_repeat_and_affect_wrapping() {
+    let (rects, runs) = decorated_lines("box-decoration-break:clone", 70., "word word word");
+    assert_eq!(rects.len(), 3);
+    for (rect, run) in rects.iter().zip(&runs) {
+        assert_eq!(rect.border_width, 2.);
+        assert_eq!(rect.radius, [4.; 4]);
+        assert!((run.x - rect.x - 10.).abs() < 0.01);
+        assert!((rect.width - rects[0].width).abs() < 0.01);
+    }
+    let (single, _) = decorated_lines("", 400., "word word");
+    let width = single[0].width - 5.;
+    let text = "word word word word";
+    assert_eq!(
+        decorated_lines("box-decoration-break:slice", width, text)
+            .0
+            .len(),
+        2
+    );
+    assert_eq!(
+        decorated_lines("box-decoration-break:clone", width, text)
+            .0
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn nested_text_and_atomic_children_share_one_inline_border() {
+    let (rects, _) = decorated_lines(
+        "",
+        500.,
+        "word <b>word</b><i style='display:inline-block;width:25px'></i>word",
+    );
+    assert_eq!(rects.len(), 1);
+    assert_eq!(rects[0].border_width, 2.);
+    assert!(rects[0].width > 100.);
+}
+
+#[test]
+fn forced_break_inside_a_span_respects_decoration_break() {
+    for text in ["word<br>word", "word\nword"] {
+        let (rects, _) = decorated_lines("white-space:pre-wrap", 500., text);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].border_widths, Some([2., 0., 2., 2.]));
+        assert_eq!(rects[1].border_widths, Some([2., 2., 2., 0.]));
+        let (rects, _) = decorated_lines(
+            "white-space:pre-wrap;box-decoration-break:clone",
+            500.,
+            text,
+        );
+        assert_eq!(rects.len(), 2);
+        assert!(rects.iter().all(|rect| rect.border_width == 2.));
+    }
+}
+
+#[test]
+fn sliced_gradient_continues_across_lines_while_clone_restarts() {
+    for mode in ["slice", "clone"] {
+        let mut window = Window::from_html(&format!(
+            r#"<span style="background-image:linear-gradient(to right,red,blue);box-decoration-break:{mode}">word<br>word</span>"#
+        ));
+        window.pump();
+        let gradients = &window.scene().gradients;
+        assert_eq!(gradients.len(), 2);
+        let (a, b) = (&gradients[0], &gradients[1]);
+        if mode == "slice" {
+            let width = a.clip.unwrap()[2];
+            assert!((a.width - 2. * width).abs() < 0.01);
+            assert!((a.x - b.x - width).abs() < 0.01);
+        } else {
+            assert_eq!(a.x, b.x);
+            assert_eq!(a.width, b.width);
+        }
+    }
+}

@@ -2508,12 +2508,21 @@ fn push_gradient_box(
     let Some(g) = &st.background_image else {
         return;
     };
+    // A sliced gradient spans the unbroken box. Translate that box to
+    // this line and expose just the fragment through the existing clip.
+    let (x, width, clip) = match &lb.inline {
+        Some(f) if !f.left || !f.right => {
+            let bounds = xf_clip(Some([lb.x, lb.y, lb.width, lb.height]), &xf);
+            (lb.x - f.offset, f.total_width, intersect_clip(clip, bounds))
+        }
+        _ => (lb.x, lb.width, clip),
+    };
     let kind = match g.kind {
         style::GradientKind::Linear { angle_deg } => paint::GradientKind::Linear { angle_deg },
         style::GradientKind::Corner { right, bottom } => {
             // The gradient line is perpendicular to the other diagonal.
             let x = if right { lb.height } else { -lb.height };
-            let up = if bottom { -lb.width } else { lb.width };
+            let up = if bottom { -width } else { width };
             paint::GradientKind::Linear {
                 angle_deg: x.atan2(up).to_degrees().rem_euclid(360.0),
             }
@@ -2532,11 +2541,11 @@ fn push_gradient_box(
             ),
         })
         .collect();
-    let (radius, radius_y) = box_radii(st, lb.width, lb.height);
+    let (radius, radius_y) = box_radii(st, width, lb.height);
     scene.push_gradient(paint::GradientItem {
-        x: lb.x,
+        x,
         y: lb.y,
-        width: lb.width,
+        width,
         height: lb.height,
         radius,
         radius_y,
@@ -2824,6 +2833,60 @@ fn build_layers<'a>(
     }
 }
 
+fn paint_background_border(
+    scene: &mut Scene,
+    lb: &LayoutBox,
+    style: &style::ComputedStyle,
+    clip: Option<[f32; 4]>,
+    xf: style::Transform2D,
+    opacity: f32,
+) {
+    let (radius, radius_y) = box_radii(style, lb.width, lb.height);
+    let has_fill = style.background.a > 0;
+    let w = style.border_width;
+    let widths = [w.top, w.right, w.bottom, w.left];
+    let colors = style.border_color;
+    let colors = [colors.top, colors.right, colors.bottom, colors.left];
+    let has_border = widths.iter().zip(colors).any(|(&w, c)| w > 0.0 && c.a > 0);
+    let has_gradient = style.background_image.is_some();
+    if has_fill || has_border || has_gradient {
+        let bg = style.background;
+        let mut rect = paint::RectItem::filled(
+            lb.x,
+            lb.y,
+            lb.width,
+            lb.height,
+            fade(color_u8(bg.r, bg.g, bg.b, bg.a), opacity),
+        );
+        rect.radius = radius;
+        rect.radius_y = radius_y;
+        rect.clip = clip;
+        rect.transform = xf;
+        rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
+        (rect.filter_matrix, rect.filter_translation) = paint::filter_matrix(&style.filter);
+        // A gradient sits between the background and the border.
+        if has_gradient {
+            if has_fill {
+                scene.push_rect(rect);
+            }
+            push_gradient_box(scene, lb, style, clip, xf, opacity);
+            rect.color = [0.0; 4];
+        }
+        if has_border {
+            if widths == [w.top; 4] {
+                rect.border_width = w.top;
+            } else {
+                rect.border_widths = Some(widths);
+            }
+            let bs = style.border_style;
+            rect.border_patterns = [bs.top, bs.right, bs.bottom, bs.left].map(border_pattern);
+        }
+        if has_border || !has_gradient {
+            scene.push_rect(rect);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_box<'a>(
     lb: &'a LayoutBox,
@@ -2842,6 +2905,47 @@ fn paint_box<'a>(
     cx: &mut PaintCx,
     scene: &mut Scene,
 ) {
+    if let Some(fragment) = &lb.inline {
+        let Some(mut st) = styles.get(fragment.node).cloned() else {
+            return;
+        };
+        // A sliced edge has neither a side border nor rounded corners.
+        if !fragment.left {
+            st.border_width.left = 0.;
+        }
+        if !fragment.right {
+            st.border_width.right = 0.;
+        }
+        for corners in [&mut st.border_radius, &mut st.border_radius_y]
+            .into_iter()
+            .chain(st.radius_fraction.iter_mut())
+        {
+            if !fragment.left {
+                corners.top_left = 0.;
+                corners.bottom_left = 0.;
+            }
+            if !fragment.right {
+                corners.top_right = 0.;
+                corners.bottom_right = 0.;
+            }
+        }
+        let sigma = filter_blur(&st.filter);
+        if sigma > 0. {
+            scene.begin_blur(sigma, clip);
+        }
+        paint_background_border(
+            scene,
+            lb,
+            &st,
+            if sigma > 0. { None } else { clip },
+            xf,
+            opacity * st.opacity,
+        );
+        if sigma > 0. {
+            scene.end_blur();
+        }
+        return;
+    }
     if cx.candidate.is_some() && cx.candidate == lb.node {
         cx.occurrences += 1;
     }
@@ -3040,50 +3144,7 @@ fn paint_box<'a>(
                 scene.push_rect(shadow);
             }
             let _ = &clip;
-            let has_fill = style.background.a > 0;
-            let w = style.border_width;
-            let widths = [w.top, w.right, w.bottom, w.left];
-            let colors = style.border_color;
-            let colors = [colors.top, colors.right, colors.bottom, colors.left];
-            let has_border = widths.iter().zip(colors).any(|(&w, c)| w > 0.0 && c.a > 0);
-            let has_gradient = style.background_image.is_some();
-            if has_fill || has_border || has_gradient {
-                let bg = style.background;
-                let mut rect = paint::RectItem::filled(
-                    lb.x,
-                    lb.y,
-                    lb.width,
-                    lb.height,
-                    fade(color_u8(bg.r, bg.g, bg.b, bg.a), opacity),
-                );
-                rect.radius = radius;
-                rect.radius_y = radius_y;
-                rect.clip = clip;
-                rect.transform = xf;
-                rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
-                (rect.filter_matrix, rect.filter_translation) = paint::filter_matrix(&style.filter);
-                // A gradient sits between the background and the border.
-                if has_gradient {
-                    if has_fill {
-                        scene.push_rect(rect);
-                    }
-                    push_gradient_box(scene, lb, &style, clip, xf, opacity);
-                    rect.color = [0.0; 4];
-                }
-                if has_border {
-                    if widths == [w.top; 4] {
-                        rect.border_width = w.top;
-                    } else {
-                        rect.border_widths = Some(widths);
-                    }
-                    let bs = style.border_style;
-                    rect.border_patterns =
-                        [bs.top, bs.right, bs.bottom, bs.left].map(border_pattern);
-                }
-                if has_border || !has_gradient {
-                    scene.push_rect(rect);
-                }
-            }
+            paint_background_border(scene, lb, &style, clip, xf, opacity);
             // Inset box-shadows: over the background, under content.
             // Spread is not rendered for insets.
             for sh in &style.box_shadow {
@@ -3230,48 +3291,24 @@ fn paint_box<'a>(
         table::paint(scene, lb, doc, styles, clip, xf, opacity);
     }
     if let Some(run) = &lb.text {
-        // Inline boxes: backgrounds of inline ancestor elements paint
-        // behind their text fragments (outermost first). Padding,
-        // borders, and vertical-align on inline elements are not
-        // supported (docs/spec-coverage.md).
-        let mut inline_bgs: Vec<(style::Color, ([[f32; 4]; 4], [f32; 4]))> = Vec::new();
         let mut inline_sigma = 0.0_f32;
         let mut anc = doc.parent(run.node);
         while let Some(n) = anc {
             match styles.get(n) {
                 Some(st) if st.display == style::Display::Inline => {
                     inline_sigma = inline_sigma.hypot(filter_blur(&st.filter));
-                    if st.background.a > 0 {
-                        inline_bgs.push((st.background, filter_of(st)));
-                    }
                     anc = doc.parent(n);
                 }
                 _ => break, // stop at the block boundary
             }
         }
-        // Inline ancestors have no separate layout box. Filter each
-        // fragment together with its background and decorations.
+        // Inline backgrounds have already painted beneath these runs.
         let clip = if inline_sigma > 0. {
             scene.begin_blur(inline_sigma, clip);
             None
         } else {
             clip
         };
-        for (bg, (fm, ft)) in inline_bgs.into_iter().rev() {
-            let mut rect = paint::RectItem::filled(
-                lb.x,
-                lb.y,
-                lb.width,
-                lb.height,
-                color_u8(bg.r, bg.g, bg.b, bg.a),
-            );
-            rect.clip = clip;
-            rect.transform = xf;
-            rect.color = fade(rect.color, opacity);
-            rect.filter_matrix = fm;
-            rect.filter_translation = ft;
-            scene.push_rect(rect);
-        }
         if let Some((ranks, s, e)) = sel {
             paint_selection(scene, lb, run, ranks, s, e, clip, &xf);
         }

@@ -49,6 +49,7 @@ The fundamental unit of the layout layer:
 ```rust
 pub struct LayoutBox {
     pub node: Option<NodeId>,         // DOM node source (None for anonymous/ifc boxes)
+    pub inline: Option<InlineBox>,    // paint-only inline fragment
     pub ifc: Option<taffy::NodeId>,   // IFC key for inline formatting contexts
     pub x: f32,                       // x position in window coordinates
     pub y: f32,                       // y position in window coordinates
@@ -108,7 +109,16 @@ Grid track sizing maps intrinsic keywords and `fit-content()` to
 Taffy; the inline formatting context measures min-content without
 breaking words into individual glyphs.
 
-**Known limitations (by design):** LTR only, no cross-item kerning, inline vertical padding not painted, inline-block baseline = bottom edge.
+**Inline decorations.** `collect_flow` pairs open and close entries around
+decorated spans. `shape_flow` attaches edges to their content and reserves
+repeated edges for `box-decoration-break: clone` during line fitting.
+`ifc_children` emits anonymous paint-only fragments before the runs of
+each line, outermost first. Vertical padding and borders extend the
+painted font box without changing baseline or line height. Sliced
+fragments carry their horizontal offset and total width for gradients.
+See `crates/ui/tests/inline.rs` for scene and wrapping assertions.
+
+**Known limitations (by design):** LTR only, no cross-item kerning, inline-block baseline = bottom edge.
 
 ## Dependency Direction
 

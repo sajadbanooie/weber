@@ -11,8 +11,6 @@
 //! - flows with atomic boxes / inline glue / vertical shifts use the
 //!   greedy item-based breaker (`shaper::shape_flow`): no cross-item
 //!   kerning, no emergency breaking of overlong words
-//! - inline elements' vertical padding/borders are not painted, and
-//!   inline borders are not painted at all (box-decoration-break)
 //! - an inline-block's baseline is its bottom edge (not its last
 //!   line's baseline); auto-width inline-blocks use max-content
 //!   sizing with text shaped at the containing width
@@ -72,6 +70,8 @@ pub struct LayoutBox {
     /// Set for anonymous inline-formatting-context boxes (the
     /// taffy leaf's id, keying the Ifc for float-driven reshapes).
     pub ifc: Option<taffy::NodeId>,
+    /// Paint-only fragment of an inline element, separate from selectable runs.
+    pub inline: Option<InlineBox>,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -79,6 +79,16 @@ pub struct LayoutBox {
     pub background: Color,
     pub text: Option<TextRun>,
     pub children: Vec<LayoutBox>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineBox {
+    /// Position in the continuous background of a sliced inline.
+    pub offset: f32,
+    pub total_width: f32,
+    pub node: NodeId,
+    pub left: bool,
+    pub right: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -110,8 +120,7 @@ pub fn no_intrinsics(_: &Document, _: NodeId) -> Option<(f32, f32)> {
 fn flow_width(text: &ShapedText) -> f32 {
     text.lines
         .iter()
-        .flat_map(|l| l.runs.iter())
-        .map(|r| r.x + r.width)
+        .flat_map(|l| l.runs.iter().map(|r| r.x + r.width).chain([l.advance]))
         .fold(0.0f32, f32::max)
 }
 
@@ -490,7 +499,8 @@ fn float_pass(
             FlowEntry::Text(n, ..) => Some(*n),
             FlowEntry::PseudoText { node, .. } => Some(*node),
             FlowEntry::Atom { node, .. } => Some(*node),
-            FlowEntry::Glue(_) => None,
+            FlowEntry::Glue(_) | FlowEntry::Close | FlowEntry::Break => None,
+            FlowEntry::Open(n, ..) => Some(*n),
         });
         let Some(ifc_node) = ifc_node else { return };
         let Some(ifc_el) = doc.parent(ifc_node) else {
@@ -751,7 +761,45 @@ fn apply_positioning(
 fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) -> Vec<LayoutBox> {
     let text = ifc.text.clone();
     let mut children = Vec::new();
+    let mut sliced_widths = HashMap::<NodeId, f32>::new();
     for (line_index, line) in text.lines.iter().enumerate() {
+        // Decorations do not affect baseline or line height. Emit outer
+        // boxes first and keep all runs in their original selection order.
+        for f in &line.fragments {
+            let node = ifc.nodes[f.span];
+            let Some(st) = styles.get(node) else { continue };
+            let px = |l: &Length| l.resolve_viewport(ifc.avail, st.font_size, 0., ifc.viewport);
+            let left = if f.left { px(&st.margin.left) } else { 0. };
+            let right = if f.right { px(&st.margin.right) } else { 0. };
+            let top = px(&st.padding.top) + st.border_width.top;
+            let bottom = px(&st.padding.bottom) + st.border_width.bottom;
+            let ascent = st.font_size * f.ascent_fraction;
+            let width = (f.end - f.x - left - right).max(0.);
+            let mut offset = 0.;
+            if !f.left || !f.right {
+                let total = sliced_widths.entry(node).or_default();
+                offset = *total;
+                *total += width;
+            }
+            children.push(LayoutBox {
+                node: None,
+                ifc: None,
+                inline: Some(InlineBox {
+                    node,
+                    left: f.left,
+                    right: f.right,
+                    offset,
+                    total_width: width,
+                }),
+                x: x + f.x + left,
+                y: y + line.baseline - f.shift - ascent - top,
+                width,
+                height: st.font_size + top + bottom,
+                background: Color::TRANSPARENT,
+                text: None,
+                children: Vec::new(),
+            });
+        }
         for run in &line.runs {
             // Atomic inline boxes: place the pre-laid-out template
             // with its bottom edge on the (shifted) baseline.
@@ -795,6 +843,7 @@ fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) ->
             children.push(LayoutBox {
                 node: Some(node),
                 ifc: None,
+                inline: None,
                 x: x + run.x,
                 y: y + run_top,
                 width: run.width,
@@ -813,6 +862,13 @@ fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) ->
                 }),
                 children: Vec::new(),
             });
+        }
+    }
+    if !sliced_widths.is_empty() {
+        for fragment in children.iter_mut().filter_map(|c| c.inline.as_mut()) {
+            if let Some(&width) = sliced_widths.get(&fragment.node) {
+                fragment.total_width = width;
+            }
         }
     }
     children
@@ -872,6 +928,8 @@ struct InlineBlock {
 /// measure time — Taffy assigns the width (flex items, grid cells) —
 /// so the Ifc keeps the source entries and reshapes on demand.
 struct Ifc {
+    avail: f32,
+    viewport: (f32, f32),
     /// The current shaping and its span→node map.
     text: Rc<ShapedText>,
     nodes: Vec<NodeId>,
@@ -1274,10 +1332,10 @@ fn is_inline_level(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
             match st.display {
                 Display::InlineBlock => true,
                 Display::Inline if is_replaced(doc, node) => true,
-                Display::Inline => doc
-                    .children(node)
-                    .iter()
-                    .all(|&c| is_inline_level(doc, styles, c)),
+                Display::Inline => doc.children(node).iter().all(|&c| {
+                    is_inline_level(doc, styles, c)
+                        || doc.element(c).is_some_and(|el| el.tag == "br")
+                }),
                 _ => false,
             }
         }
@@ -1308,9 +1366,11 @@ enum FlowEntry {
         vshift: shaper::VShift,
         resolved: PseudoStyle,
     },
-    /// Zero-content spacing: an inline element's horizontal
-    /// padding/border/margin at its fragment edge.
+    /// Horizontal margin of an atomic inline.
     Glue(f32),
+    Break,
+    Open(NodeId, f32, f32),
+    Close,
     /// An atomic inline box (inline-block or replaced element).
     Atom {
         node: NodeId,
@@ -1343,8 +1403,7 @@ fn vshift_of(s: &ComputedStyle, vp: (f32, f32)) -> shaper::VShift {
 
 /// Flatten an inline-level subtree into flow entries, threading the
 /// current vertical shift. Atoms are sized here (their layout is
-/// computed once, up front); glue entries carry an inline element's
-/// horizontal box metrics at its fragment edges.
+/// computed once, up front). Paired boundaries delimit decorated inlines.
 #[allow(clippy::too_many_arguments)]
 fn collect_flow(
     doc: &Document,
@@ -1370,6 +1429,10 @@ fn collect_flow(
             } else {
                 vshift_of(st, vp)
             };
+            if doc.element(node).is_some_and(|el| el.tag == "br") {
+                out.push(FlowEntry::Break);
+                return;
+            }
             // Atomic inline boxes: inline-block and replaced elements.
             if st.display == Display::InlineBlock || is_replaced(doc, node) {
                 let (w, h, template) =
@@ -1392,21 +1455,26 @@ fn collect_flow(
                 }
                 return;
             }
-            // display: inline — horizontal box metrics become glue at
-            // the element's fragment edges.
+            // Attach horizontal advances to the content inside each edge.
             let m = |l: &Length, b: f32| l.resolve_viewport(avail, st.font_size, 0.0, vp) + b;
             let left = m(&st.padding.left, st.border_width.left) + m(&st.margin.left, 0.0);
             let right = m(&st.padding.right, st.border_width.right) + m(&st.margin.right, 0.0);
-            if left > 0.0 {
-                out.push(FlowEntry::Glue(left));
+            let decorated = st.has_inline_fill()
+                || left != 0.
+                || right != 0.
+                || st.border_width != style_core::Sides::new(0.)
+                || m(&st.padding.top, 0.) != 0.
+                || m(&st.padding.bottom, 0.) != 0.;
+            if decorated {
+                out.push(FlowEntry::Open(node, left, right));
             }
             for &c in doc.children(node) {
                 collect_flow(
                     doc, styles, c, vshift, avail, vp, intrinsics, scroll, atoms, out,
                 );
             }
-            if right > 0.0 {
-                out.push(FlowEntry::Glue(right));
+            if decorated {
+                out.push(FlowEntry::Close);
             }
         }
         _ => {}
@@ -1464,6 +1532,7 @@ fn atom_layout(
         let template = LayoutBox {
             node: Some(node),
             ifc: None,
+            inline: None,
             x: 0.0,
             y: 0.0,
             width: w,
@@ -1674,6 +1743,11 @@ fn collapse_flow(entries: Vec<FlowEntry>, doc: &Document, styles: &StyleMap) -> 
                     pending_space = false;
                 }
             }
+            FlowEntry::Break => {
+                pending_space = false;
+                emitted_any = false;
+                out.push(FlowEntry::Break);
+            }
             other => {
                 if pending_space {
                     if let Some(FlowEntry::Text(_, t, _)) = out.last_mut() {
@@ -1793,6 +1867,19 @@ fn shape_ifc(
                         vshift: *vshift,
                     });
                 }
+                FlowEntry::Open(node, left, right) => {
+                    let span = nodes.len();
+                    nodes.push(*node);
+                    pseudo.push(None);
+                    items.push(shaper::FlowItem::Open(shaper::InlineEdges {
+                        span,
+                        left: *left,
+                        right: *right,
+                        repeat: styles.get(*node).is_some_and(|s| s.clone_decoration),
+                    }));
+                }
+                FlowEntry::Break => items.push(shaper::FlowItem::Break),
+                FlowEntry::Close => items.push(shaper::FlowItem::Close),
                 FlowEntry::Glue(w) => items.push(shaper::FlowItem::Glue { width: *w }),
                 FlowEntry::Atom {
                     node,
@@ -1861,16 +1948,16 @@ fn ifc_leaf(
     parent_style: Option<&ComputedStyle>,
     entries: Vec<FlowEntry>,
     atoms: Vec<InlineAtom>,
-    _avail: f32,
+    avail: f32,
     vp: (f32, f32),
     ifcs: &mut HashMap<taffy::NodeId, Ifc>,
 ) -> taffy::NodeId {
-    let _ = vp;
     let has_content = entries.iter().any(|e| match e {
         FlowEntry::Text(_, t, _) => !t.is_empty(),
         FlowEntry::PseudoText { text, .. } => !text.is_empty(),
         FlowEntry::Atom { .. } => true,
-        FlowEntry::Glue(_) => false,
+        FlowEntry::Glue(_) | FlowEntry::Close => false,
+        FlowEntry::Open(..) | FlowEntry::Break => true,
     });
     if !has_content {
         // Nothing but whitespace (e.g. between block elements):
@@ -1895,6 +1982,8 @@ fn ifc_leaf(
     ifcs.insert(
         taffy_node,
         Ifc {
+            avail,
+            viewport: vp,
             text: Rc::new(text),
             nodes,
             atoms,
@@ -2785,6 +2874,7 @@ fn extract(
         return LayoutBox {
             node: None,
             ifc: Some(taffy_node),
+            inline: None,
             x,
             y,
             width: layout.size.width,
@@ -2868,6 +2958,7 @@ fn extract(
                 LayoutBox {
                     node: Some(id),
                     ifc: None,
+                    inline: None,
                     x: x - w - 4.0,
                     y,
                     width: w,
@@ -2910,6 +3001,7 @@ fn extract(
     LayoutBox {
         node: dom_node,
         ifc: None,
+        inline: None,
         x,
         y,
         width: layout.size.width,

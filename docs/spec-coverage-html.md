@@ -82,14 +82,15 @@ span boundaries; `display:none` doesn't break the flow; a block-level
 child breaks it (CSS anonymous-block behavior); `<br>` ends the line (a
 zero-height flow break). The UA stylesheet marks HTML's
 phrasing-content elements inline (`span`, `a`, `b`/`strong` with bold,
-`i`/`em`, `code`, …) and `img` inline (replaced). Inline elements paint
-their background behind their text fragments; their **horizontal**
-padding/border/margin act as glue that shifts text and participates in
-wrapping. Flows containing atomic boxes, glue, or vertical shifts use
-the greedy item-based breaker (`shape_flow`), which wraps at
-whitespace opportunities and hangs trailing spaces. Deviations: inline
-elements' vertical padding/borders are not painted and inline borders
-aren't painted at all (no box-decoration-break); the flow breaker loses
+`i`/`em`, `code`, …) and `img` inline (replaced). Inline backgrounds and
+borders paint once per element per visual line, including around nested
+runs and atomic children. Vertical padding and borders extend beyond
+the font box without increasing line height. Horizontal edges participate
+in wrapping. The default `box-decoration-break: slice` keeps the start
+and end edges on the first and last fragments. With `clone`, each line
+reserves and paints both edges. Decorated flows, atomic boxes, glue and
+vertical shifts use the greedy item-based breaker (`shape_flow`), which
+wraps at whitespace and hangs trailing spaces. The flow breaker loses
 cross-item kerning and never emergency-breaks an overlong word; an
 inline-block's baseline is its bottom edge (not its last line's);
 auto-width inline-blocks shrink-to-fit via max-content with their text
@@ -122,9 +123,6 @@ collapse, extend, set-base-and-extent, and range operations.
 snapshots with editable endpoints and text extraction. Element offsets,
 live adjustment after DOM mutations, and DOM content editing are missing.
 
-**Missing:**
-- Full inline boxes: vertical padding/border painting, inline borders,
-  `box-decoration-break`.
 **Done — fonts:** `font-family` (first family; generics resolve via
 the shaper), `font-weight` (100–900, normal/bold/lighter/bolder),
 `line-height` (px/%/em/unitless multiplier, inherited, resolved at

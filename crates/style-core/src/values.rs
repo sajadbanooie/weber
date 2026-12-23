@@ -971,6 +971,8 @@ pub struct ComputedStyle {
     pub custom: std::collections::HashMap<String, String>,
     /// `content` (only meaningful on pseudo-element styles).
     pub content: ContentValue,
+    /// Repeat inline decorations at every line break (default: slice).
+    pub clone_decoration: bool,
     /// `vertical-align` (inline-level boxes; not inherited).
     pub vertical_align: VerticalAlign,
     /// Keep the two independently cascaded components for subsequent resets.
@@ -1082,6 +1084,7 @@ impl Default for ComputedStyle {
             word_spacing: None,
             custom: std::collections::HashMap::new(),
             content: ContentValue::Normal,
+            clone_decoration: false,
             vertical_align: VerticalAlign::Baseline,
             alignment_baseline: VerticalAlign::Baseline,
             baseline_shift: VerticalAlign::Baseline,
@@ -1110,6 +1113,10 @@ impl Default for ComputedStyle {
 }
 
 impl ComputedStyle {
+    pub fn has_inline_fill(&self) -> bool {
+        self.background.a > 0 || self.background_image.is_some()
+    }
+
     /// Do the two styles agree on everything that affects GEOMETRY?
     /// The excluded fields are paint-only — they change the scene but
     /// never the layout tree, so a restyle producing only those
@@ -1156,6 +1163,9 @@ impl ComputedStyle {
             && self.font_style == other.font_style
             && self.content == other.content
             && self.vertical_align == other.vertical_align
+            && self.clone_decoration == other.clone_decoration
+            && (self.display != Display::Inline
+                || self.has_inline_fill() == other.has_inline_fill())
             && self.flex_direction == other.flex_direction
             && self.flex_wrap == other.flex_wrap
             && self.justify_content == other.justify_content

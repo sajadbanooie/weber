@@ -245,6 +245,8 @@ pub struct ShapedRun {
 /// One line of wrapped text.
 #[derive(Clone, Debug)]
 pub struct ShapedLine {
+    pub fragments: Vec<InlineFragment>,
+    pub advance: f32,
     /// Baseline Y relative to the text block's top.
     pub baseline: f32,
     /// Line box height.
@@ -488,6 +490,8 @@ fn shape_rich_uncached(spans: &[RichSpan], width: Option<f32>, align: TextAlign)
                     runs.push(build_run(fs, spans, &span_starts, &group, 0.0, base));
                 }
                 lines.push(ShapedLine {
+                    fragments: Vec::new(),
+                    advance: 0.,
                     baseline,
                     height: line_height,
                     runs,
@@ -497,6 +501,8 @@ fn shape_rich_uncached(spans: &[RichSpan], width: Option<f32>, align: TextAlign)
         }
         if lines.is_empty() {
             lines.push(ShapedLine {
+                fragments: Vec::new(),
+                advance: 0.,
                 baseline: buffer_size,
                 height: buffer_lh,
                 runs: Vec::new(),
@@ -556,8 +562,31 @@ pub enum VShift {
     Bottom,
 }
 
+/// Horizontal advances include margins. Only the border box is painted.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineEdges {
+    pub span: usize,
+    pub left: f32,
+    pub right: f32,
+    pub repeat: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlineFragment {
+    pub span: usize,
+    pub x: f32,
+    pub end: f32,
+    pub left: bool,
+    pub right: bool,
+    pub shift: f32,
+    pub ascent_fraction: f32,
+}
+
 /// One item of an inline flow.
 pub enum FlowItem<'a> {
+    Break,
+    Open(InlineEdges),
+    Close,
     /// A text span (one source text node's contribution), breakable
     /// at whitespace.
     Text {
@@ -569,7 +598,9 @@ pub enum FlowItem<'a> {
     },
     /// Unbreakable zero-content spacing (inline box horizontal
     /// padding/border/margin). No runs are emitted for glue.
-    Glue { width: f32 },
+    Glue {
+        width: f32,
+    },
     /// An atomic inline box (inline-block, replaced element). Its
     /// horizontal margins are separate glue items (layout emits
     /// them). Baseline = the bottom edge (the inline-block
@@ -582,9 +613,35 @@ pub enum FlowItem<'a> {
     },
 }
 
+struct PieceBox {
+    edges: InlineEdges,
+    first: bool,
+    last: bool,
+}
+
+impl Piece {
+    fn advance(&self, start: bool, end: bool) -> f32 {
+        let mut width = self.width;
+        for b in &self.boxes {
+            if b.first || (start && b.edges.repeat) {
+                width += b.edges.left;
+            }
+            if b.last || (end && b.edges.repeat) {
+                width += b.edges.right;
+            }
+        }
+        width
+    }
+}
+
 /// A breakable piece of one item (a word with its trailing spaces),
 /// or a whole glue/atom item.
+#[derive(Default)]
 struct Piece {
+    hard_break: bool,
+    // Inner to outer, with boundaries attached to the adjacent content
+    // so a break can never strand a border on a line by itself.
+    boxes: Vec<PieceBox>,
     /// Width as laid out; text pieces include trailing whitespace.
     width: f32,
     /// Trailing / leading whitespace width (text pieces).
@@ -708,6 +765,8 @@ fn text_pieces(
             + n_trail as f32 * per_ws;
         let baseline = (line_height - (ascent + descent)) / 2.0 + ascent;
         pieces.push(Piece {
+            hard_break: false,
+            boxes: Vec::new(),
             width: last.x + last.w - first.x + extra,
             trailing_ws,
             leading_ws,
@@ -781,6 +840,15 @@ pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> S
                 size.to_bits().hash(&mut h);
                 hash_vshift(&mut h, vshift);
             }
+            FlowItem::Open(e) => {
+                3u8.hash(&mut h);
+                e.span.hash(&mut h);
+                e.left.to_bits().hash(&mut h);
+                e.right.to_bits().hash(&mut h);
+                e.repeat.hash(&mut h);
+            }
+            FlowItem::Break => 5u8.hash(&mut h),
+            FlowItem::Close => 4u8.hash(&mut h),
             FlowItem::Glue { width } => {
                 1u8.hash(&mut h);
                 width.to_bits().hash(&mut h);
@@ -812,6 +880,7 @@ pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> S
 
 fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> ShapedText {
     with_font_system(|fs| {
+        let mut open = Vec::new();
         // Flatten items into pieces.
         let mut pieces: Vec<Piece> = Vec::new();
         let mut base: Option<(f32, f32, f32)> = None; // paragraph's first text metrics
@@ -830,10 +899,48 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                         let lh = font.line_height.unwrap_or(size * 1.2);
                         base = Some((*size, lh * 0.4, lh * 0.2));
                     }
-                    pieces.extend(text_pieces(fs, *span, text, font, *size, *vshift));
+                    let mut offset = 0;
+                    for part in text.split_inclusive('\n') {
+                        let chunk = part.trim_end_matches('\n');
+                        let mut words = text_pieces(fs, *span, chunk, font, *size, *vshift);
+                        if offset != 0 {
+                            for run in words.iter_mut().filter_map(|p| p.run.as_mut()) {
+                                run.start += offset;
+                            }
+                        }
+                        pieces.extend(words);
+                        if part.ends_with('\n') {
+                            pieces.push(Piece {
+                                hard_break: true,
+                                ..Default::default()
+                            });
+                            offset += part.chars().count();
+                        }
+                    }
+                }
+                FlowItem::Break => pieces.push(Piece {
+                    hard_break: true,
+                    ..Default::default()
+                }),
+                FlowItem::Open(edges) => open.push((pieces.len(), *edges)),
+                FlowItem::Close => {
+                    let (start, edges) = open.pop().expect("paired inline boundaries");
+                    if start == pieces.len() {
+                        pieces.push(Piece::default());
+                    }
+                    let last = pieces.len() - start - 1;
+                    for (i, p) in pieces[start..].iter_mut().enumerate() {
+                        p.boxes.push(PieceBox {
+                            edges,
+                            first: i == 0,
+                            last: i == last,
+                        });
+                    }
                 }
                 FlowItem::Glue { width } => {
                     pieces.push(Piece {
+                        hard_break: false,
+                        boxes: Vec::new(),
                         width: *width,
                         trailing_ws: 0.0,
                         leading_ws: 0.0,
@@ -848,6 +955,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                     vshift,
                 } => {
                     pieces.push(Piece {
+                        hard_break: false,
+                        boxes: Vec::new(),
                         width: *width,
                         trailing_ws: 0.0,
                         leading_ws: 0.0,
@@ -881,6 +990,13 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
         let mut x = 0.0f32;
         let mut prev_trailing_ws = 0.0f32;
         for piece in pieces {
+            if piece.hard_break {
+                line.push(piece);
+                lines.push(std::mem::take(&mut line));
+                x = 0.;
+                prev_trailing_ws = 0.;
+                continue;
+            }
             let break_allowed = prev_trailing_ws > 0.0 || piece.leading_ws > 0.0;
             // Skip pure-whitespace pieces at a line start (the
             // whitespace trims away; the break opportunity remains).
@@ -888,26 +1004,22 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 .run
                 .as_ref()
                 .is_some_and(|r| r.atom.is_none() && r.content.trim().is_empty());
-            if line.is_empty() && blank {
+            if line.is_empty() && blank && piece.boxes.is_empty() {
                 prev_trailing_ws = piece.trailing_ws.max(piece.width);
                 continue;
             }
-            let fits = x + piece.width <= avail + 0.01
-                || x + piece.width - piece.trailing_ws <= avail + 0.01;
+            // Reserve cloned end edges while probing each possible break.
+            let fits = x + piece.advance(line.is_empty(), true) - piece.trailing_ws <= avail + 0.01;
             if !line.is_empty() && !fits && break_allowed {
                 lines.push(std::mem::take(&mut line));
                 x = 0.0;
-                if piece
-                    .run
-                    .as_ref()
-                    .is_some_and(|r| r.atom.is_none() && r.content.trim().is_empty())
-                {
+                if blank && piece.boxes.is_empty() {
                     prev_trailing_ws = piece.trailing_ws.max(piece.width);
                     continue;
                 }
             }
             prev_trailing_ws = piece.trailing_ws;
-            x += piece.width;
+            x += piece.advance(line.is_empty(), false);
             line.push(piece);
         }
         if !line.is_empty() {
@@ -950,18 +1062,19 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
             }
             if line_height <= 0.0 {
                 line_height = base.0 * 1.2;
+                baseline_rel = base.0;
             }
 
             // Alignment offset (measured without the trailing
             // whitespace hang).
+            let last = line.len() - 1;
             let used = line
                 .iter()
-                .scan(0.0f32, |cx, p| {
-                    *cx += p.width;
-                    Some(*cx - p.trailing_ws)
-                })
-                .last()
-                .unwrap_or(0.0);
+                .enumerate()
+                .map(|(i, p)| p.advance(i == 0, i == last))
+                .sum::<f32>()
+                - line[last].trailing_ws
+                - line[0].leading_ws.min(line[0].width - line[0].trailing_ws);
             let offset = match (align, width) {
                 (TextAlign::Center, Some(w)) => ((w - used) / 2.0).max(0.0),
                 (TextAlign::Right, Some(w)) => (w - used).max(0.0),
@@ -970,15 +1083,49 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
 
             let mut x = offset;
             let mut runs = Vec::new();
-            let mut first = true;
-            for (mut piece, v) in line.into_iter().zip(resolved) {
-                // The first piece of a line trims its leading
-                // whitespace (the glyphs shift left; the space still
-                // exists in the content for offsets).
-                let trim = if first { piece.leading_ws } else { 0.0 };
-                first = false;
+            let mut fragments = Vec::new();
+            let mut active = Vec::new();
+            for (i, (mut piece, v)) in line.into_iter().zip(resolved).enumerate() {
+                for b in piece.boxes.iter().rev() {
+                    if i == 0 || b.first {
+                        let left = b.first || b.edges.repeat;
+                        active.push(fragments.len());
+                        fragments.push(InlineFragment {
+                            span: b.edges.span,
+                            x,
+                            end: x,
+                            left,
+                            right: false,
+                            shift: v.unwrap_or(0.),
+                            ascent_fraction: piece
+                                .run
+                                .as_ref()
+                                .filter(|r| r.atom.is_none())
+                                .map_or(0.8, |r| r.ascent / (r.ascent + r.descent).max(0.01)),
+                        });
+                        if left {
+                            x += b.edges.left;
+                        }
+                    }
+                }
+                let trim = if i == 0 { piece.leading_ws } else { 0. };
                 let placed = x - trim;
-                x += piece.width - trim;
+                let hang = if i == last {
+                    piece.trailing_ws.min(piece.width - trim)
+                } else {
+                    0.
+                };
+                x += piece.width - trim - hang;
+                for b in &piece.boxes {
+                    if i == last || b.last {
+                        let f = &mut fragments[active.pop().expect("open fragment")];
+                        f.right = b.last || b.edges.repeat;
+                        if f.right {
+                            x += b.edges.right;
+                        }
+                        f.end = x;
+                    }
+                }
                 let Some(r) = piece.run.take() else { continue };
                 let shift = |c: f32| c - piece.origin_x + placed;
                 runs.push(ShapedRun {
@@ -995,6 +1142,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 });
             }
             shaped_lines.push(ShapedLine {
+                fragments,
+                advance: x,
                 baseline: line_top + baseline_rel,
                 height: line_height,
                 runs,
@@ -1003,6 +1152,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
         }
         if shaped_lines.is_empty() {
             shaped_lines.push(ShapedLine {
+                fragments: Vec::new(),
+                advance: 0.,
                 baseline: base.0,
                 height: base.0 * 1.2,
                 runs: Vec::new(),

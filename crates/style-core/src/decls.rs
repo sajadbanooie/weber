@@ -149,6 +149,11 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
         }
         let name = physical_property(name);
         match name {
+            "box-decoration-break" => match value {
+                "clone" => style.clone_decoration = true,
+                "slice" | "initial" | "unset" => style.clone_decoration = false,
+                _ => {}
+            },
             "box-sizing" => match value {
                 "content-box" => style.content_box = true,
                 "border-box" => style.content_box = false,

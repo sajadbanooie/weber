@@ -54,6 +54,11 @@ px/%/em/rem leaves; inheritance for `color` and `font-size`; named
 colors, `#rgb`/`#rrggbb`, `rgb()`/`rgba()`; `display: none` removes
 the box and subtree.
 
+**Inline box decorations:** `box-decoration-break: slice` (default)
+continues a gradient across line fragments and omits borders and rounded
+corners at the break. `clone` repeats the background, padding, borders
+and corners on each fragment. This covers horizontal inline line breaks.
+
 **Done — `background-image` gradients:** `linear-gradient(<angle>|
 to <side-or-corner>, <color-stop>…)` and `radial-gradient([circle|
 ellipse] [at <position>], <color-stop>…)` (also via the `background`
@@ -134,7 +139,7 @@ Both use half the CSS shadow blur radius as sigma.
 
 **Missing:**
 - See the [value-layer inventory](spec-coverage-css.md#unsupported-stylo-longhands)
-  for all 159 unhandled longhands in this Stylo build.
+  for all 158 unhandled longhands in this Stylo build.
   Transitions and animations still have a limited
   set of animatable properties and timing functions. `will-change`
   is unsupported.
@@ -220,7 +225,7 @@ numeric or span-based `grid-area` and simple `place-content` pairs.
 
 ### Unsupported Stylo longhands
 
-Of Stylo 0.23's 320 compiled longhands, 159 have no Weber value handler.
+Of Stylo 0.23's 320 compiled longhands, 158 have no Weber value handler.
 The list includes internal and preference-gated names. Shorthands expand
 to longhands in stylesheets. A handler indicates at least partial support,
 with value and rendering limitations described above. Custom properties
@@ -241,7 +246,7 @@ animation-timeline appearance backface-visibility background-attachment
 background-blend-mode background-clip background-origin background-position-x
 background-position-y background-repeat background-size baseline-source
 border-image-outset border-image-repeat border-image-slice border-image-source
-border-image-width border-spacing box-decoration-break caption-side
+border-image-width border-spacing caption-side
 clip clip-path color-scheme column-count column-span column-width
 contain container-name container-type corner-bottom-left-shape
 corner-bottom-right-shape corner-end-end-shape corner-end-start-shape
