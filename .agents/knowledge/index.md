@@ -118,7 +118,7 @@ The `.agents/knowledge/crates/` directory contains per-crate knowledge base entr
 | `style-stylo` | Servo's Stylo selector matching and cascade |
 | `layout` | Box layout with taffy and cosmic-text, inline decorations and line breaks, table spans, collapsed borders and sticky positioning |
 | `paint` | Scene vocabulary + PaintBackend trait (dependency-free) |
-| `paint-wgpu` | wgpu backend: sRGB color handling, SDF rects, glyph/image caches |
+| `paint-wgpu` | wgpu backend: sRGB color handling, SDF rects, glyph/image caches, [gradient sampling and eviction](crates/paint-wgpu/index.md#gradient-geometry) |
 | `ui` | Engine: Document + Window, events, focus, selection, transient translations and sizing, Canvas2d |
 | `ui-event` | Event enum + typed payloads (~51 types) |
 | `ui-form` | FormData, submission, reset APIs |

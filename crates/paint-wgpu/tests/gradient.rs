@@ -290,3 +290,54 @@ fn registered_url_is_positioned_and_clipped_over_the_lower_layer() {
     assert!(pixel(&img, 70, 50)[2] > 240);
     assert!(pixel(&img, 90, 40)[2] > 240);
 }
+
+#[test]
+fn gradient_cache_pressure_preserves_earlier_draws() {
+    let mut window =
+        ui::Window::from_html("<style>body{margin:0;background:linear-gradient(red,red)}</style>");
+    window.set_viewport(16., 16.);
+    let background = window.scene().gradients[0].clone();
+    let mut scene = Scene::new();
+    scene.push_gradient(background.clone());
+    // Simulate distinct animation samples crossing the cache limit after
+    // the canvas draw has already been queued.
+    for angle in 0..256 {
+        scene.push_gradient(GradientItem {
+            width: 2.,
+            height: 2.,
+            tile: None,
+            kind: GradientKind::Linear {
+                angle_deg: angle as f32,
+            },
+            ..background.clone()
+        });
+    }
+    assert_eq!(pixel(&render(&scene, 16, 16), 8, 8), [255, 0, 0, 255]);
+}
+
+#[test]
+fn repeating_hard_stops_have_partial_coverage_and_solid_interiors() {
+    let mut window = ui::Window::from_html(
+        "<style>body{margin:0}div{width:64px;height:64px}
+         #a{background:repeating-linear-gradient(120deg,black 0 7px,white 7px 12px)}
+         #b{background:repeating-radial-gradient(circle at 30% 75%,black 0 7px,white 7px 12px)}
+         #c{background:repeating-conic-gradient(from 15deg,black 0deg 15deg,white 15deg 30deg)}
+         </style><div id=a></div><div id=b></div><div id=c></div>",
+    );
+    window.set_viewport(64., 192.);
+    let img = render(window.scene(), 64, 192);
+    for top in [0, 64, 128] {
+        let mut mixed = 0;
+        for y in top..top + 64 {
+            for x in 0..64 {
+                if (10..245).contains(&pixel(&img, x, y)[0]) {
+                    mixed += 1;
+                }
+            }
+        }
+        assert!(
+            (200..1600).contains(&mixed),
+            "row {top}: {mixed} mixed pixels"
+        );
+    }
+}

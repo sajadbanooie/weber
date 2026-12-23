@@ -45,6 +45,12 @@ circle and `Ellipse` is the CSS default. Both reach the farthest corner.
 The texture cache distinguishes the two shapes even when the center,
 dimensions and color stops match. See `crates/paint-wgpu/tests/gradient.rs`.
 
+Repeating gradients use a 4×4 sample grid per texel to smooth hard stops
+and repeat seams. Average in premultiplied sRGB and return straight alpha
+to `rgba_texture`. At 256 cached entries, `present` prunes unused keys
+before preparing draws. Never clear the cache during preparation because
+queued draws look up their textures again during replay.
+
 ## CSS filter application
 
 - Per-instance data lives in `Instance`; the filter matrix + translation

@@ -925,40 +925,64 @@ fn render_gradient_texture(g: &paint::GradientItem) -> Option<(u32, u32, Vec<u8>
         let [r, green, b, _] = stop.color;
         stop.color[..3].copy_from_slice(&gradient_color::decode([r, green, b], g.interpolation));
     }
+    let first = stops[0].offset;
+    let period = stops.last()?.offset - first;
+    let sample = |px: f32, py: f32| {
+        let dx = (px - center[0]) * weights[0];
+        let dy = (py - center[1]) * weights[1];
+        let t = if let paint::GradientKind::Conic { angle_deg, .. } = g.kind {
+            ((dx.atan2(-dy) - angle_deg.to_radians()) / std::f32::consts::TAU).rem_euclid(1.)
+        } else if radial {
+            (dx * dx + dy * dy).sqrt()
+        } else {
+            0.5 + dx + dy
+        };
+        let t = if g.repeating {
+            if period > 0. {
+                first + (t - first).rem_euclid(period)
+            } else {
+                f32::INFINITY
+            }
+        } else {
+            t
+        };
+        let mut c = sample_stops(&stops, t);
+        if g.interpolation != paint::Interpolation::Srgb {
+            let rgb = gradient_color::encode([c[0], c[1], c[2]], g.interpolation);
+            c[..3].copy_from_slice(&rgb);
+        }
+        c
+    };
+
     let mut data = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
-        let py = (y as f32 + 0.5) / h as f32;
         for x in 0..w {
-            let px = (x as f32 + 0.5) / w as f32;
-            let dx = (px - center[0]) * weights[0];
-            let dy = (py - center[1]) * weights[1];
-            let t = if let paint::GradientKind::Conic { angle_deg, .. } = g.kind {
-                ((dx.atan2(-dy) - angle_deg.to_radians()) / std::f32::consts::TAU).rem_euclid(1.)
-            } else if radial {
-                (dx * dx + dy * dy).sqrt()
-            } else {
-                0.5 + dx + dy
-            };
-            let t = if g.repeating {
-                let first = g.stops[0].offset;
-                let period = g.stops.last()?.offset - first;
-                if period > 0. {
-                    first + (t - first).rem_euclid(period)
-                } else {
-                    f32::INFINITY
+            let at = |u: f32, v: f32| sample((x as f32 + u) / w as f32, (y as f32 + v) / h as f32);
+            let color = if g.repeating {
+                // Integrate across hard stops and repeat seams in premultiplied
+                // sRGB. rgba_texture expects straight alpha on upload.
+                let mut sum = [0.; 4];
+                for j in 0..4 {
+                    for i in 0..4 {
+                        let c = at((i as f32 + 0.5) / 4., (j as f32 + 0.5) / 4.);
+                        for k in 0..3 {
+                            sum[k] += c[k].clamp(0., 1.) * c[3];
+                        }
+                        sum[3] += c[3];
+                    }
                 }
+                let alpha = sum[3];
+                if alpha > 0. {
+                    for channel in &mut sum[..3] {
+                        *channel /= alpha;
+                    }
+                }
+                sum[3] /= 16.;
+                sum
             } else {
-                t
+                at(0.5, 0.5)
             };
-            let mut c = sample_stops(&stops, t);
-            if g.interpolation != paint::Interpolation::Srgb {
-                let rgb = gradient_color::encode([c[0], c[1], c[2]], g.interpolation);
-                c[..3].copy_from_slice(&rgb);
-            }
-            data.push((c[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-            data.push((c[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-            data.push((c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
-            data.push((c[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+            data.extend(color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8));
         }
     }
     Some((w, h, data))
@@ -1411,9 +1435,6 @@ impl WgpuBackend {
                 ImageTexture { bind_group }
             });
             let cache = &mut self.gradients.as_mut().unwrap().cache;
-            if cache.len() >= 256 {
-                cache.clear();
-            }
             cache.insert(key, entry);
         }
         self.gradients.as_ref().unwrap().cache[&key].as_ref()
@@ -1799,6 +1820,16 @@ impl PaintBackend for WgpuBackend {
     }
 
     fn present(&mut self, scene: &Scene) {
+        // DrawOps look up their textures again during replay. Evict only
+        // between frames, keeping the canvas and other live gradients.
+        if let Some(renderer) = &mut self.gradients
+            && renderer.cache.len() >= 256
+        {
+            let live: std::collections::HashSet<_> =
+                scene.gradients.iter().map(gradient_key).collect();
+            renderer.cache.retain(|key, _| live.contains(key));
+        }
+
         // Register any new @font-face bytes shipped with the scene.
         if !scene.fonts.is_empty() {
             let text = self.text_renderer();
