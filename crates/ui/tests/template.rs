@@ -302,3 +302,24 @@ fn each_block_updates_on_rerender() {
     assert!(!text.contains("alpha"), "stale item removed: {text}");
     assert!(text.contains('x') && text.contains('y') && text.contains('z'));
 }
+
+#[test]
+fn bindings_distinguish_presence_from_string_contents() {
+    use ui::template::{Binding, StringBinding as _, set_binding};
+
+    let mut window = Window::from_html("<x-flag id='host'></x-flag>");
+    let host = window.document().by_id("host").unwrap();
+    let mut check = |value, expected: Option<&str>| {
+        set_binding(&mut window, host, "flag", value);
+        assert_eq!(
+            window.document().dom().element(host).unwrap().attr("flag"),
+            expected
+        );
+    };
+    check(Binding(&false).attribute(), None);
+    check(Binding(&true).attribute(), Some(""));
+    check(Binding(&false).attribute(), None);
+    check(Binding(&String::new()).attribute(), Some(""));
+    check(Binding(&"false").attribute(), Some("false"));
+    check(Binding(&0_u8).attribute(), Some("0"));
+}

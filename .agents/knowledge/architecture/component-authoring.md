@@ -28,11 +28,19 @@ Within a `<script>` block, the following fields are recognized:
 
 | Field | Type | Description |
 |---|---|---|
+| `prop max_items: u8 = 7;` | Observed input | Maps to `max-items`. Supports Rust integers, `String` and presence-based `bool` with a false default. |
 | `name: Type = init;` | State field | Declares a reactive or static value. `Type` is a Rust type (e.g., `u32`, `String`, `bool`). `init` is the initializer. |
 | `fn handler(&mut self, window: &mut Window) { ... }` | Method | Rust method that receives `window` and can dispatch events, mutate DOM, etc. |
 | `name: Type = init;` may span multiple lines | — | Field initializers may span multiple lines (a `vec![...]` over several rows); the parser accumulates until brackets balance and the declaration terminates with `;` (brackets inside string literals count — keep them balanced in initializers). |
 | Tag names may contain `-` | — | The custom-element convention: the registered tag keeps its spelling while generated modules/structs use a sanitized identifier (`rust_ident`). |
 | The macro backend carries the original tag name via an optional `tag:` key. |
+
+Generated constructors read props before mounting. Subsequent changes go through
+`Window::set_attribute` and `Window::remove_attribute`. The generated observation
+hooks compare converted values before rendering. Invalid integers use the default
+and warn in debug builds. Parent boolean bindings remove false attributes.
+See [cards](../../../examples/cards/README.md) for the public API and
+`cargo test -p weber-cards` for compiled fixtures across the three backends.
 
 ### Static vs. Reactive Value Distinctions
 
@@ -211,7 +219,7 @@ window.document().dom().attach_shadow_with(host_node, closed, delegatesFocus) �
 
 ### Scoped Stylesheets
 
-`Component::stylesheet()` returns a CSS string that matches **only inside this component's shadow trees**:
+`Component::stylesheet()` returns CSS scoped to the instance. Ordinary selectors match private shadow elements:
 
 ```rust
 fn stylesheet(&self) -> &'static str {
@@ -224,7 +232,17 @@ fn stylesheet(&self) -> &'static str {
 - Inheritance and inline styles cross the boundary as before (from host → component)
 - Per-shadow-root scoping: each component gets its own scoping layer
 
-### `::part` / `::slotted` Styling
+### Slots and scoped styling
+
+The parser preserves slot elements and fallback subtrees. Legacy `TNode::Slot`
+also mounts a real slot. Use the DOM's `assigned_slot` and `assigned_nodes`
+for assignment, `projected_children` for fallback and `composed_parent` for
+event paths and inheritance. DOM parentage stays unchanged. The first slot of
+each name wins. Slot notifications compare ordered IDs once changes are pending.
+
+- `:host` and `:host(compound)` target the owning host and can prefix descendant selectors.
+- `slot[name="header"]::slotted(.title)` matches the assigned element itself.
+- Normal outer rules win across a boundary, and important inner rules win. Inline styles participate in the element's own scope.
 
 - `host::part(name)` in the outer scope (including page CSS) styles elements with `part="name"` inside the shadow tree
 - `::slotted(compound)` inside a component's stylesheet styles its **direct light children** assigned to a `<slot>` (tag/class/`*` compounds)

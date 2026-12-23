@@ -1,0 +1,16 @@
+[package]
+name = "weber-cards"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+app = { path = "../../crates/app", features = ["run"] }
+ui = { path = "../../crates/ui" }
+widgets = { path = "../../crates/widgets" }
+
+[build-dependencies]
+app = { path = "../../crates/app" }
+
+[dev-dependencies]
+weber-macros = { path = "../../crates/macros" }

@@ -36,6 +36,8 @@ pub struct ComponentFile {
 
 #[derive(Debug)]
 pub struct FieldDecl {
+    /// Observed host attribute for a prop, absent for ordinary state.
+    pub attribute: Option<String>,
     pub name: String,
     pub ty: String,
     pub init: String,
@@ -44,7 +46,7 @@ pub struct FieldDecl {
 /// One node in the template IR.
 #[derive(Debug, Clone)]
 pub enum TNode {
-    /// `<slot name=...>` passthrough of light-DOM children.
+    /// Legacy Rust shorthand. Parsed slots are ordinary elements.
     Slot { name: Option<String>, id: usize },
     /// `{#await expr}pending{:then value}...{:catch error}...{/await}`.
     Await {
@@ -193,6 +195,14 @@ fn parse_script(script: &str, file: &mut ComponentFile) -> Result<(), String> {
     let mut lines = script.lines();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
+        let prop = trimmed
+            .strip_prefix("prop")
+            .and_then(|rest| rest.strip_prefix(char::is_whitespace))
+            .map(str::trim_start);
+        let trimmed = prop.unwrap_or(trimmed);
+        if prop.is_some() && !is_field_decl_start(trimmed) {
+            return Err(format!("malformed prop declaration: {line}"));
+        }
         if is_field_decl_start(trimmed) {
             let mut decl = trimmed.to_string();
             while !field_decl_complete(&decl) {
@@ -204,12 +214,42 @@ fn parse_script(script: &str, file: &mut ComponentFile) -> Result<(), String> {
             }
             let (name, ty, init) = split_field_decl(&decl)
                 .ok_or_else(|| format!("malformed field declaration: {decl}"))?;
-            file.fields.push(FieldDecl { name, ty, init });
+            let attribute = if prop.is_some() {
+                if init.is_empty() {
+                    return Err(format!("missing default for prop {name}"));
+                }
+                match ty.as_str() {
+                    "bool" if init != "false" => {
+                        return Err(format!("bool prop {name} must default to false"));
+                    }
+                    "bool" | "String" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8"
+                    | "i16" | "i32" | "i64" | "i128" | "isize" => {}
+                    _ => return Err(format!("unsupported prop type {ty} for {name}")),
+                }
+                let attr = name.replace('_', "-").to_ascii_lowercase();
+                if file
+                    .fields
+                    .iter()
+                    .any(|f| f.attribute.as_ref() == Some(&attr))
+                {
+                    return Err(format!("duplicate prop attribute {attr}"));
+                }
+                Some(attr)
+            } else {
+                None
+            };
+            file.fields.push(FieldDecl {
+                name,
+                ty,
+                init,
+                attribute,
+            });
         } else {
             impl_lines.push(line);
         }
     }
-    file.impl_src = impl_lines.join("\n");
+    file.impl_src.push_str(&impl_lines.join("\n"));
+    file.impl_src.push('\n');
     Ok(())
 }
 
@@ -459,13 +499,6 @@ impl<'a> TemplateParser<'a> {
             kids
         };
         let id = self.id();
-        if tag == "slot" && children.is_empty() {
-            let name = attrs.iter().find_map(|a| match a {
-                TAttr::Static { name, value } if name == "name" => Some(value.clone()),
-                _ => None,
-            });
-            return Ok(TNode::Slot { name, id });
-        }
         Ok(TNode::Element {
             tag,
             attrs,
@@ -743,6 +776,38 @@ fn noop(&mut self) {}
                 assert_eq!(catch_var, "e");
             }
             _ => panic!("await"),
+        }
+    }
+
+    #[test]
+    fn props_and_slots_keep_their_public_names() {
+        let file = parse_component(
+            r#"<script>
+prop max_items: u8 = 3;
+prop compact: bool = false;
+count: usize = 0;
+</script><slot name="header" class="heading"></slot><slot>fallback</slot>"#,
+        )
+        .unwrap();
+        assert_eq!(file.fields[0].attribute.as_deref(), Some("max-items"));
+        assert_eq!(file.fields[1].attribute.as_deref(), Some("compact"));
+        assert_eq!(file.fields[2].attribute, None);
+        assert!(
+            matches!(&file.template[0], TNode::Element { tag, attrs, .. } if tag == "slot" && attrs.len() == 2)
+        );
+        assert!(
+            matches!(&file.template[1], TNode::Element { tag, children, .. } if tag == "slot" && !children.is_empty())
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_prop_contracts() {
+        for script in [
+            "prop compact: bool = true;",
+            "prop data: Vec<u8> = vec![];",
+            "prop max_items: u8 = 1;\nprop MAX_ITEMS: i32 = 2;",
+        ] {
+            assert!(parse_component(&format!("<script>{script}</script>")).is_err());
         }
     }
 

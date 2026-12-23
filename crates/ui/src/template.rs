@@ -21,6 +21,47 @@ pub use template::{TAttr, TNode, TSegment};
 
 use crate::{Document, NodeId};
 
+/// Generated bindings use presence for Rust booleans. The inherent method
+/// takes priority over the general string conversion at the expression site,
+/// so strings such as "false" and "" are still ordinary attribute values.
+#[doc(hidden)]
+pub struct Binding<'a, T: ?Sized>(pub &'a T);
+
+impl Binding<'_, bool> {
+    pub fn attribute(self) -> Option<String> {
+        self.0.then(String::new)
+    }
+}
+
+#[doc(hidden)]
+pub trait StringBinding {
+    fn attribute(self) -> Option<String>;
+}
+
+impl<T: ToString + ?Sized> StringBinding for Binding<'_, T> {
+    fn attribute(self) -> Option<String> {
+        Some(self.0.to_string())
+    }
+}
+
+/// Apply a generated binding through the component observation hooks.
+#[doc(hidden)]
+pub fn set_binding(window: &mut crate::Window, id: NodeId, name: &str, value: Option<String>) {
+    if window
+        .document()
+        .dom()
+        .element(id)
+        .and_then(|e| e.attr(name))
+        == value.as_deref()
+    {
+        return;
+    }
+    match value {
+        Some(value) => window.set_attribute(id, name, &value),
+        None => window.remove_attribute(id, name),
+    }
+}
+
 /// One item of a keyed `{#each}` block.
 #[derive(Clone, Debug)]
 pub struct EachItem {
@@ -54,11 +95,24 @@ pub enum Slot<S> {
         name: String,
         eval: Box<dyn Fn(&S, &str) -> String>,
     },
+    /// Generated per-item binding with boolean presence semantics.
+    ItemAttrBinding {
+        node: usize,
+        name: String,
+        eval: Box<dyn Fn(&S, &str) -> Option<String>>,
+    },
     /// `attr={expr}`.
     Attr {
         node: usize,
         name: String,
         eval: Box<dyn Fn(&S) -> String>,
+    },
+    /// Generated attribute, with removal for false boolean bindings.
+    AttrBinding {
+        node: usize,
+        name: String,
+        once: bool,
+        eval: Box<dyn Fn(&S) -> Option<String>>,
     },
     /// `class:name={expr}`.
     Class {
@@ -209,6 +263,18 @@ impl<S> Template<S> {
                         doc.set_text(id, eval(state));
                     }
                 }
+                Slot::AttrBinding {
+                    node,
+                    name,
+                    once: true,
+                    eval,
+                } => {
+                    if let Some(id) = self.mounted.borrow().ids[*node]
+                        && let Some(value) = eval(state)
+                    {
+                        doc.set_attribute(id, name, &value);
+                    }
+                }
                 Slot::OnceAttr { node, name, eval } => {
                     if let Some(id) = self.mounted.borrow().ids[*node] {
                         doc.set_attribute(id, name, &eval(state));
@@ -240,19 +306,19 @@ impl<S> Template<S> {
                     }
                 }
                 Slot::Once { .. } | Slot::OnceAttr { .. } => {} // evaluated at mount
+                Slot::AttrBinding {
+                    node,
+                    name,
+                    once,
+                    eval,
+                } => {
+                    if !once && let Some(id) = m.ids[*node] {
+                        set_binding(window, id, name, eval(state));
+                    }
+                }
                 Slot::Attr { node, name, eval } => {
                     if let Some(id) = m.ids[*node] {
-                        let new_val = eval(state);
-                        let cur = window
-                            .document()
-                            .dom()
-                            .element(id)
-                            .and_then(|e| e.attr(name))
-                            .unwrap_or("")
-                            .to_string();
-                        if cur != new_val {
-                            window.set_attribute(id, name, &new_val);
-                        }
+                        set_binding(window, id, name, Some(eval(state)));
                     }
                 }
                 Slot::Class { node, name, eval } => {
@@ -305,17 +371,14 @@ impl<S> Template<S> {
                     }
                 }
                 Slot::ItemText { .. } => {} // applied at each-build time
-                Slot::ItemAttr { .. } => {} // applied at each-build time
+                Slot::ItemAttr { .. } | Slot::ItemAttrBinding { .. } => {} // applied at each-build time
             }
         }
 
-        let item_attrs: Vec<(usize, &str, &dyn Fn(&S, &str) -> String)> = self
+        let item_attrs: Vec<_> = self
             .slots
             .iter()
-            .filter_map(|s| match s {
-                Slot::ItemAttr { node, name, eval } => Some((*node, name.as_str(), eval.as_ref())),
-                _ => None,
-            })
+            .filter(|slot| matches!(slot, Slot::ItemAttr { .. } | Slot::ItemAttrBinding { .. }))
             .collect();
 
         for (block, items) in rebuilds {
@@ -330,7 +393,7 @@ impl<S> Template<S> {
             // only considers nodes that are still mounted.
             let mut body_ids = Vec::new();
             collect_ids(&body, &mut body_ids);
-            for id in body_ids {
+            for &id in &body_ids {
                 m.instances.remove(&id);
                 if let Some(slot) = m.ids.get_mut(id) {
                     *slot = None;
@@ -347,15 +410,13 @@ impl<S> Template<S> {
                     }
                     String::new()
                 };
-                build_nodes(doc, anchor, &body, &mut resolve, &mut m);
+                build_nodes(window.document(), anchor, &body, &mut resolve, &mut m);
                 // Per-item attributes (e.g. `key={item}`) go on this
                 // iteration's nodes, before the next build overwrites
                 // the id anchors.
-                for (node, name, eval) in &item_attrs {
-                    if let Some(Some(id)) = m.ids.get(*node).copied() {
-                        doc.set_attribute(id, name, &eval(state, &item));
-                    }
-                }
+                bind_item(window, &item_attrs, state, &item, |node| {
+                    body_ids.contains(&node).then(|| m.ids[node]).flatten()
+                });
             }
         }
 
@@ -370,11 +431,10 @@ impl<S> Template<S> {
             })
             .collect();
         for (block, items) in keyed_rebuilds {
-            let doc = window.document();
             let (anchor, _) = m.anchors[&block];
             let body = each_body(&self.nodes, Some(block)).unwrap_or(&[]).to_vec();
             render_keyed(
-                doc,
+                window,
                 anchor,
                 &body,
                 items,
@@ -384,6 +444,30 @@ impl<S> Template<S> {
                 &mut m,
                 block,
             );
+        }
+    }
+}
+
+fn bind_item<S>(
+    window: &mut crate::Window,
+    attrs: &[&Slot<S>],
+    state: &S,
+    value: &str,
+    lookup: impl Fn(usize) -> Option<NodeId>,
+) {
+    for slot in attrs {
+        match slot {
+            Slot::ItemAttr { node, name, eval } => {
+                if let Some(id) = lookup(*node) {
+                    set_binding(window, id, name, Some(eval(state, value)));
+                }
+            }
+            Slot::ItemAttrBinding { node, name, eval } => {
+                if let Some(id) = lookup(*node) {
+                    set_binding(window, id, name, eval(state, value));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -399,13 +483,13 @@ struct KeyedItem {
 /// Keyed `{#each}` diffing: reuse nodes by key, update `ItemText`,
 /// reorder via `insert_before`, remove dropped keys, insert new keys.
 fn render_keyed<S>(
-    doc: &mut Document,
+    window: &mut crate::Window,
     anchor: NodeId,
     body: &[TNode],
     items: Vec<EachItem>,
     state: &S,
     item_texts: &[(usize, &dyn Fn(&S, &str) -> String)],
-    item_attrs: &[(usize, &str, &dyn Fn(&S, &str) -> String)],
+    item_attrs: &[&Slot<S>],
     m: &mut Mounted,
     block: usize,
 ) {
@@ -420,19 +504,18 @@ fn render_keyed<S>(
             // Re-apply per-item text for reused nodes (keyed stable, value may change).
             for (node, eval) in item_texts {
                 if let Some(dom) = k.ids.get(node).copied() {
-                    doc.set_text(dom, eval(state, value));
+                    window.document().set_text(dom, eval(state, value));
                 }
             }
-            for (node, name, eval) in item_attrs {
-                if let Some(&dom) = k.ids.get(node) {
-                    doc.set_attribute(dom, name, &eval(state, value));
-                }
-            }
+            bind_item(window, item_attrs, state, value, |node| {
+                k.ids.get(&node).copied()
+            });
             k.key = item.key.clone();
             next.push(k);
         } else {
             let mut template_ids = Vec::new();
             collect_ids(body, &mut template_ids);
+            let doc = window.document();
             let before = doc.dom().children(anchor).len();
             let mut resolve = |node_id: usize| -> String {
                 for (n, eval) in item_texts {
@@ -451,11 +534,9 @@ fn render_keyed<S>(
                     ids.insert(id, dom);
                 }
             }
-            for (node, name, eval) in item_attrs {
-                if let Some(&dom) = ids.get(node) {
-                    doc.set_attribute(dom, name, &eval(state, value));
-                }
-            }
+            bind_item(window, item_attrs, state, value, |node| {
+                ids.get(&node).copied()
+            });
             next.push(KeyedItem {
                 key: item.key.clone(),
                 roots,
@@ -464,6 +545,7 @@ fn render_keyed<S>(
         }
     }
 
+    let doc = window.document();
     // Drop keys no longer present.
     for (_, k) in by_key {
         for &r in &k.roots {
@@ -520,62 +602,6 @@ fn collect_ids(nodes: &[TNode], out: &mut Vec<usize>) {
                 collect_ids(then, out);
                 collect_ids(catch, out);
             }
-        }
-    }
-}
-
-/// Populate a `<slot>` element with cloned light-DOM children from
-/// its shadow host. `name` selects `slot="name"`; `None` = default
-/// slot. Unnamed/default light children go to the default slot.
-fn render_slot(doc: &mut Document, slot_el: NodeId, name: Option<&str>) {
-    // Find host: walk up to the shadow root, then its host.
-    let mut cur = slot_el;
-    let host = loop {
-        match doc.dom().parent(cur) {
-            Some(p) => {
-                if let Some(h) = doc.dom().shadow_host(p) {
-                    break Some(h);
-                }
-                cur = p;
-            }
-            None => break None,
-        }
-    };
-    let Some(host) = host else { return };
-    // Preserve original fallback content before re-projecting.
-    let fallback: Vec<NodeId> = doc.dom().children(slot_el).to_vec();
-    // Clear previously projected content (clones), keeping nothing else.
-    for c in doc.dom().children(slot_el).to_vec() {
-        doc.dom_mut().remove_child(c);
-    }
-    let want = name.unwrap_or("default");
-    let mut assigned: Vec<NodeId> = Vec::new();
-    for child in doc.dom().children(host).to_vec() {
-        let assigned_name = doc
-            .dom()
-            .element(child)
-            .and_then(|e| e.attr("slot"))
-            .map(|s| s.to_string());
-        let assigned_name = assigned_name.as_deref().unwrap_or("default");
-        let match_slot = if name.is_none() {
-            assigned_name == "default"
-        } else {
-            assigned_name == want
-        };
-        if match_slot {
-            assigned.push(child);
-        }
-    }
-    if assigned.is_empty() {
-        // Web Components: fallback renders only when NOTHING is
-        // assigned to the slot. Restore original fallback content.
-        for f in fallback {
-            doc.append(slot_el, f);
-        }
-    } else {
-        for child in assigned {
-            let clone = doc.dom_mut().clone_node(child, true);
-            doc.append(slot_el, clone);
         }
     }
 }
@@ -723,13 +749,13 @@ fn build_nodes(
                 m.anchors.insert(*id, (anchor, None));
             }
             NodeKind::Slot { name, id, .. } => {
-                // Passthrough: clone light-DOM children assigned to
-                // this slot (`slot="name"`, default `default`).
                 let slot_el = doc.create_element("slot");
                 doc.append(parent, slot_el);
                 m.ids[*id] = Some(slot_el);
                 m.instances.entry(*id).or_default().push(slot_el);
-                render_slot(doc, slot_el, name.as_deref());
+                if let Some(name) = name {
+                    doc.set_attribute(slot_el, "name", name);
+                }
             }
             NodeKind::Await {
                 pending,

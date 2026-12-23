@@ -1,7 +1,7 @@
 //! Slots/props + `<OtherComponent/>` composition + two-way `bind:`.
 
-use ui::template::{Slot, TAttr, TNode, TSegment, Template};
-use ui::{Document, NodeId};
+use ui::Document;
+use ui::template::{TNode, Template};
 
 // ---- slots ----------------------------------------------------------------
 
@@ -30,13 +30,18 @@ fn named_and_default_slots_receive_light_dom() {
 
     let shadow = doc.dom_mut().attach_shadow(host);
     tpl.mount(&mut doc, shadow, &());
-    let text = doc.text_content(shadow);
-    assert!(
-        text.contains("body"),
-        "default slot got light child: {text:?}"
-    );
-    assert!(
-        text.contains("HEAD"),
-        "named slot got slot=\"title\": {text:?}"
-    );
+    let default = tpl.node(0).unwrap();
+    let named = tpl.node(1).unwrap();
+    assert_eq!(doc.dom().assigned_nodes(default), [body]);
+    assert_eq!(doc.dom().assigned_nodes(named), [title]);
+    assert_eq!(doc.dom().parent(title), Some(host));
+    assert!(doc.text_content(shadow).is_empty());
+
+    fn rendered(layout: &ui::layout::LayoutBox, node: ui::NodeId) -> bool {
+        layout.text.as_ref().is_some_and(|run| run.node == node)
+            || layout.children.iter().any(|child| rendered(child, node))
+    }
+    let layout = doc.layout_tree((400., 300.));
+    assert!(rendered(layout, body));
+    assert!(rendered(layout, t));
 }

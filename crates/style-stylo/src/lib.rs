@@ -8,10 +8,8 @@
 //! anything the value layer can't parse is ignored exactly like
 //! unknown properties.
 //!
-//! Not used (see docs/spec-coverage.md): at-rule evaluation (`@media`
-//! rules are skipped, not matched), custom properties (`--x` /
-//! `var()`), pseudo-elements (`::before` …), and computed-value types
-//! beyond the shared vocabulary.
+//! Scoped sheets share the same parser and matcher. Shadow boundaries
+//! affect selector visibility, inheritance and cascade precedence.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -26,10 +24,11 @@ use selectors::context::{
 };
 use selectors::matching::{SelectorCaches, matches_selector};
 use selectors::{OpaqueElement, SelectorList};
-use style::properties::Importance;
+use style::properties::{
+    Importance, PropertyDeclaration, PropertyDeclarationId, declaration_block::AppendableValue,
+};
 use style::selector_parser::{SelectorImpl, SelectorParser};
 use style::servo_arc::Arc;
-use style::shared_lock::SharedRwLock;
 use style::stylesheets::{AllowImportRules, CssRule, Origin, Stylesheet, UrlExtraData};
 use style_core::{
     ComputedStyle, Length, StyleEngine, StyleMap, StyleState, apply_declarations,
@@ -45,7 +44,7 @@ struct Decl {
     important: bool,
     /// The typed declaration; consumed directly for length-valued
     /// properties, with `name`/`value` as the fallback layer.
-    typed: style::properties::PropertyDeclaration,
+    typed: Option<PropertyDeclaration>,
 }
 
 /// A stylesheet selector paired with its cascade identity.
@@ -244,19 +243,39 @@ fn parse_rules_inner(
         };
         let style_rule = style_rule.read_with(&guard);
         let block = style_rule.block.read_with(&guard);
+        // A var() shorthand serializes to empty strings on its pending
+        // longhands. Recover the original CSS once, at its cascade position,
+        // so the value layer can expand it after variable substitution.
+        let mut pending = HashSet::new();
         let decls: Vec<Decl> = block
             .declaration_importance_iter()
-            .map(|(decl, importance)| Decl {
-                name: serialize_id(decl.id()),
-                value: {
-                    let mut s = String::new();
-                    let _ = decl.to_css(&mut s);
-                    s
-                },
-                important: importance == Importance::Important,
-                // Preserve typed unit conversion for logical sizes and edges.
-                // Weber currently lays out horizontal LTR text only.
-                typed: decl.to_physical(style::logical_geometry::WritingMode::empty()),
+            .filter_map(|(decl, importance)| {
+                let important = importance == Importance::Important;
+                if let PropertyDeclaration::WithVariables(_) = decl
+                    && let PropertyDeclarationId::Longhand(id) = decl.id()
+                {
+                    for shorthand in id.shorthands() {
+                        if let Some(AppendableValue::Css(css)) =
+                            shorthand.get_shorthand_appendable_value(&[decl])
+                        {
+                            return pending.insert(shorthand.name()).then(|| Decl {
+                                name: shorthand.name().to_owned(),
+                                value: css.to_owned(),
+                                important,
+                                typed: None,
+                            });
+                        }
+                    }
+                }
+                let mut value = String::new();
+                let _ = decl.to_css(&mut value);
+                Some(Decl {
+                    name: serialize_id(decl.id()),
+                    value,
+                    important,
+                    // Weber currently lays out horizontal LTR text only.
+                    typed: Some(decl.to_physical(style::logical_geometry::WritingMode::empty())),
+                })
             })
             .collect();
         for selector in style_rule.selectors.slice() {
@@ -294,8 +313,6 @@ pub struct StyloEngine {
     keyframes: style_core::KeyframesMap,
     /// Component stylesheets keyed by their shadow root.
     scoped: std::collections::HashMap<NodeId, Vec<Rule>>,
-    /// `::slotted(...)` rules per scope: (compound, declarations).
-    scoped_slotted: std::collections::HashMap<NodeId, Vec<(String, Vec<(String, String)>)>>,
     /// Viewport for `@media` evaluation.
     media_size: (f32, f32),
     /// UA dark-mode flag for `prefers-color-scheme`.
@@ -316,17 +333,12 @@ impl StyloEngine {
         // read. `filter` itself needs no pref.
         static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
         static_prefs::set_pref!("layout.css.has-selector.enabled", true);
-        // `::slotted(...)` is only valid in shadow-tree styles; drop any
-        // document-scope uses so their selectors don't confuse the
-        // parser. Stylo handles ::part selectors directly.
-        let (css, _document_slotted) = style_core::decls::extract_slotted_rules(css);
-        let (rules, keyframes_all, font_faces) = parse_rules(&css, 0);
+        let (rules, keyframes_all, font_faces) = parse_rules(css, 0);
         let mut engine = StyloEngine {
             rules,
             keyframes_all,
             keyframes: style_core::KeyframesMap::new(),
             scoped: std::collections::HashMap::new(),
-            scoped_slotted: std::collections::HashMap::new(),
             media_size: (800.0, 600.0),
             dark_scheme: false,
             has_pseudo: false,
@@ -351,11 +363,6 @@ impl StyloEngine {
         for rule in self.rules.iter().chain(self.scoped.values().flatten()) {
             for decl in &rule.decls {
                 check(&decl.name);
-            }
-        }
-        for (_, declarations) in self.scoped_slotted.values().flatten() {
-            for (name, _) in declarations {
-                check(name);
             }
         }
         for entry in self.keyframes_all.values() {
@@ -475,7 +482,9 @@ impl<'a> Element for El<'a> {
     }
 
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.doc
+            .parent(self.node)
+            .is_some_and(|p| matches!(self.doc.kind(p), dom::NodeKind::ShadowRoot))
     }
 
     fn is_pseudo_element(&self) -> bool {
@@ -552,7 +561,7 @@ impl<'a> Element for El<'a> {
                 if n == self.node {
                     return true;
                 }
-                cur = self.doc.flat_parent(n);
+                cur = self.doc.composed_parent(n);
             }
             false
         };
@@ -562,17 +571,7 @@ impl<'a> Element for El<'a> {
                 self.hover_reads.borrow_mut().insert(self.node);
                 ancestor_or_self(self.state.hovered)
             }
-            Pc::FocusWithin => {
-                // True if self or any ancestor is focused.
-                let mut cur = Some(self.node);
-                while let Some(n) = cur {
-                    if self.state.focused == Some(n) {
-                        return true;
-                    }
-                    cur = self.doc.parent(n);
-                }
-                false
-            }
+            Pc::FocusWithin => ancestor_or_self(self.state.focused),
             Pc::Link | Pc::AnyLink => {
                 matches!(self.element().tag.as_str(), "a" | "area")
                     && self.element().attr("href").is_some()
@@ -606,7 +605,12 @@ impl<'a> Element for El<'a> {
     }
 
     fn is_html_slot_element(&self) -> bool {
-        false
+        self.element().tag == "slot"
+    }
+
+    fn assigned_slot(&self) -> Option<Self> {
+        let host = self.doc.parent(self.node)?;
+        self.related(self.doc.assigned_slot(host, self.node)?)
     }
 
     fn has_id(&self, id: &style::values::AtomIdent, case: CaseSensitivity) -> bool {
@@ -701,12 +705,8 @@ impl StyleEngine for StyloEngine {
     }
 
     fn set_scoped_styles(&mut self, scope: NodeId, css: &str) {
-        let (cleaned, slotted) = style_core::decls::extract_slotted_rules(css);
-        if !slotted.is_empty() {
-            self.scoped_slotted.insert(scope, slotted);
-        }
         let start = self.rules.len() as usize + self.scoped.values().map(Vec::len).sum::<usize>();
-        let (rules, kf, faces) = parse_rules(&cleaned, start);
+        let (rules, kf, faces) = parse_rules(css, start);
         self.font_faces.extend(faces);
         self.keyframes_all.extend(kf);
         self.rebuild_keyframes_filter();
@@ -716,15 +716,12 @@ impl StyleEngine for StyloEngine {
 
     fn compute_styles_with(&self, doc: &Document, state: &StyleState) -> StyleMap {
         let mut map = StyleMap::default();
-        // Tree-order walk (document + every shadow tree) gives
-        // correct inheritance: parents compute before children.
-        let mut roots = doc.tree_roots();
-        roots.reverse();
-        let mut stack: Vec<NodeId> = roots;
+        // A host's shadow subtree must precede its light children so
+        // assigned nodes can inherit the computed style of their slot.
+        let mut stack = vec![doc.root()];
         while let Some(node) = stack.pop() {
-            for &child in doc.children(node).iter().rev() {
-                stack.push(child);
-            }
+            stack.extend(doc.children(node).iter().rev().copied());
+            stack.extend(doc.shadow_root(node));
             if !doc.is_element(node) {
                 // Shadow roots (and the document node) have no style.
                 continue;
@@ -745,8 +742,9 @@ impl StyleEngine for StyloEngine {
         styles: &StyleMap,
         base: &dyn Fn(NodeId) -> Option<&'a ComputedStyle>,
     ) -> Option<Vec<(NodeId, ElementStyle)>> {
-        let chain =
-            |target| std::iter::successors(target, |&n| doc.flat_parent(n)).collect::<HashSet<_>>();
+        let chain = |target| {
+            std::iter::successors(target, |&n| doc.composed_parent(n)).collect::<HashSet<_>>()
+        };
         let old = chain(old_hover);
         let new = chain(state.hovered);
         // Parents must settle before children, even when both were
@@ -754,7 +752,7 @@ impl StyleEngine for StyloEngine {
         let mut pending = BTreeSet::new();
         for &source in old.symmetric_difference(&new) {
             for node in styles.hover_dependents(source) {
-                let depth = std::iter::successors(Some(node), |&n| doc.flat_parent(n)).count();
+                let depth = std::iter::successors(Some(node), |&n| doc.composed_parent(n)).count();
                 pending.insert((depth, node.0));
             }
         }
@@ -770,8 +768,13 @@ impl StyleEngine for StyloEngine {
             });
             let result = self.cascade_element(doc, node, state, parent);
             if !inherited_eq(base(node)?, &result.style) {
-                for &child in doc.children(node) {
-                    if doc.is_element(child) {
+                for child in doc
+                    .children(node)
+                    .iter()
+                    .copied()
+                    .chain(doc.assigned_nodes(node))
+                {
+                    if doc.is_element(child) && doc.composed_parent(child) == Some(node) {
                         pending.insert((depth + 1, child.0));
                     }
                 }
@@ -866,33 +869,49 @@ impl StyloEngine {
             pseudo: None,
             hover_reads: &reads,
         };
-        // Scope-aware matching: document rules match the light
-        // DOM only; a component's rules only its own shadow tree.
         let scope = style_core::scope_of(doc, node);
-        let mut matched: Vec<(u32, usize, &Decl)> = Vec::new();
-        let empty = Vec::new();
-        let rules: &[Rule] = match scope {
-            None => &self.rules,
-            Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
+        let sheet = |scope| match scope {
+            None => self.rules.as_slice(),
+            Some(sr) => self.scoped.get(&sr).map_or(&[][..], Vec::as_slice),
         };
-        // Match ::part in the host's scope, retaining Stylo's selector
-        // specificity, state, conditional rules and shorthand expansion.
-        let outer = if el.element().attr("part").is_some() {
-            el.containing_shadow_host()
-        } else {
-            None
-        };
-        let outer_rules = outer.map(|host| match style_core::scope_of(doc, host.node) {
-            Some(sr) => self.scoped.get(&sr).unwrap_or(&empty),
-            None => &self.rules,
-        });
-        for (part, sheet) in [
-            (false, rules),
-            (true, outer_rules.map_or(&[][..], Vec::as_slice)),
-        ] {
-            let start = matched.len();
-            for rule in sheet {
-                if rule.selector.is_part() != part
+        let rules = sheet(scope);
+        let owner = scope
+            .and_then(|sr| doc.shadow_host(sr))
+            .and_then(|host| el.related(host));
+        let defaults = doc
+            .default_style(node)
+            .map(parse_declarations)
+            .unwrap_or_default();
+        let inline = el
+            .element()
+            .attr("style")
+            .map(parse_inline)
+            .unwrap_or_default();
+
+        // Shadow contexts are compared before specificity. An inline style
+        // belongs to the element's own tree, even when it exposes a part.
+        #[derive(Clone, Copy)]
+        enum Target {
+            Host = -2,
+            Slotted = -1,
+            Local = 0,
+            Part = 1,
+        }
+        let mut matched = Vec::new();
+        let mut collect = |target: Target, source: Option<NodeId>, host: Option<El>| {
+            let rank = target as i8;
+            for rule in sheet(source) {
+                let selector = &rule.selector;
+                let eligible = match target {
+                    Target::Host => {
+                        selector.matches_featureless_host(false)
+                            != selectors::parser::MatchesFeaturelessHost::Never
+                    }
+                    Target::Slotted => selector.is_slotted(),
+                    Target::Local => !selector.is_part() && !selector.is_slotted(),
+                    Target::Part => selector.is_part(),
+                };
+                if !eligible
                     || rule
                         .media
                         .as_ref()
@@ -901,62 +920,42 @@ impl StyloEngine {
                 {
                     continue;
                 }
-                let matches = |ctx: &mut MatchingContext<SelectorImpl>| {
-                    matches_selector(&rule.selector, 0, None, el, ctx)
-                };
-                let matched_selector = if part {
-                    context.with_shadow_host(outer, matches)
-                } else {
-                    matches(&mut context)
-                };
-                if matched_selector {
+                if context
+                    .with_shadow_host(host, |ctx| matches_selector(selector, 0, None, el, ctx))
+                {
                     for decl in &rule.decls {
-                        matched.push((rule.specificity, rule.order, decl));
+                        let precedence = if decl.important { -rank } else { rank };
+                        matched.push((precedence, rule.specificity, rule.order, decl));
                     }
                 }
             }
-            matched[start..].sort_by_key(|&(spec, order, _)| (spec, order));
-        }
-        let mut slotted_decls = Vec::new();
-        if let Some(sr) = doc.parent(node).and_then(|host| doc.shadow_root(host))
-            && let Some(slotted) = self.scoped_slotted.get(&sr)
-        {
-            for (compound, decls) in slotted {
-                if style_core::decls::matches_compound(doc, node, compound) {
-                    slotted_decls.extend(decls);
-                }
-            }
-        }
-        let defaults = doc
-            .default_style(node)
-            .map(parse_declarations)
-            .unwrap_or_default();
-        let inline = doc
-            .element(node)
-            .and_then(|el| el.attr("style"))
-            .map(parse_declarations)
-            .unwrap_or_default();
-
-        // Collect variables first so each var() resolves at its original
-        // cascade position. A fallback must never replay over author CSS.
-        let custom = |important| {
-            matched.iter().filter_map(move |(_, _, d)| {
-                (d.important == important && d.name.starts_with("--"))
-                    .then_some((&d.name, &d.value))
-            })
         };
+        if let Some(root) = doc.shadow_root(node) {
+            collect(Target::Host, Some(root), Some(el));
+        }
+        if let Some(parent) = el.parent_element()
+            && let Some(root) = doc.shadow_root(parent.node)
+        {
+            // Stylo follows Element::assigned_slot for the slot combinator.
+            collect(Target::Slotted, Some(root), Some(parent));
+        }
+        collect(Target::Local, scope, owner);
+        if el.element().attr("part").is_some()
+            && let Some(host) = owner
+        {
+            let outer = style_core::scope_of(doc, host.node);
+            collect(Target::Part, outer, host.containing_shadow_host());
+        }
+        for decl in &inline {
+            matched.push((Target::Local as i8, u32::MAX, 0, decl));
+        }
+        matched.sort_by_key(|&(rank, spec, order, d)| (d.important, rank, spec, order));
+
+        // Resolve variables from the same cascade before applying values.
         for (name, value) in defaults
             .iter()
             .map(|(n, v)| (n, v))
-            .chain(custom(false))
-            .chain(
-                slotted_decls
-                    .iter()
-                    .copied()
-                    .chain(&inline)
-                    .map(|(n, v)| (n, v)),
-            )
-            .chain(custom(true))
+            .chain(matched.iter().map(|(_, _, _, d)| (&d.name, &d.value)))
         {
             if name.starts_with("--") {
                 style.custom.insert(name.clone(), value.clone());
@@ -973,11 +972,9 @@ impl StyloEngine {
         for decl in &defaults {
             apply_resolved(&mut style, decl);
         }
-        apply_sorted(&mut style, &matched, false);
-        for decl in slotted_decls.into_iter().chain(&inline) {
-            apply_resolved(&mut style, decl);
+        for (_, _, _, decl) in matched {
+            apply_decl(&mut style, decl);
         }
-        apply_sorted(&mut style, &matched, true);
 
         // Pseudo-elements: `::before`/`::after` styles inherit
         // from the host's computed style; their rules match
@@ -1003,7 +1000,9 @@ impl StyloEngine {
                     {
                         continue;
                     }
-                    if matches_selector(&rule.selector, 0, None, pel, &mut context) {
+                    if context.with_shadow_host(owner, |ctx| {
+                        matches_selector(&rule.selector, 0, None, pel, ctx)
+                    }) {
                         for decl in &rule.decls {
                             pmatched.push((rule.specificity, rule.order, decl));
                         }
@@ -1078,10 +1077,39 @@ fn apply_resolved(style: &mut ComputedStyle, decl: &(String, String)) {
 
 fn apply_sorted(style: &mut ComputedStyle, matched: &[(u32, usize, &Decl)], important: bool) {
     for (_, _, decl) in matched.iter().filter(|(_, _, d)| d.important == important) {
-        if !apply_typed(style, &decl.typed) {
-            apply_resolved(style, &(decl.name.clone(), decl.value.clone()));
-        }
+        apply_decl(style, decl);
     }
+}
+
+fn apply_decl(style: &mut ComputedStyle, decl: &Decl) {
+    if !decl
+        .typed
+        .as_ref()
+        .is_some_and(|typed| apply_typed(style, typed))
+    {
+        apply_resolved(style, &(decl.name.clone(), decl.value.clone()));
+    }
+}
+
+fn parse_inline(css: &str) -> Vec<Decl> {
+    parse_declarations(css)
+        .into_iter()
+        .map(|(name, mut value)| {
+            let important = value
+                .rsplit_once('!')
+                .is_some_and(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("important"));
+            if important {
+                value.truncate(value.rfind('!').unwrap());
+                value.truncate(value.trim_end().len());
+            }
+            Decl {
+                name,
+                value,
+                important,
+                typed: None,
+            }
+        })
+        .collect()
 }
 
 // ---- typed value extraction -------------------------------------------------

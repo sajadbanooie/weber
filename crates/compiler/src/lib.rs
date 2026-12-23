@@ -10,7 +10,7 @@
 //!   and expands at compile time.
 //!
 //! Component file contract: a `<script>` block with `name: Type =
-//! init;` field declarations (state) and method definitions
+//! init;` state fields, `prop name: Type = default;` inputs and methods
 //! (`fn handler(&mut self, window: &mut Window) {...}`); the rest is
 //! the template (see `template::parse_component`).
 //!
@@ -128,11 +128,73 @@ fn generated_footer() -> &'static str {
     "} // mod\n"
 }
 
+/// Both emitters use the same conversion at construction and on mutation.
+fn emit_fields(file: &ComponentFile, out: &mut String) {
+    for f in &file.fields {
+        let field = &f.name;
+        if let Some(attr) = &f.attribute {
+            out.push_str(&format!(
+                "            {field}: Self::__prop_{field}(window.document().dom().element(host).and_then(|e| e.attr({attr:?}))),\n"
+            ));
+        } else {
+            out.push_str(&format!("            {field}: {},\n", f.init));
+        }
+    }
+}
+
+fn emit_prop_conversions(file: &ComponentFile, out: &mut String) {
+    for f in &file.fields {
+        let Some(attr) = &f.attribute else { continue };
+        let (field, ty, init) = (&f.name, &f.ty, &f.init);
+        let expr = match ty.as_str() {
+            "bool" => "value.is_some()".into(),
+            "String" => format!("value.map(str::to_owned).unwrap_or_else(|| {{ {init} }})"),
+            _ => format!(
+                r#"match value {{
+                Some(raw) => raw.parse::<{ty}>().unwrap_or_else(|_| {{
+                    #[cfg(debug_assertions)]
+                    eprintln!("invalid {ty} for {attr}: {{:?}}, using default", raw);
+                    {init}
+                }}),
+                None => {{ {init} }},
+            }}"#
+            ),
+        };
+        out.push_str(&format!(
+            "    fn __prop_{field}(value: Option<&str>) -> {ty} {{ {expr} }}\n"
+        ));
+    }
+}
+
+fn emit_prop_observers(file: &ComponentFile, out: &mut String) {
+    let names: Vec<_> = file
+        .fields
+        .iter()
+        .filter_map(|f| f.attribute.as_deref())
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "    fn observed_attributes(&self) -> &[&str] {{ &{names:?} }}\n\
+         fn on_attribute_changed(&mut self, window: &mut Window, name: &str, value: Option<&str>) {{\n        match name {{\n"
+    ));
+    for f in &file.fields {
+        let Some(attr) = &f.attribute else { continue };
+        let field = &f.name;
+        out.push_str(&format!(
+            "            {attr:?} => {{ let next = Self::__prop_{field}(value); if self.{field} == next {{ return; }} self.{field} = next; }},\n"
+        ));
+    }
+    out.push_str("            _ => return,\n        }\n        self.__render(window);\n    }\n");
+}
+
 // ---- engine backend --------------------------------------------------------
 
 fn emit_component_engine(name: &str, file: &ComponentFile) -> Result<String, String> {
     let ident = rust_ident(name);
     let mut out = generated_header(name);
+    out.push_str("use ui::template::StringBinding as _;\n");
     out.push_str("use ui::{Component, Event, NodeId, Window};\n");
     out.push_str("use ui::template::{Slot, TAttr, Template, TNode, TSegment};\n\n");
 
@@ -156,14 +218,16 @@ fn emit_component_engine(name: &str, file: &ComponentFile) -> Result<String, Str
     out.push_str("    fn __node(&self, id: usize) -> Option<NodeId> {\n        self.__tmpl.node(id)\n    }\n");
     // User methods.
     out.push_str("\n");
+    emit_prop_conversions(file, &mut out);
     out.push_str(&file.impl_src);
     out.push_str("\n}\n\n");
 
     // Component impl: build + event dispatch.
     out.push_str(&format!("impl Component for {ident} {{\n"));
+    emit_prop_observers(file, &mut out);
     if !file.styles.is_empty() {
         out.push_str(&format!(
-            "    fn stylesheet(&self) -> &'static str {{\n        r####\"{styles}\"####\n    }}\n\n",
+            "    fn stylesheet(&self) -> &'static str {{\n        {styles:?}\n    }}\n\n",
             styles = file.styles
         ));
     }
@@ -178,9 +242,7 @@ fn emit_component_engine(name: &str, file: &ComponentFile) -> Result<String, Str
     out.push_str(&format!(
         "impl {ident} {{\n    pub fn __build(host: NodeId, window: &mut Window) -> Self {{\n        let mut s = Self {{\n"
     ));
-    for f in &file.fields {
-        out.push_str(&format!("            {}: {},\n", f.name, f.init));
-    }
+    emit_fields(file, &mut out);
     out.push_str("            __host: host,\n            __tmpl: Self::__template(),\n");
     out.push_str("        };\n        let root = window.document().dom_mut().attach_shadow(host);\n        s.__tmpl.mount(window.document(), root, &s);\n        s.__render(window);\n        s\n    }\n}\n");
     out.push_str(generated_footer());
@@ -195,6 +257,21 @@ fn emit_nodes(nodes: &[TNode]) -> String {
     }
     out.push(']');
     out
+}
+
+fn slot_element(name: &Option<String>, id: usize) -> TNode {
+    TNode::Element {
+        tag: "slot".into(),
+        attrs: name
+            .iter()
+            .map(|value| TAttr::Static {
+                name: "name".into(),
+                value: value.clone(),
+            })
+            .collect(),
+        children: Vec::new(),
+        id,
+    }
 }
 
 fn emit_node(n: &TNode) -> String {
@@ -225,9 +302,7 @@ fn emit_node(n: &TNode) -> String {
                 emit_nodes(body)
             )
         }
-        TNode::Slot { name, id } => {
-            format!("TNode::Slot {{ name: {name:?}.map(|s| s.to_string()), id: {id} }}")
-        }
+        TNode::Slot { name, id } => emit_node(&slot_element(name, *id)),
         TNode::Await {
             expr,
             then_var,
@@ -302,6 +377,23 @@ fn rt(expr: &str) -> String {
     expr.replace("self.", "state.")
 }
 
+/// Keep literal separators and whitespace between interpolations. Passing
+/// literals as arguments also keeps braces out of the format string.
+fn text_format(segments: &[TSegment], engine: bool) -> (String, String) {
+    let args = segments
+        .iter()
+        .map(|segment| match segment {
+            TSegment::Static(text) => format!("{text:?}"),
+            TSegment::Reactive(expr) | TSegment::Dynamic(expr) => {
+                let expr = if engine { rt(expr) } else { expr.to_owned() };
+                format!("({expr})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    ("{}".repeat(segments.len()), args)
+}
+
 fn emit_slots(state_ty: &str, nodes: &[TNode]) -> String {
     let mut out = String::new();
     emit_slots_into(nodes, state_ty, &mut out);
@@ -353,16 +445,13 @@ fn emit_slots_into(nodes: &[TNode], state_ty: &str, out: &mut String) {
             } => {
                 for attr in attrs {
                     match attr {
-                        TAttr::Bound { name, expr } => out.push_str(&format!(
-                            "Slot::Attr {{ node: {id}, name: {name:?}.into(), eval: Box::new(|state: &{state_ty}| -> String {{ ({e}).to_string() }}) }},",
-                            e = rt(expr)
-                        )),
-                        TAttr::Reactive { name, expr } | TAttr::Bind { name, expr } => out.push_str(&format!(
-                            "Slot::Attr {{ node: {id}, name: {name:?}.into(), eval: Box::new(|state: &{state_ty}| -> String {{ ({e}).to_string() }}) }},",
+                        TAttr::Bound { name, expr } | TAttr::Reactive { name, expr } | TAttr::Bind { name, expr } => out.push_str(&format!(
+                            "Slot::AttrBinding {{ node: {id}, name: {name:?}.into(), once: {once}, eval: Box::new(|state: &{state_ty}| ui::template::Binding(&({e})).attribute()) }},",
+                            once = matches!(attr, TAttr::Bound { .. }),
                             e = rt(expr)
                         )),
                         TAttr::ClassToggle { name, expr } => out.push_str(&format!(
-                            "Slot::Class {{ node: {id}, name: {name:?}.into(), eval: Box::new(|state: &{state_ty}| -> bool {{ ({e}) }}) }},",
+                            "Slot::Class {{ node: {id}, name: {name:?}.into(), eval: Box::new(|state: &{state_ty}| -> bool {{ {e} }}) }},",
                             e = rt(expr)
                         )),
                         _ => {}
@@ -374,9 +463,7 @@ fn emit_slots_into(nodes: &[TNode], state_ty: &str, out: &mut String) {
             TNode::Await {
                 expr,
                 then_var,
-                pending,
                 then,
-                catch,
                 id,
                 ..
             } => {
@@ -387,42 +474,17 @@ fn emit_slots_into(nodes: &[TNode], state_ty: &str, out: &mut String) {
                 emit_item_slots_into(then, state_ty, then_var, out);
             }
             TNode::Text { segments, id } => {
-                let once: Vec<&str> = segments
-                    .iter()
-                    .filter_map(|s| match s {
-                        TSegment::Dynamic(e) => Some(e.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !once.is_empty() {
-                    let placeholders = "{}".repeat(once.len());
-                    let args = once
-                        .iter()
-                        .map(|e| format!("({})", rt(e)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.push_str(&format!(
-                        "Slot::Once {{ node: {id}, eval: Box::new(|state: &{state_ty}| -> String {{ format!({placeholders:?}, {args}) }}) }},"
-                    ));
-                }
-                let reactive: Vec<&str> = segments
-                    .iter()
-                    .filter_map(|s| match s {
-                        TSegment::Reactive(e) => Some(e.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !reactive.is_empty() {
-                    let placeholders = "{}".repeat(reactive.len());
-                    let args = reactive
-                        .iter()
-                        .map(|e| format!("({})", rt(e)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    out.push_str(&format!(
-                        "Slot::Text {{ node: {id}, eval: Box::new(|state: &{state_ty}| -> String {{ format!({placeholders:?}, {args}) }}) }},"
-                    ));
-                }
+                let kind = if segments.iter().any(|s| matches!(s, TSegment::Reactive(_))) {
+                    "Text"
+                } else if segments.iter().any(|s| matches!(s, TSegment::Dynamic(_))) {
+                    "Once"
+                } else {
+                    continue;
+                };
+                let (placeholders, args) = text_format(segments, true);
+                out.push_str(&format!(
+                    "Slot::{kind} {{ node: {id}, eval: Box::new(|state: &{state_ty}| -> String {{ format!({placeholders:?}, {args}) }}) }},"
+                ));
             }
         }
     }
@@ -462,7 +524,7 @@ fn emit_item_slots_into(nodes: &[TNode], state_ty: &str, item: &str, out: &mut S
                         TAttr::Bound { name, expr }
                         | TAttr::Reactive { name, expr }
                         | TAttr::Bind { name, expr } => out.push_str(&format!(
-                            "Slot::ItemAttr {{ node: {id}, name: {name:?}.into(), eval: Box::new(|state: &{state_ty}, {item}: &str| -> String {{ ({e}).to_string() }}) }},",
+                            "Slot::ItemAttrBinding {{ node: {id}, name: {name:?}.into(), eval: Box::new(|state: &{state_ty}, {item}: &str| ui::template::Binding(&({e})).attribute()) }},",
                             e = rt(expr)
                         )),
                         _ => {}
@@ -538,22 +600,22 @@ fn emit_dispatch_into(nodes: &[TNode], engine: bool, out: &mut String) {
                 attrs,
                 children,
                 id,
-                ..
+                tag,
             } => {
                 for a in attrs {
-                    if let TAttr::Bind { name, expr } = a {
+                    if let TAttr::Bind { name, expr } = a
+                        && !tag.contains('-')
+                        && matches!(name.as_str(), "checked" | "value")
+                    {
                         let field = bind_field(expr);
-                        let (ev, value_expr) = if name == "checked" {
-                            ("Change", "window.document().element(event.target().unwrap()).is_some_and(|e| e.attr(\"checked\").is_some())".to_string())
+                        // Native checkbox and text widgets both dispatch Input.
+                        let value_expr = if name == "checked" {
+                            "window.document().dom().element(event.target().unwrap()).and_then(|e| e.attr(\"checked\")).is_some_and(|v| v != \"false\")"
                         } else {
-                            (
-                                "Input",
-                                "window.document().dom().element(event.target().unwrap()).and_then(|e| e.attr(\"value\").map(|s| s.to_string())).unwrap_or_else(|| window.document().text_content(event.target().unwrap()))"
-                                    .to_string(),
-                            )
+                            "window.document().dom().element(event.target().unwrap()).and_then(|e| e.attr(\"value\").map(|s| s.to_string())).unwrap_or_else(|| window.document().text_content(event.target().unwrap()))"
                         };
                         out.push_str(&format!(
-                            "        if let Event::{ev}(_) = event {{\n            if event.target().is_some_and(|t| {cond}) {{\n                self.{field} = {value_expr};\n                __changed = true;\n            }}\n        }}\n",
+                            "        if let Event::Input(_) = event {{\n            if event.target().is_some_and(|t| {cond}) {{\n                self.{field} = {value_expr};\n                __changed = true;\n            }}\n        }}\n",
                             cond = match_target(engine, *id, "t")
                         ));
                     }
@@ -612,6 +674,7 @@ fn emit_dispatch_into(nodes: &[TNode], engine: bool, out: &mut String) {
 fn emit_component_code(name: &str, file: &ComponentFile) -> Result<String, String> {
     let ident = rust_ident(name);
     let mut out = generated_header(name);
+    out.push_str("use ui::template::StringBinding as _;\n");
     out.push_str("use ui::{Component, Event, NodeId, Window};\n\n");
     out.push_str(&format!("pub struct {ident} {{\n"));
     for f in &file.fields {
@@ -621,9 +684,7 @@ fn emit_component_code(name: &str, file: &ComponentFile) -> Result<String, Strin
 
     out.push_str(&format!("impl {ident} {{\n"));
     out.push_str("    pub fn __build(host: NodeId, window: &mut Window) -> Self {\n        let mut s = Self {\n");
-    for f in &file.fields {
-        out.push_str(&format!("            {}: {},\n", f.name, f.init));
-    }
+    emit_fields(file, &mut out);
     out.push_str("            __host: host,\n            __ids: Vec::new(),\n        };\n");
     out.push_str("        let root = window.document().dom_mut().attach_shadow(host);\n");
     out.push_str(
@@ -634,6 +695,7 @@ fn emit_component_code(name: &str, file: &ComponentFile) -> Result<String, Strin
         "    fn __alloc(&mut self, id: usize, n: NodeId) {{ if self.__ids.len() <= id {{ self.__ids.resize(id + 1, None); }} self.__ids[id] = Some(n); }}\n"
     ));
     out.push_str("\n");
+    emit_prop_conversions(file, &mut out);
     out.push_str(&file.impl_src);
     out.push_str("\n}\n");
 
@@ -652,9 +714,10 @@ fn emit_component_code(name: &str, file: &ComponentFile) -> Result<String, Strin
     out.push_str("}\n\n");
 
     out.push_str(&format!("impl Component for {ident} {{\n"));
+    emit_prop_observers(file, &mut out);
     if !file.styles.is_empty() {
         out.push_str(&format!(
-            "    fn stylesheet(&self) -> &'static str {{\n        r####\"{styles}\"####\n    }}\n\n",
+            "    fn stylesheet(&self) -> &'static str {{\n        {styles:?}\n    }}\n\n",
             styles = file.styles
         ));
     }
@@ -687,8 +750,7 @@ fn emit_code_build(nodes: &[TNode], parent: &str, out: &mut String) {
                         )),
                         // `attr={expr}` — once, at build.
                         TAttr::Bound { name, expr } => out.push_str(&format!(
-                            "        window.document().set_attribute(el{id}, {name:?}, &({e}).to_string());\n",
-                            e = rt(expr)
+                            "        ui::template::set_binding(window, el{id}, {name:?}, ui::template::Binding(&({expr})).attribute());\n"
                         )),
                         _ => {}
                     }
@@ -699,49 +761,14 @@ fn emit_code_build(nodes: &[TNode], parent: &str, out: &mut String) {
                 emit_code_build(children, &format!("el{id}"), out);
             }
             TNode::Text { segments, id } => {
-                // Static text baked in; once-evaluated `{expr}` segments
-                // rendered at build; reactive segments start empty (the
-                // render pass fills them).
-                let mut has_dynamic = false;
-                let mut has_reactive = false;
-                let static_text: String = segments
-                    .iter()
-                    .filter_map(|s| match s {
-                        TSegment::Static(t) => Some(t.as_str()),
-                        TSegment::Dynamic(_) => {
-                            has_dynamic = true;
-                            None
-                        }
-                        TSegment::Reactive(_) => {
-                            has_reactive = true;
-                            None
-                        }
-                    })
-                    .collect();
-                out.push_str(&format!(
-                    "        let sp{id} = window.document().create_element(\"span\");\n"
-                ));
-                if has_dynamic {
-                    let once_exprs: Vec<String> = segments
-                        .iter()
-                        .filter_map(|s| match s {
-                            TSegment::Dynamic(e) => Some(format!("({})", rt(e))),
-                            _ => None,
-                        })
-                        .collect();
-                    let placeholders = "{}".repeat(once_exprs.len());
-                    let args = once_exprs.join(", ");
-                    out.push_str(&format!(
-                        "        let t{id} = window.document().dom_mut().create_text(format!({placeholders:?}, {args}));\n"
-                    ));
+                let text = if segments.iter().any(|s| matches!(s, TSegment::Reactive(_))) {
+                    "String::new()".to_owned()
                 } else {
-                    out.push_str(&format!(
-                        "        let t{id} = window.document().dom_mut().create_text({static_text:?});\n"
-                    ));
-                }
-                let _ = has_reactive;
+                    let (placeholders, args) = text_format(segments, false);
+                    format!("format!({placeholders:?}, {args})")
+                };
                 out.push_str(&format!(
-                    "        window.document().append(sp{id}, t{id});\n        window.document().append({parent}, sp{id});\n        self.__alloc({id}, sp{id});\n"
+                    "        let t{id} = window.document().dom_mut().create_text({text});\n        window.document().append({parent}, t{id});\n        self.__alloc({id}, t{id});\n"
                 ));
             }
             TNode::If { then, els, id, .. } => {
@@ -756,7 +783,8 @@ fn emit_code_build(nodes: &[TNode], parent: &str, out: &mut String) {
                     "        let an{id} = window.document().create_element(\"div\");\n        window.document().append({parent}, an{id});\n        self.__alloc({id}, an{id});\n"
                 ));
             }
-            TNode::Slot { .. } | TNode::Await { .. } => {}
+            TNode::Slot { name, id } => emit_code_build(&[slot_element(name, *id)], parent, out),
+            TNode::Await { .. } => {}
         }
     }
 }
@@ -770,7 +798,6 @@ fn emit_code_render(nodes: &[TNode], out: &mut String) {
                 els,
                 id,
             } => {
-                let cond = rt(cond);
                 out.push_str(&format!(
                     "        let c = ({cond});\n        if let Some(n) = self.__node({id}) {{ window.document().set_attribute(n, \"style\", if c {{ \"display: block;\" }} else {{ \"display: none;\" }}); }}\n"
                 ));
@@ -783,20 +810,8 @@ fn emit_code_render(nodes: &[TNode], out: &mut String) {
                 emit_code_render(els, out);
             }
             TNode::Text { segments, id } => {
-                let reactive: Vec<&str> = segments
-                    .iter()
-                    .filter_map(|s| match s {
-                        TSegment::Reactive(e) => Some(e.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                if !reactive.is_empty() {
-                    let placeholders = "{}".repeat(reactive.len());
-                    let args = reactive
-                        .iter()
-                        .map(|e| format!("({})", rt(e)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                if segments.iter().any(|s| matches!(s, TSegment::Reactive(_))) {
+                    let (placeholders, args) = text_format(segments, false);
                     out.push_str(&format!(
                         "        if let Some(n) = self.__node({id}) {{ window.document().set_text(n, format!({placeholders:?}, {args})); }}\n"
                     ));
@@ -811,13 +826,11 @@ fn emit_code_render(nodes: &[TNode], out: &mut String) {
                 for attr in attrs {
                     match attr {
                         TAttr::Reactive { name, expr } | TAttr::Bind { name, expr } => out.push_str(&format!(
-                            "        if let Some(n) = self.__node({id}) {{ window.document().set_attribute(n, {name:?}, &({e}).to_string()); }}\n",
-                            e = rt(expr)
+                            "        if let Some(n) = self.__node({id}) {{ ui::template::set_binding(window, n, {name:?}, ui::template::Binding(&({expr})).attribute()); }}\n"
                         )),
                         TAttr::ClassToggle { name, expr } => {
-                            let e = rt(expr);
                             out.push_str(&format!(
-                                "        if let Some(n) = self.__node({id}) {{ if ({e}) {{ window.document().add_class(n, {name:?}); }} else {{ window.document().remove_class(n, {name:?}); }} }}\n"
+                                "        if let Some(n) = self.__node({id}) {{ if {expr} {{ window.document().add_class(n, {name:?}); }} else {{ window.document().remove_class(n, {name:?}); }} }}\n"
                             ));
                         }
                         _ => {}
@@ -839,16 +852,9 @@ fn emit_code_render(nodes: &[TNode], out: &mut String) {
 /// Emits a thin file that expands the component via the proc macro —
 /// the template source stays inline in the user's crate.
 fn emit_component_macro(name: &str, source: &str) -> Result<String, String> {
-    // Validate now for good error messages at compile time of the
-    // source file, not the macro expansion.
-    template::parse_component(source)?;
-    let script = extract_script_block(source);
-    let template_html = source
-        .split("</script>")
-        .nth(if source.contains("<script>") { 1 } else { 0 })
-        .unwrap_or(source);
-    let mut out = generated_header(name);
-    out.push_str("weber_macros::component_impl! {\n");
+    // The macro itself emits the public module. Send the original source
+    // intact, including styles and markup before or between scripts.
+    let mut out = String::from("weber_macros::component_impl! {\n");
     let ident = rust_ident(name);
     out.push_str(&format!("    name: {ident},\n"));
     if ident != name {
@@ -856,19 +862,12 @@ fn emit_component_macro(name: &str, source: &str) -> Result<String, String> {
         // generated Rust names.
         out.push_str(&format!("    tag: {name:?},\n"));
     }
-    out.push_str(&format!("    script: r####\"{script}\"####,\n"));
-    out.push_str(&format!("    template: r####\"{template_html}\"####,\n"));
-    out.push_str("}\n");
-    Ok(out)
-}
-
-fn extract_script_block(source: &str) -> String {
-    if let Some(start) = source.find("<script>") {
-        if let Some(end) = source[start..].find("</script>") {
-            return source[start + "<script>".len()..start + end].to_string();
-        }
+    let mut hashes = "#".to_owned();
+    while source.contains(&format!("\"{hashes}")) {
+        hashes.push('#');
     }
-    String::new()
+    out.push_str(&format!("    source: r{hashes}\"{source}\"{hashes},\n}}\n"));
+    Ok(out)
 }
 
 #[cfg(test)]

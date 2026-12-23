@@ -1112,7 +1112,7 @@ impl Document {
                 }
                 anc = self
                     .doc
-                    .flat_parent(container)
+                    .composed_parent(container)
                     .and_then(|parent| self.scrollable_ancestor(parent));
             }
             if !adjusted {
@@ -1340,49 +1340,31 @@ impl Document {
         self.doc.assigned_nodes(slot)
     }
 
-    /// Diff slot assignments across the document and queue
-    /// `SlotChange` for every slot whose assignment changed
-    /// (including the first computation — per spec, the initial
-    /// assignment fires too).
-    pub(crate) fn check_slot_changes(&mut self) {
-        let mut hosts = Vec::new();
-        for root in self.doc.tree_roots() {
-            let mut stack = vec![root];
-            while let Some(n) = stack.pop() {
-                if let dom::NodeKind::Element(el) = self.doc.kind(n) {
-                    if el.shadow_root.is_some() {
-                        hosts.push(n);
-                    }
-                }
-                for &c in self.doc.children(n) {
-                    stack.push(c);
-                }
-            }
+    /// Store populated slots only. Absence and an empty assignment are
+    /// equivalent, including on initial mount and after a slot is removed.
+    pub(crate) fn check_slot_changes(&mut self, notified: &mut std::collections::HashSet<NodeId>) {
+        if !self.doc.take_slots_dirty() {
+            return;
         }
-        for host in hosts {
-            let Some(sr) = self.doc.shadow_root(host) else {
-                continue;
-            };
-            // All slot elements in this shadow tree.
-            let mut slots = Vec::new();
-            let mut stack = vec![sr];
-            while let Some(n) = stack.pop() {
-                if let dom::NodeKind::Element(el) = self.doc.kind(n) {
-                    if el.tag == "slot" {
-                        slots.push(n);
-                    }
+        let mut previous = std::mem::take(&mut self.slot_assignments);
+        for root in self.doc.tree_roots().into_iter().skip(1) {
+            self.doc.walk_from(root, &mut |doc, slot| {
+                if !doc.element(slot).is_some_and(|el| el.tag == "slot") {
+                    return;
                 }
-                for &c in self.doc.children(n) {
-                    stack.push(c);
-                }
-            }
-            for slot in slots {
-                let now = self.doc.assigned_nodes(slot);
-                let prev = self.slot_assignments.get(&slot).cloned();
-                if prev.as_deref() != Some(now.as_slice()) {
-                    self.slot_assignments.insert(slot, now);
+                let now = doc.assigned_nodes(slot);
+                let old = previous.remove(&slot).unwrap_or_default();
+                if old != now && notified.insert(slot) {
                     self.pending_events.push(Event::SlotChange { target: slot });
                 }
+                if !now.is_empty() {
+                    self.slot_assignments.insert(slot, now);
+                }
+            });
+        }
+        for slot in previous.into_keys() {
+            if notified.insert(slot) {
+                self.pending_events.push(Event::SlotChange { target: slot });
             }
         }
     }
@@ -1398,7 +1380,7 @@ impl Document {
             {
                 return Some(n);
             }
-            cur = self.doc.flat_parent(n);
+            cur = self.doc.composed_parent(n);
         }
         None
     }

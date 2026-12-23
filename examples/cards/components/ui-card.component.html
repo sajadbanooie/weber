@@ -1,0 +1,24 @@
+<style>
+  :host { display: block; margin-bottom: 20px; }
+  section {
+    background: var(--card-surface, white);
+    padding: var(--card-padding, 16px);
+    border-radius: 12px;
+  }
+  section.compact { padding: var(--card-padding, 8px); }
+  section.outlined { border: 1px solid #94a3b8; }
+  header { font-size: 18px; font-weight: bold; }
+</style>
+<script>
+prop variant: String = "plain".to_string();
+prop compact: bool = false;
+</script>
+<style>
+  ::slotted(h2) { margin: 0; font-size: 20px; }
+  footer { display: block; }
+</style>
+<section class:compact={self.compact} class:outlined={self.variant == "outlined"}>
+  <header part="header"><slot name="header">Notice</slot></header>
+  <slot></slot>
+  <footer part="footer"><slot name="footer"></slot></footer>
+</section>

@@ -175,6 +175,9 @@ a 2D context and read their tag's text as input.
 
 ### Examples
 
+- [`examples/cards`](examples/cards) — two instances of one component with
+  typed attributes, named slots, CSS variables and parts. Run
+  `cargo run -p weber-cards`.
 - [`examples/demo`](examples/demo) — the kitchen sink: every widget,
   canvas, SVG, transforms, animations, tag groups.
 - [`examples/notes`](examples/notes) — **Inkwell**, a complete notes

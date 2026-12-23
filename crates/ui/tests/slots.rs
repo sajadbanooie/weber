@@ -322,8 +322,7 @@ fn slotchange_fires_on_initial_and_on_reassignment() {
     }
     impl Component for SlotWatcher {
         fn on_event(&mut self, _window: &mut Window, event: &ui::Event) {
-            // SlotChange is non-composed: it stays in the shadow tree
-            // and reaches the component, not document listeners.
+            // The component observes changes to its own slots.
             if let ui::Event::SlotChange { target } = event {
                 self.changes.borrow_mut().push(Some(format!("{target:?}")));
             }
@@ -442,4 +441,132 @@ fn slotted_does_not_match_shadow_children_or_document_scope() {
             .any(|r| r.color == [0.0, 1.0, 0.0, 1.0] || r.color == [1.0, 0.0, 0.0, 1.0]),
         "::slotted matched nothing here"
     );
+}
+
+#[test]
+fn first_slot_wins_in_tree_order_and_later_slots_show_fallback() {
+    let mut w = Window::from_html(
+        r#"<my-card>text<input id="a" slot=""><input id="hidden" slot="missing"></my-card>"#,
+    );
+    register_card(&mut w);
+    w.pump();
+    let doc = w.document();
+    let host = doc.query_selector("my-card").unwrap();
+    let shadow = doc.dom().shadow_root(host).unwrap();
+    let card = doc.dom().children(shadow)[0];
+    let default = doc.dom().children(card)[1];
+    let text = doc.dom().children(host)[0];
+    let input = doc.by_id("a").unwrap();
+    let hidden = doc.by_id("hidden").unwrap();
+    let duplicate = doc.create_element("slot");
+    let fallback = doc.create_element("button");
+    doc.append(duplicate, fallback);
+    doc.append(shadow, duplicate);
+    assert_eq!(doc.assigned_nodes(default), [text, input]);
+    assert!(doc.assigned_nodes(duplicate).is_empty());
+    assert!(doc.assigned_nodes(card).is_empty());
+    assert_eq!(doc.dom().assigned_slot(host, input), Some(default));
+    assert_eq!(doc.dom().assigned_slot(host, hidden), None);
+    let tree = doc.layout_tree((400., 300.));
+    assert!(find(tree, fallback).is_some());
+    assert!(find(tree, hidden).is_none());
+    w.move_focus(true);
+    assert_eq!(w.active_element(), input);
+    w.move_focus(true);
+    assert_eq!(w.active_element(), fallback);
+    w.move_focus(true);
+    assert_eq!(w.active_element(), input);
+
+    let doc = w.document();
+    doc.insert_before(shadow, duplicate, Some(card));
+    assert_eq!(doc.dom().assigned_slot(host, input), Some(duplicate));
+    assert!(doc.assigned_nodes(default).is_empty());
+    assert!(find(doc.layout_tree((400., 300.)), fallback).is_none());
+    doc.set_attribute(duplicate, "name", "missing");
+    assert_eq!(doc.assigned_nodes(duplicate), [hidden]);
+    assert_eq!(doc.assigned_nodes(default), [text, input]);
+    doc.remove(duplicate);
+    assert_eq!(doc.dom().assigned_slot(host, hidden), None);
+    assert!(doc.assigned_nodes(duplicate).is_empty());
+}
+
+#[test]
+fn slotchange_compares_ordered_ids_and_coalesces_within_a_pump() {
+    use std::{cell::RefCell, rc::Rc};
+    let mut w = Window::from_html(r#"<my-card><p id="a">A</p><p id="b">B</p></my-card>"#);
+    let doc = w.document();
+    let host = doc.query_selector("my-card").unwrap();
+    let shadow = doc.dom_mut().attach_shadow(host);
+    let body = doc.create_element("slot");
+    let empty = doc.create_element("slot");
+    doc.append(shadow, body);
+    doc.append(shadow, empty);
+    let slots = [body, empty];
+    let a = doc.by_id("a").unwrap();
+    let b = doc.by_id("b").unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    for slot in slots {
+        let seen = seen.clone();
+        w.add_event_listener(slot, move |w, ev| {
+            if matches!(ev.event, ui::Event::SlotChange { .. }) {
+                seen.borrow_mut().push(slot);
+                if seen.borrow().len() == 2 {
+                    // A second change while delivering the first one.
+                    w.document().append(host, b);
+                }
+            }
+        });
+    }
+    w.pump();
+    assert_eq!(*seen.borrow(), [body]);
+    w.document().set_text_content(a, "edited");
+    w.document().set_attribute(b, "style", "color: red");
+    w.pump();
+    assert_eq!(*seen.borrow(), [body]);
+    w.document().append(host, a);
+    w.pump();
+    w.pump();
+    assert_eq!(*seen.borrow(), [body, body]);
+    assert_eq!(w.document().assigned_nodes(body), [a, b]);
+}
+
+#[test]
+fn descendants_follow_the_current_slot_on_the_event_path() {
+    use std::{cell::RefCell, rc::Rc};
+    let mut w = Window::from_html(
+        r#"<my-card><p id="group"><button id="child">click</button></p></my-card>"#,
+    );
+    register_card(&mut w);
+    w.pump();
+    let doc = w.document();
+    let host = doc.query_selector("my-card").unwrap();
+    let shadow = doc.dom().shadow_root(host).unwrap();
+    let card = doc.dom().children(shadow)[0];
+    let slots = doc.dom().children(card).to_vec();
+    let group = doc.by_id("group").unwrap();
+    let child = doc.by_id("child").unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    for slot in slots.iter().copied() {
+        let seen = seen.clone();
+        w.add_event_listener(slot, move |_, ev| {
+            if matches!(ev.event, ui::Event::Click(_)) {
+                seen.borrow_mut().push(slot);
+            }
+        });
+    }
+    for name in ["", "title", "missing"] {
+        w.document().set_attribute(group, "slot", name);
+        w.dispatch(ui::Event::Click(ui::MouseData {
+            target: Some(child),
+            x: 0.,
+            y: 0.,
+            button: ui::MouseButton::Left,
+            buttons: 0,
+            modifiers: ui::Modifiers::NONE,
+            detail: 1,
+            related_target: None,
+        }));
+        w.pump();
+    }
+    assert_eq!(*seen.borrow(), [slots[1], slots[0]]);
 }

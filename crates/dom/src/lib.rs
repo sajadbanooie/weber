@@ -72,6 +72,8 @@ pub struct Document {
     id_index: HashMap<String, NodeId>,
     /// shadow root -> its host element.
     shadow_hosts: HashMap<NodeId, NodeId>,
+    /// A mutation hint for slotchange delivery. Assignment queries are live.
+    slots_dirty: bool,
 }
 
 impl Document {
@@ -167,8 +169,8 @@ impl Document {
         self.shadow_hosts.get(&root).copied()
     }
 
-    /// Parent for inheritance, layout, and event paths: crosses
-    /// shadow boundaries (a shadow root's flat parent is its host).
+    /// Parent across shadow boundaries, ignoring projection. Use
+    /// `composed_parent` to follow an assigned child through its slot.
     pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
         if let NodeKind::ShadowRoot = self.kind(node) {
             return self.shadow_hosts.get(&node).copied();
@@ -189,71 +191,75 @@ impl Document {
         None
     }
 
-    /// The light-DOM children currently assigned to a slot element
-    /// (the inverse of `assigned_slot`).
+    /// The first slot with this name in shadow tree order. A nested
+    /// component's shadow root is outside this search.
+    fn first_slot(&self, host: NodeId, name: &str) -> Option<NodeId> {
+        let mut stack = vec![self.shadow_root(host)?];
+        while let Some(node) = stack.pop() {
+            if self
+                .element(node)
+                .is_some_and(|el| el.tag == "slot" && el.attr("name").unwrap_or("") == name)
+            {
+                return Some(node);
+            }
+            stack.extend(self.children(node).iter().rev().copied());
+        }
+        None
+    }
+
+    fn slot_name(&self, child: NodeId) -> &str {
+        self.element(child)
+            .and_then(|el| el.attr("slot"))
+            .unwrap_or("")
+    }
+
+    /// The ordered direct light children assigned to this slot, excluding fallback.
     pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
-        let Some(el) = self.element(slot) else {
+        let Some(el) = self.element(slot).filter(|el| el.tag == "slot") else {
+            return Vec::new();
+        };
+        let Some(host) = self.containing_component_host(slot) else {
             return Vec::new();
         };
         let name = el.attr("name").unwrap_or("");
-        // The slot's host owns the candidate light children.
-        let mut cur = slot;
-        let host = loop {
-            match self.flat_parent(cur) {
-                Some(p) if matches!(self.kind(p), NodeKind::ShadowRoot) => {
-                    break self.shadow_host(p);
-                }
-                Some(p) => cur = p,
-                None => return Vec::new(),
-            }
-        };
-        let Some(host) = host else { return Vec::new() };
+        if self.first_slot(host, name) != Some(slot) {
+            return Vec::new();
+        }
         self.children(host)
             .iter()
             .copied()
-            .filter(|&child| {
-                if matches!(self.kind(child), NodeKind::ShadowRoot) {
-                    return false;
-                }
-                match self.element(child).and_then(|c| c.attr("slot")) {
-                    Some(cs) => cs == name,
-                    None => name.is_empty(),
-                }
-            })
+            .filter(|&child| self.slot_name(child) == name)
             .collect()
     }
 
-    /// The slot element in this host's shadow tree that `child`
-    /// (a light-DOM child of the host) is assigned to — by `slot`
-    /// attribute, or the default (unnamed) slot. `None` if the host
-    /// has no shadow or no matching slot.
+    /// Only direct light children (including text) participate in assignment.
     pub fn assigned_slot(&self, host: NodeId, child: NodeId) -> Option<NodeId> {
-        // Only DIRECT light children can be slotted.
-        if self.parent(child) != Some(host) {
+        if self.parent(child) != Some(host) || matches!(self.kind(child), NodeKind::ShadowRoot) {
             return None;
         }
-        let sr = self.shadow_root(host)?;
-        let child_slot = self.element(child).and_then(|el| el.attr("slot"));
-        // Collect slot elements in the shadow tree.
-        let mut slots = Vec::new();
-        let mut stack = vec![sr];
-        while let Some(n) = stack.pop() {
-            if let NodeKind::Element(el) = self.kind(n) {
-                if el.tag == "slot" {
-                    slots.push(n);
-                }
-            }
-            for &c in self.children(n) {
-                stack.push(c);
-            }
+        self.first_slot(host, self.slot_name(child))
+    }
+
+    /// Ancestor traversal for composed events and focus, without changing
+    /// the DOM parent used for selector scope and component ownership.
+    pub fn composed_parent(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.flat_parent(node)?;
+        Some(self.assigned_slot(parent, node).unwrap_or(parent))
+    }
+
+    /// The nodes shown at a slot, or ordinary children outside a slot.
+    pub fn projected_children(&self, node: NodeId) -> std::borrow::Cow<'_, [NodeId]> {
+        let assigned = self.assigned_nodes(node);
+        if assigned.is_empty() {
+            std::borrow::Cow::Borrowed(self.children(node))
+        } else {
+            std::borrow::Cow::Owned(assigned)
         }
-        slots.into_iter().find(|&slot| {
-            let name = self
-                .element(slot)
-                .and_then(|el| el.attr("name"))
-                .unwrap_or("");
-            child_slot.map_or(name.is_empty(), |cs| cs == name)
-        })
+    }
+
+    /// Whether structural or slot-name mutations warrant diffing assignments.
+    pub fn take_slots_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.slots_dirty)
     }
 
     /// Every tree root: the document plus all shadow roots,
@@ -302,6 +308,7 @@ impl Document {
         }
         self.nodes[child.0 as usize].parent = Some(parent);
         self.nodes[parent.0 as usize].children.push(child);
+        self.slots_dirty = true;
         self.reindex_subtree(child);
     }
 
@@ -312,6 +319,11 @@ impl Document {
     }
 
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        if name == "slot"
+            || (name == "name" && self.element(node).is_some_and(|el| el.tag == "slot"))
+        {
+            self.slots_dirty = true;
+        }
         if let NodeKind::Element(el) = &mut self.nodes[node.0 as usize].kind {
             if name == "id" {
                 if let Some(old) = el.id.take() {
@@ -332,6 +344,11 @@ impl Document {
     /// `removeAttribute`: remove `name`, returning it to absent.
     /// Clears `id`/`class` bookkeeping (`id_index`, `classes`).
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) -> Option<String> {
+        if name == "slot"
+            || (name == "name" && self.element(node).is_some_and(|el| el.tag == "slot"))
+        {
+            self.slots_dirty = true;
+        }
         if let NodeKind::Element(el) = &mut self.nodes[node.0 as usize].kind {
             let old = el.attributes.remove(name);
             if name == "id" {
@@ -455,7 +472,7 @@ impl Document {
                     return true;
                 }
             }
-            cur = self.parent(n);
+            cur = self.composed_parent(n);
         }
         false
     }
@@ -486,6 +503,7 @@ impl Document {
                 .children
                 .retain(|&c| c != child);
             self.nodes[child.0 as usize].parent = None;
+            self.slots_dirty = true;
             self.deindex_subtree(child);
         }
     }
@@ -540,6 +558,7 @@ impl Document {
         };
         self.nodes[new.0 as usize].parent = Some(parent);
         self.nodes[parent.0 as usize].children.insert(pos, new);
+        self.slots_dirty = true;
         self.reindex_subtree(new);
         new
     }
@@ -558,6 +577,7 @@ impl Document {
         self.remove_child(old);
         self.nodes[new.0 as usize].parent = Some(parent);
         self.nodes[parent.0 as usize].children.insert(pos, new);
+        self.slots_dirty = true;
         old
     }
 

@@ -18,6 +18,28 @@
 //!   `<fieldset>`/`<legend>`.
 //! - Groups — `tabs`: `<ui-tabs>`/`<ui-tab>`/`<ui-panel>` (containment
 //!   and pair association, see `group`).
+//!
+//! ## Public styling and composition
+//!
+//! | Widget | Parts | Slots or theme variables |
+//! |---|---|---|
+//! | Button | — | Default slot, with `value` as fallback |
+//! | Checkbox, radio | `control` | — |
+//! | Switch | `track`, `thumb` | — |
+//! | Range | `track`, `fill`, `thumb` | — |
+//! | File input | `field` | — |
+//! | Text input, textarea | `field`, `value` | `--input-background`, `--input-border-color`, `--input-focus-border-color`, `--input-text-color`, `--input-placeholder-color`, `--input-caret-color` |
+//! | Select | `control`, `value`, `popup`, `option`, `selected` | `--select-background`, `--select-color`, `--select-border`, `--select-padding`, `--select-selected-background` |
+//! | Details | — | `summary` and default |
+//! | Fieldset | `field`, `legend` | `legend` and default |
+//! | Tabs | `tablist`, `tab` | Panels are assigned by the widget |
+//! | Splitter | `divider` | `primary`, `secondary` |
+//!
+//! Select menus and picker dialogs share `--popup-background`, `--popup-color`,
+//! `--popup-border-color`, `--popup-radius`, `--popup-shadow`,
+//! `--popup-item-background`, `--popup-selected-background` and
+//! `--popup-selected-color`. Set shared values on `:root` to reach dialogs
+//! mounted under the document body. Published names are compatibility commitments.
 
 mod button;
 mod choice;

@@ -35,7 +35,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 - `.agents/knowledge/architecture/dirty-model.md` — Full invalidation, restyling, viewport-aware style reuse, layout-only sizing, repainting, frame coalescing, gesture and animation motion, localized scrolling, transformed panel reuse and overlay damage tracking
 - `.agents/knowledge/architecture/event-system.md` — Full event system: 51 event types, capture/target/bubble phases, shadow boundary retargeting, default actions, component `on_event`, desktop IME, accessibility integration, and known gaps.
 - `.agents/knowledge/architecture/testing-infra.md` — Unit tests (`from_html`), headless GPU (`new_headless`), virtual clock (`advance_time`/`pump`), isolated Inkwell tests, font fixtures and CI
-- `.agents/knowledge/architecture/component-authoring.md` — `.component.html` syntax, three compilation backends (engine/code/macro), reactive vs static, shadow DOM, custom events/paint, registration, known limitations
+- `.agents/knowledge/architecture/component-authoring.md` — `.component.html` syntax, three compilation backends (engine/code/macro), reactive vs static, typed props, live slots, scoped CSS, [compiled cards example](../../examples/cards), custom events/paint, registration, known limitations
 - `.agents/knowledge/crates/` — Per-crate knowledge base (17 workspace crates; `app`, `style-core`, `style-stylo`, `paint`, `paint-wgpu`, and `ui` are populated, the rest have an `index.md` ready for documentation)
 
 ### CSS Features

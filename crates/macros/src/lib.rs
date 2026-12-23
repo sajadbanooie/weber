@@ -18,28 +18,33 @@ use proc_macro::TokenStream;
 /// the compiled component (same output as `--backend code`).
 #[proc_macro]
 pub fn component_impl(input: TokenStream) -> TokenStream {
-    let source = input.to_string();
-    let get = |key: &str| -> Option<String> {
-        // TokenStream string form: `name : my_widget , script : "..." ,`
-        let pat = format!("{key} :");
-        let start = source.find(&pat)? + pat.len();
-        let rest = source[start..].trim_start();
-        // Raw string literal r#"..."# or plain "..."
-        if let Some(stripped) = rest.strip_prefix("r#\"") {
-            let end = stripped.find("\"#")?;
-            Some(stripped[..end].to_string())
-        } else if let Some(stripped) = rest.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            Some(stripped[..end].to_string())
-        } else {
-            // Bare ident (the name).
-            let end = rest
-                .find(|c: char| c == ',' || c.is_whitespace())
-                .unwrap_or(rest.len());
-            Some(rest[..end].to_string())
+    // Read one token per value. Component source can contain commas,
+    // quoted strings and text that looks like another macro argument.
+    let mut args = std::collections::HashMap::new();
+    let mut tokens = input.into_iter();
+    while let Some(key) = tokens.next() {
+        if tokens.next().is_none_or(|t| t.to_string() != ":") {
+            return quote_err("expected ':' after argument name");
         }
-    };
-
+        let Some(value) = tokens.next() else {
+            return quote_err("expected argument value");
+        };
+        let literal = value.to_string();
+        let value = match literal.find('"') {
+            Some(start) => {
+                let Some(end) = literal.rfind('"').filter(|end| *end > start) else {
+                    return quote_err("expected string literal");
+                };
+                literal[start + 1..end].to_owned()
+            }
+            None => literal,
+        };
+        args.insert(key.to_string(), value);
+        if tokens.next().is_some_and(|t| t.to_string() != ",") {
+            return quote_err("expected ',' between arguments");
+        }
+    }
+    let mut get = |key: &str| args.remove(key);
     let Some(name) = get("name") else {
         return quote_err("component_impl! needs `name: ident`");
     };
@@ -50,7 +55,8 @@ pub fn component_impl(input: TokenStream) -> TokenStream {
     let template = get("template").unwrap_or_default();
 
     // Reassemble a component file and compile with the code backend.
-    let file_source = format!("<script>\n{script}\n</script>\n{template}");
+    let file_source =
+        get("source").unwrap_or_else(|| format!("<script>\n{script}\n</script>\n{template}"));
     match compiler::compile_component(&tag, &file_source, compiler::Backend::Code) {
         Ok(code) => code
             .parse()

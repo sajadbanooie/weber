@@ -1,0 +1,9 @@
+<script>
+visible: bool = false;
+text: String = String::new();
+fn toggle(&mut self, _window: &mut Window) { self.visible = !self.visible; }
+</script>
+<div on:click={toggle}>Toggle</div>
+<x-probe bind:enabled={self.visible}></x-probe>
+<input type="checkbox" bind:checked={self.visible} />
+<input bind:value={self.text} />

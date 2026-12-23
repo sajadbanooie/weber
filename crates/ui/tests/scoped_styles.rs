@@ -74,3 +74,23 @@ fn outer_scope_does_not_match_nested_component_shadow() {
     // outer scope; x-inner's <p> lives in its own scope.
     assert_eq!(scene_has(&mut window, [1.0, 0.0, 0.0, 1.0]), 0);
 }
+
+#[test]
+fn host_attributes_restyle_only_the_owning_shadow_tree() {
+    let mut window = Window::from_html("<x-card id='first' compact></x-card><x-card></x-card>");
+    register(
+        &mut window,
+        "x-card",
+        "section",
+        "
+        :host { display: block }
+        :host([compact]) section { background: #00ff00 }
+        x-card section { background: red }
+    ",
+    );
+    assert_eq!(scene_has(&mut window, [0., 1., 0., 1.]), 1);
+    let first = window.document().by_id("first").unwrap();
+    window.document().remove_attribute(first, "compact");
+    assert_eq!(scene_has(&mut window, [0., 1., 0., 1.]), 0);
+    assert_eq!(scene_has(&mut window, [1., 0., 0., 1.]), 0);
+}

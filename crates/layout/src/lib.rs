@@ -437,7 +437,7 @@ fn float_pass(
 
     // ---- (2) clearance ---------------------------------------------------
     fn is_ancestor(doc: &Document, anc: NodeId, mut node: NodeId) -> bool {
-        while let Some(p) = doc.flat_parent(node) {
+        while let Some(p) = doc.composed_parent(node) {
             if p == anc {
                 return true;
             }
@@ -1332,7 +1332,8 @@ fn is_inline_level(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
             match st.display {
                 Display::InlineBlock => true,
                 Display::Inline if is_replaced(doc, node) => true,
-                Display::Inline => doc.children(node).iter().all(|&c| {
+                Display::Inline if doc.shadow_root(node).is_some() => false,
+                Display::Inline => doc.projected_children(node).iter().all(|&c| {
                     is_inline_level(doc, styles, c)
                         || doc.element(c).is_some_and(|el| el.tag == "br")
                 }),
@@ -1468,7 +1469,7 @@ fn collect_flow(
             if decorated {
                 out.push(FlowEntry::Open(node, left, right));
             }
-            for &c in doc.children(node) {
+            for &c in doc.projected_children(node).iter() {
                 collect_flow(
                     doc, styles, c, vshift, avail, vp, intrinsics, scroll, atoms, out,
                 );
@@ -1995,40 +1996,6 @@ fn ifc_leaf(
     );
     taffy_node
 }
-/// The light-DOM children assigned to a `<slot>` element: children
-/// of the slot's host whose `slot` attribute names this slot (or, for
-/// the default slot, children with no `slot` attribute).
-fn slot_assignment(doc: &Document, slot: NodeId) -> Vec<NodeId> {
-    let Some(el) = doc.element(slot) else {
-        return Vec::new();
-    };
-    // The slot's name comes from its `name` attribute; an empty name
-    // is the default slot.
-    let slot_name = el.attr("name").unwrap_or("");
-    // The slot lives in a shadow tree; its host owns the light DOM.
-    let mut cur = slot;
-    let host = loop {
-        match doc.flat_parent(cur) {
-            Some(p) if matches!(doc.kind(p), dom::NodeKind::ShadowRoot) => {
-                break doc.shadow_host(p);
-            }
-            Some(p) => cur = p,
-            None => return Vec::new(),
-        }
-    };
-    let Some(host) = host else { return Vec::new() };
-    let mut out = Vec::new();
-    for &child in doc.children(host) {
-        let wanted = match doc.element(child).and_then(|el| el.attr("slot")) {
-            Some(name) => name == slot_name,
-            None => slot_name.is_empty(),
-        };
-        if wanted && !matches!(doc.kind(child), dom::NodeKind::ShadowRoot) {
-            out.push(child);
-        }
-    }
-    out
-}
 
 /// `avail` is the content width of this node's containing block.
 #[allow(clippy::too_many_arguments)]
@@ -2069,7 +2036,7 @@ fn build_node(
         );
         if leaf.aspect_ratio.is_some() {
             // Default stretch would overwrite the transferred cross size.
-            let parent = doc.flat_parent(node).and_then(|p| styles.get(p));
+            let parent = doc.composed_parent(node).and_then(|p| styles.get(p));
             if parent.is_none_or(|s| s.align_items.is_none()) {
                 leaf.align_self.get_or_insert(taffy::AlignSelf::Start);
             }
@@ -2126,32 +2093,6 @@ fn build_node(
                 tree, doc, styles, node, style, content, vp, intrinsics, scroll, ifcs, markers,
                 floats,
             );
-        } else if doc.element(node).is_some_and(|el| el.tag == "slot") {
-            // Slot: project the host's assigned light children here;
-            // fall back to the slot's own children when none.
-            let assigned = slot_assignment(doc, node);
-            if assigned.is_empty() {
-                children.extend(build_list(
-                    tree,
-                    doc,
-                    styles,
-                    style,
-                    None,
-                    doc.children(node),
-                    content,
-                    vp,
-                    intrinsics,
-                    scroll,
-                    ifcs,
-                    markers,
-                    floats,
-                ));
-            } else {
-                children.extend(build_list(
-                    tree, doc, styles, style, None, &assigned, content, vp, intrinsics, scroll,
-                    ifcs, markers, floats,
-                ));
-            }
         } else {
             children.extend(build_list(
                 tree,
@@ -2159,7 +2100,7 @@ fn build_node(
                 styles,
                 style,
                 Some(node),
-                doc.children(node),
+                &doc.projected_children(node),
                 content,
                 vp,
                 intrinsics,
@@ -2175,7 +2116,7 @@ fn build_node(
     // Center the anonymous line box inside a tall control. Keep the
     // normal block width for text-align and leave authored flex/grid alone.
     let flex_item = doc
-        .flat_parent(node)
+        .composed_parent(node)
         .and_then(|p| styles.get(p))
         .is_some_and(|s| s.display == Display::Flex);
     if children.len() == 1
@@ -2319,7 +2260,7 @@ fn containing_height(
     avail: f32,
     vp: (f32, f32),
 ) -> Option<f32> {
-    let mut parent = doc.flat_parent(node)?;
+    let mut parent = doc.composed_parent(node)?;
     while parent != doc.root() {
         let s = styles.get(parent)?;
         if s.display != Display::Inline {
@@ -2343,7 +2284,7 @@ fn containing_height(
                     .max(0.0),
             );
         }
-        parent = doc.flat_parent(parent)?;
+        parent = doc.composed_parent(parent)?;
     }
     Some(vp.1)
 }

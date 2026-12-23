@@ -1,0 +1,16 @@
+<!doctype html>
+<style>
+  body { margin: 32px; background: #e2e8f0; color: #172554; font: 16px sans-serif; }
+  ui-card.settings { --card-surface: #f1f5ff; --card-padding: 12px; }
+  ui-card.settings::part(footer) { display: flex; justify-content: flex-end; }
+  p { margin: 12px 0; }
+  button { padding: 8px 16px; background: #1d4ed8; color: white; border-radius: 6px; }
+</style>
+<ui-card id="settings" class="settings" variant="outlined" compact>
+  <h2 slot="header">Settings</h2>
+  <p>Changes apply to this device.</p>
+  <button id="save" slot="footer">Save changes</button>
+</ui-card>
+<ui-card id="status">
+  <p id="message">Everything is up to date.</p>
+</ui-card>

@@ -19,6 +19,23 @@ node, plus `StyleMap::pseudo` for `::before`/`::after`/`::backdrop`.
   filter grammar is shared by the engine and any widget-side styles.
 - `::backdrop` `backdrop-filter` reaches `PseudoStyles::backdrop`.
 
+## Component styles
+
+Stylo parses `:host`, `::slotted()` and `::part()` alongside ordinary
+selectors. The element adapter exposes the DOM's assigned slot. Matching
+sets the shadow host for the sheet being evaluated, and part rules are
+drawn only from the immediate enclosing scope. DOM ancestry still defines
+selector scope. Inheritance follows assigned slots, so a full style walk
+visits each host's shadow tree before its light children.
+
+The cascade compares importance and shadow context before specificity
+and source order. Outer normal and inner important declarations win.
+Inline style has priority within the element's own scope. Pending shorthand
+longhands with variables serialize as empty strings in Stylo. Recover the
+original shorthand once before resolving variables in the value layer.
+See `crates/style-stylo/tests/custom_props.rs` and
+`crates/ui/tests/scoped_styles.rs`.
+
 ## Relative selectors
 
 Stylo's Servo parser preference for `:has()` is enabled before stylesheets

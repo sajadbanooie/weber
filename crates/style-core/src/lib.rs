@@ -250,10 +250,10 @@ pub fn scope_of(doc: &dom::Document, mut node: dom::NodeId) -> Option<dom::NodeI
     None
 }
 
-/// Where an element inherits from: its flat parent, but a shadow
-/// root's children inherit from the host element.
+/// Assigned nodes inherit from their slot while selector scope follows
+/// the DOM. Children of shadow roots inherit from the host.
 pub fn inheritance_parent(doc: &dom::Document, node: dom::NodeId) -> Option<dom::NodeId> {
-    let p = doc.flat_parent(node)?;
+    let p = doc.composed_parent(node)?;
     if matches!(doc.kind(p), dom::NodeKind::ShadowRoot) {
         doc.flat_parent(p)
     } else {

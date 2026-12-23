@@ -1,0 +1,11 @@
+<style>div { background: red; }</style>
+<script>
+prop max_items: u8 = 7;
+prop label: String = "default".to_string();
+prop enabled: bool = false;
+count: usize = 0;
+fn bump(&mut self, _window: &mut Window) { self.count += 1; }
+</script>
+<style>div { background: blue; }</style>
+<div on:click={bump}>{=self.label}:{=self.max_items}:{=self.enabled}:{=self.count}</div>
+<slot name="move">First</slot><slot name="move">Second</slot><slot>Empty</slot>

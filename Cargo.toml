@@ -24,6 +24,7 @@ members = [
     "examples/features",
     "examples/starter",
     "examples/greenhouse",
+    "examples/cards",
 ]
 
 [workspace.dependencies]

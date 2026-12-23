@@ -1865,6 +1865,7 @@ impl Window {
         self.sweep_detached();
         self.activate_scripts();
         self.upgrade_components();
+        let mut notified_slots = std::collections::HashSet::new();
         let now = self.now();
         if self
             .selection_scroll
@@ -1892,7 +1893,7 @@ impl Window {
             }
             // Slot assignments may have changed with the mutations
             // above; diff and queue SlotChange before draining.
-            self.document.check_slot_changes();
+            self.document.check_slot_changes(&mut notified_slots);
             // Engine-produced events (Scroll, SlotChange).
             let pending = self.document.drain_pending_events();
             for event in pending {
@@ -1933,7 +1934,7 @@ impl Window {
             {
                 return cur;
             }
-            match self.document.dom().flat_parent(cur) {
+            match self.document.dom().composed_parent(cur) {
                 Some(p) => cur = p,
                 None => return self.document.root(),
             }
@@ -1948,27 +1949,9 @@ impl Window {
         let doc = self.document.dom();
         let mut path = vec![target];
         let mut cur = target;
-        while let Some(p) = doc.flat_parent(cur) {
+        while let Some(p) = doc.composed_parent(cur) {
             if matches!(doc.kind(cur), dom::NodeKind::ShadowRoot) && !composed {
                 break;
-            }
-            // Slot splice: arriving at a host from its LIGHT side
-            // whose shadow has a slot assigned to the TARGET — the
-            // flat tree continues through the slot, and the host is
-            // reached when the shadow-tree walk emerges, not here
-            // (pushing it now would put it in the path twice).
-            // (When arriving from the shadow root — `cur` is the
-            // ShadowRoot — the shadow tree was already traversed: no
-            // re-splice, or the path would loop.)
-            if !matches!(doc.kind(cur), dom::NodeKind::ShadowRoot)
-                && doc.is_element(p)
-                && doc.shadow_root(p).is_some()
-                && doc.assigned_slot(p, target).is_some()
-            {
-                let slot = doc.assigned_slot(p, target).unwrap();
-                path.push(slot);
-                cur = slot;
-                continue;
             }
             path.push(p);
             cur = p;

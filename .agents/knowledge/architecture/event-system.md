@@ -27,7 +27,7 @@ The system is designed to be **spec-compatible** with web browser event behavior
 | **ClipboardEvent** | `Cut`, `Copy`, `Paste` |
 | **FormEvent** | `Submit`, `Reset` |
 | **DragEvent** | `DragStart`, `Drag`, `DragEnd`, `DragEnter`, `DragOver`, `DragLeave`, `Drop` |
-| **Shadow DOM** | `SlotChange` (targeted at slot, composed but does not bubble) |
+| **Shadow DOM** | `SlotChange` (targeted at slot, composed and bubbles in Weber) |
 | **CSS Animations/Transitions** | `AnimationStart`, `AnimationEnd`, `AnimationIteration`, `TransitionStart`, `TransitionEnd`, `TransitionIteration`, `TransitionCancel` |
 | **UIEvent** | `Resize`, `Scroll`, `Select` |
 | **Custom** | `Custom { name, target, composed, detail }` |
@@ -72,7 +72,15 @@ pub fn default_prevented(&self) -> bool { /* whether prevent_default was called 
 - **Non-composed events**: target stays within the light DOM; shadow tree content is excluded.
 - **`MouseEnter`/`MouseLeave`**: fire on the full entered/left chain (not just direct parent/child). `related_target` is set to the node being entered/left.
 - **`PointerEnter`/`PointerLeave`**: similar chain tracking with `related_target`.
-- **Structural events** (`SlotChange`): targeted at the slot; composed (hosts observe their slots) but does not bubble.
+- **Structural events** — Weber sends `SlotChange` to the slot. The event bubbles and crosses the shadow boundary.
+
+### Live slot assignment
+
+`dom::Document::assigned_slot(host, child)` and `assigned_nodes(slot)` use the first matching slot in shadow tree order. Named or unnamed duplicates show fallback. Layout and Tab navigation use `projected_children`, which returns fallback children only when assignment is empty. The DOM parent stays unchanged, preserving selector scope and listener identity.
+
+`composed_parent` follows an assigned child through its slot. Event paths use this at each ancestor, so a click inside a projected subtree enters the correct slot even after reassignment. DOM membership and component ownership still follow the original tree.
+
+`Window::pump` checks ordered lists of assigned IDs after structural or slot-name mutations. A populated slot receives an initial notification. Delivery is coalesced per slot per pump, and changing text inside an assigned element does not change its assignment. See `crates/ui/tests/slots.rs` for the runtime cases.
 
 ### Listener Registration
 

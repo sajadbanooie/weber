@@ -774,28 +774,33 @@ the event a non-cancelable notification), so it cannot be prevented.
 Components receive their host's events via `Component::on_event`
 (per-element by design, delivered before listeners).
 
-**Done — scoped stylesheets:** component stylesheets (the
-`Component::stylesheet` method, or `<style>` blocks in compiled
-`.component.html` files) match ONLY inside their own shadow trees —
-document CSS no longer pierces the boundary, and scopes don't leak
-between siblings or into nested components. Per-shadow-root scoping;
-inheritance and inline styles cross as before. `Scroll` events are
-emitted on scroll (composed, spec order).
+**Done — scoped stylesheets and composition:** The [compiled cards
+fixture](../examples/cards/tests/backends.rs) exercises Engine, Code and
+Macro with the same component and page.
 
-**Done — `::part` / `::slotted`:** `host::part(name)` in the outer
-scope (including page CSS for top-level components) styles `part=`
-names inside the shadow tree; `::slotted(compound)` inside a
-component's stylesheet styles its DIRECT light children assigned to a
-`<slot>` (tag/class/`*` compounds). Slots still project light-DOM
-children without the full `HTMLSlotElement` API.
+- Direct light children, including text, keep their DOM parent and identity.
+  The first matching slot receives them in order. Other slots show fallback.
+  Unmatched children stay out of layout. Assignment queries, Tab order and
+  event paths follow changes. Populated slots signal an initial `slotchange`.
+  Further notifications compare ordered IDs and coalesce within a pump.
+- Style blocks retain source order across scripts. Ordinary selectors stay
+  in their tree. Scoped rules can use `:host`, `:host(compound)`, host
+  descendants, `::slotted(compound)` and slot qualifiers such as
+  `slot[name="header"]::slotted(.title)`. Assigned children inherit through
+  their slot. Outer rules can reach exposed parts across one boundary.
+  Normal outer declarations win across scopes. Important declarations
+  reverse that order. Inline declarations belong to the element's own scope.
+- Compiled `prop` inputs accept strings, presence booleans and Rust integers.
+  Initial attributes are read before mount. Window attribute changes update
+  converted values and preserve local state. Removal restores defaults.
+  See the [API tables and examples](../examples/cards/README.md).
 
 **Missing (documented):**
 - `passive` listener option; components cannot `preventDefault`
   (they receive `&Event`); at-target phase runs capture-then-bubble
   listeners rather than registration order. (`stopImmediatePropagation`
   implemented.)
-- Scoped `@media` is evaluated (against the viewport, like document
-  rules); `:host`/`:host-context` selectors.
+- `:host-context()`, `exportparts` and the full `HTMLSlotElement` API.
 - `attach_shadow_with(host, closed, delegatesFocus)` open/closed mode;
   `Element.shadowRoot` (`element_shadow_root`, `None` for `closed`);
   `delegatesFocus`; component `disconnected` lifecycle:

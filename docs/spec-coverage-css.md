@@ -32,7 +32,7 @@ joins the host's inline flow with spec collapsing. Gaps: no
 block-level pseudo boxes, pseudo content inside INLINE hosts isn't
 injected, `var()` in pseudo rules, animated pseudo rules, counters,
 `url()` content. `::backdrop`, `::slotted`, `::part`, `:host` status
-is listed in shadow-DOM coverage. (`:host` is not implemented.)
+is listed in [shadow DOM coverage](spec-coverage.md#components-shadow-dom-and-scripts-web-components--html-scripting).
 **Missing:** `:visited` (no
 history); `:lang()`
 (always false), form-state pseudo-classes (`:valid`, … —
