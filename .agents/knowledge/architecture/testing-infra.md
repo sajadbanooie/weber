@@ -60,7 +60,7 @@ fn timeout_fires_at_its_deadline_not_before() {
 **Location**: `crates/paint-wgpu/tests/`:
 - `offscreen.rs` — headless test scaffolding
 - `gradient.rs` — gradient pixel assertions
-- `font_face.rs` — font face registration + rendering (known flaky)
+- `font_face.rs` — font face registration + rendering with bundled fonts
 - `shaping.rs` — text shaping test
 - `inset_shadow.rs` — inset shadow rendering
 
@@ -127,11 +127,11 @@ assert_eq!(at(&px, 2, 2), [255, 255, 255, 255], "page background");
 
 These are full-app tests that boot the Inkwell notes application and drive real user interactions.
 
-In `app.rs`, `boot_isolated()` holds a mutex while setting the
-process-wide `INKWELL_STORE` override to a temporary path. The path
-includes the process ID and a sequence number. The guard restores the
-previous environment value and removes the temporary file before
-releasing the mutex.
+Inkwell integration tests call `common::boot(path)`. The generated entry
+point consumes a thread-local test path once per boot. This keeps parallel
+tests independent of the working directory and the user's `INKWELL_STORE`.
+Production seeds only missing notebooks. A failed load blocks writes for
+the session. A failed save keeps edits in memory for Ctrl+S to retry.
 
 **Test functions** cover:
 - Boot + entry point ran
@@ -245,14 +245,13 @@ cargo run -p notes   # Inkwell notes app
 
 ## Known Issues & Gotchas
 
-### 1. Flaky Font Tests
+### 1. Font fixtures and CI
 
-Two font tests are known flaky and need a pinned test font:
-
-- `inline::text_flows...` 
-- `pipeline::font_weight_changes_measurement`
-
-**Fix**: Pin a test font (add to the test font database with known metrics) so shaping behavior is deterministic.
+The inline and pipeline tests register both Weber Fixture faces with
+`common::fixture_fonts()` on the shaping thread. The layout and GPU
+font-face tests reuse the licensed subsets in `tests/fonts/`.
+GitHub Actions runs `cargo test --workspace --no-fail-fast` on Ubuntu
+with Mesa Vulkan for offscreen rendering and system fonts for fallback.
 
 ### 2. Debug vs Release
 
@@ -268,9 +267,8 @@ Two font tests are known flaky and need a pinned test font:
 
 ### 4. Test Isolation (Inkwell notes)
 
-- Tests in `app.rs` share one process and use a mutex to serialize changes to `INKWELL_STORE`.
-- `boot_isolated()` assigns a fresh store to each test. Subsequent `boot_app()` calls use that same store while the guard is held.
-- Separate integration test binaries have separate process environments.
+Keep the temporary directory returned by `boot_isolated()` alive for the
+test. Pass its path to `boot_app(dir.path())` to reopen the same notebook.
 
 ### 5. Virtual Clock Determinism
 
@@ -297,7 +295,7 @@ Two font tests are known flaky and need a pinned test font:
    - Use `log_window()` / `push()` for timer tests
    - Use `render()` + `at()` for pixel assertions
    - Use `click_exact()` helper for mouse click tests
-   - Use `boot_isolated()` + `StoreGuard` for Inkwell notes tests
+   - Use `boot_isolated()` + `tempfile::TempDir` for Inkwell notes tests
 
 4. **Update spec coverage** (docs/spec-coverage.md / focused splits) if the test covers a previously undocumented area
 
@@ -324,8 +322,8 @@ cargo test -p notes
 
 1. **Is the issue in event timing?** → Check if `pump()` is called after `advance_time`; verify microtasks are drained
 2. **Is the pixel assertion failing?** → Compare with the expected color; check if the test runs in debug (slower shaping) vs release; verify headless GPU is available
-3. **Is the Inkwell test failing?** → Check if `INKWELL_STORE` is properly isolated between tests; verify the mutex is held correctly; look for env var leaks
-4. **Is the test flaky (font-related)?** → This is a known issue; pin a test font or add a `#![ignore]` until fixed
+3. **Is the Inkwell test failing?** → Check the temporary notebook path and lifetime.
+4. **Is the test flaky (font-related)?** → Register the fixture fonts before layout.
 5. **Is the test hanging?** → Check for infinite loops in test code; verify RAF callbacks aren't re-registering indefinitely; check for deadlocks in mutex usage
 
 ## Related Documents in This Knowledge Base
@@ -404,25 +402,9 @@ fn gradients_render_correctly() {
 ### When Writing an Inkwell Notes Test
 
 ```rust
-fn booth_isolated() -> (ui::Window, StoreGuard) {
-    let guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let store = std::env::temp_dir().join(format!(
-        "inkwell-app-tests-{}-{}.json",
-        std::process::id(),
-        STORE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_file(&store);
-    unsafe { std::env::set_var("INKWELL_STORE", &store) };
-    let mut window = window();
-    window.set_viewport(VIEWPORT.0, VIEWPORT.1);
-    window.pump();
-    window.scene();
-    (window, StoreGuard(guard))
-}
-
 #[test]
 fn editing_typing_works() {
-    let (mut window, _guard) = booth_isolated();
+    let (mut window, _guard) = boot_isolated();
     // Type text, assert it appears in DOM
     // Use window.dispatch(Event::Input(...)) or keyboard input
     // Advance virtual clock to trigger autosave
@@ -445,7 +427,7 @@ cargo test -p ui -- inline::text_flows
 # Run the demo with features
 cargo run -p demo
 
-# Run notes tests (will be serialized by mutex)
+# Run notes tests
 cargo test -p notes
 ```
 

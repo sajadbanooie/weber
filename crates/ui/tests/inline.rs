@@ -2,6 +2,8 @@
 //! per-element styling, cross-boundary whitespace collapsing,
 //! hit-testing into links, and inline backgrounds.
 
+mod common;
+
 use ui::Window;
 
 fn boxes_with_text(window: &mut Window, needle: &str) -> Vec<ui::layout::LayoutBox> {
@@ -21,9 +23,10 @@ fn boxes_with_text(window: &mut Window, needle: &str) -> Vec<ui::layout::LayoutB
 
 #[test]
 fn text_flows_across_element_boundaries_on_one_line() {
+    common::fixture_fonts();
     let mut window = Window::from_html(
         r#"<p id="p">hello <b>bold</b> tail</p>
-        <style>p { width: 700px; }</style>"#,
+        <style>p { width: 700px; font-family: "Weber Fixture"; } b { font-weight: 700; }</style>"#,
     );
     window.pump();
     let hello = boxes_with_text(&mut window, "hello");
@@ -50,7 +53,6 @@ fn text_flows_across_element_boundaries_on_one_line() {
     // The bold run is bold (font weight from its element's style).
     let bold_run = bold[0].text.as_ref().unwrap();
     assert_eq!(bold_run.font.weight, 700, "span style applies to its run");
-    // Wait — <b> has no UA weight yet; set via CSS:
 }
 
 #[test]

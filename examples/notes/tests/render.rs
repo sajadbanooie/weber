@@ -1,6 +1,8 @@
 //! Real-GPU smoke test: the booted app renders to actual pixels, in
 //! both themes, via the headless wgpu backend.
 
+mod common;
+
 include!(concat!(env!("OUT_DIR"), "/app.rs"));
 
 use ui::paint::PaintBackend;
@@ -61,7 +63,8 @@ fn click_exact(window: &mut ui::Window, needle: &str) {
 
 #[test]
 fn renders_pixels_in_both_themes() {
-    let mut window = window();
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = common::boot(&dir.path().join("notes.json"));
     window.set_viewport(W as f32, H as f32);
     let px = render(&mut window);
 

@@ -15,7 +15,7 @@ use ui::{Event, NodeId, Window};
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 const WORD_GOAL: usize = 120;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Note {
     pub id: u64,
     pub title: String,
@@ -41,7 +41,7 @@ struct App {
     selected: Option<u64>,
     next_rev: u64,
     next_id: u64,
-    store: std::path::PathBuf,
+    store: Option<std::path::PathBuf>,
     filter: String,
     sort: Sort,
     dark: bool,
@@ -196,23 +196,41 @@ fn load_editor(w: &mut Window, app: &Rc<RefCell<App>>) {
     };
     let title_node = by_id(w, "note-title");
     let editor = by_id(w, "editor");
+    for node in [title_node, editor] {
+        if app.borrow().selected.is_none() {
+            w.set_attribute(node, "disabled", "");
+        } else {
+            w.remove_attribute(node, "disabled");
+        }
+    }
     w.set_attribute(title_node, "value", &title);
     w.set_attribute(editor, "value", &body);
-    set_save_state(w, "saved", false);
     update_stats(w, app);
 }
 
 /// Persist the notebook to disk (write-then-rename).
-fn persist(app: &Rc<RefCell<App>>) {
-    let (notes, store) = {
-        let app = app.borrow();
-        (app.notes.clone(), app.store.clone())
+fn persist(w: &mut Window, app: &Rc<RefCell<App>>) {
+    let app = app.borrow();
+    let Some(path) = &app.store else {
+        set_save_state(w, "load failed – not saved", true);
+        return;
     };
-    save_notes(&store, &notes);
+    match save_notes(path, &app.notes) {
+        Ok(()) => set_save_state(w, "saved", false),
+        Err(error) => {
+            eprintln!("Cannot save {}: {error}", path.display());
+            set_save_state(w, "save failed", true);
+        }
+    }
 }
 
 /// Write the editor contents back into the selected note.
 fn save_now(w: &mut Window, app: &Rc<RefCell<App>>) {
+    if app.borrow().selected.is_none() {
+        // Retry a failed deletion of the last note.
+        persist(w, app);
+        return;
+    }
     let title_node = by_id(w, "note-title");
     let editor = by_id(w, "editor");
     let title = value_of(w, title_node);
@@ -230,7 +248,7 @@ fn save_now(w: &mut Window, app: &Rc<RefCell<App>>) {
             changed
         };
         if changed {
-            app.next_rev += 1;
+            app.next_rev = app.next_rev.saturating_add(1);
             let rev = app.next_rev;
             app.notes.iter_mut().find(|n| n.id == id).unwrap().updated = rev;
         }
@@ -238,9 +256,9 @@ fn save_now(w: &mut Window, app: &Rc<RefCell<App>>) {
     };
     if changed {
         render_list(w, app);
-        persist(app);
     }
-    set_save_state(w, "saved", false);
+    // Ctrl+S must also retry an unchanged edit after a failed write.
+    persist(w, app);
     update_stats(w, app);
 }
 
@@ -278,11 +296,19 @@ fn select_note(w: &mut Window, app: &Rc<RefCell<App>>, id: u64) {
 }
 
 fn new_note(w: &mut Window, app: &Rc<RefCell<App>>) {
+    let pending = app.borrow_mut().autosave.take();
+    if let Some(timer) = pending {
+        w.clear_timer(timer);
+        save_now(w, app);
+    }
     {
         let mut app = app.borrow_mut();
-        app.next_id += 1;
+        app.next_id = app.next_id.wrapping_add(1);
+        while app.notes.iter().any(|note| note.id == app.next_id) {
+            app.next_id = app.next_id.wrapping_add(1);
+        }
         let id = app.next_id;
-        app.next_rev += 1;
+        app.next_rev = app.next_rev.saturating_add(1);
         let rev = app.next_rev;
         app.notes.insert(
             0,
@@ -292,7 +318,7 @@ fn new_note(w: &mut Window, app: &Rc<RefCell<App>>) {
     }
     load_editor(w, app);
     render_list(w, app);
-    persist(app);
+    persist(w, app);
     let title = by_id(w, "note-title");
     w.focus(title);
 }
@@ -301,149 +327,71 @@ fn delete_selected(w: &mut Window, app: &Rc<RefCell<App>>) {
     {
         let mut app = app.borrow_mut();
         let Some(id) = app.selected else { return };
+        if let Some(timer) = app.autosave.take() {
+            w.clear_timer(timer);
+        }
         app.notes.retain(|n| n.id != id);
         app.selected = app.notes.first().map(|n| n.id);
     }
-    persist(app);
+    persist(w, app);
     load_editor(w, app);
     render_list(w, app);
 }
 
 // ---- persistence -------------------------------------------------------------
 
-/// Where the notebook lives on disk: `$INKWELL_STORE` when set
-/// (tests), else `inkwell-notes.json` in the working directory.
-/// Unlike a web app there's no sandbox — the app just uses the fs.
+#[cfg(not(test))]
 fn store_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("INKWELL_STORE") {
-        return std::path::PathBuf::from(p);
-    }
-    std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("inkwell-notes.json")
+    std::env::var_os("INKWELL_STORE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "inkwell-notes.json".into())
 }
 
-fn json_str(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+#[cfg(test)]
+thread_local! {
+    pub static TEST_STORE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
-pub fn save_notes(path: &std::path::Path, notes: &[Note]) {
-    let mut out = String::from("[\n");
-    for (i, n) in notes.iter().enumerate() {
-        out.push_str(&format!(
-            "  {{\"id\": {}, \"updated\": {}, \"title\": {}, \"body\": {}}}{}\n",
-            n.id,
-            n.updated,
-            json_str(&n.title),
-            json_str(&n.body),
-            if i + 1 < notes.len() { "," } else { "" }
-        ));
-    }
-    out.push_str("]\n");
-    // Write-then-rename: never a half-written notebook.
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, out).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+#[cfg(test)]
+fn store_path() -> std::path::PathBuf {
+    TEST_STORE.take().expect("supply a temporary notebook before boot")
 }
 
-/// Parse one JSON string at the start of `input` (which begins with
-/// the opening quote); returns (value, bytes consumed).
-fn parse_json_str(input: &str) -> Option<(String, usize)> {
-    let mut out = String::new();
-    let mut chars = input.char_indices();
-    let (_, _) = chars.next().filter(|(_, c)| *c == '"')?;
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' => return Some((out, i + 1)),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let mut code = String::new();
-                        for _ in 0..4 {
-                            let (_, d) = chars.next()?;
-                            code.push(d);
-                        }
-                        let n = u32::from_str_radix(&code, 16).ok()?;
-                        out.push(char::from_u32(n)?);
-                    }
-                    _ => return None,
-                }
-            }
-            c => out.push(c),
-        }
+pub fn save_notes(path: &std::path::Path, notes: &[Note]) -> std::io::Result<()> {
+    // Keep the staging file on the same filesystem for atomic replacement.
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    serde_json::to_writer_pretty(&mut tmp, notes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub fn load_notes(path: &std::path::Path) -> std::io::Result<Vec<Note>> {
+    let bytes = std::fs::read(path)?;
+    let notes: Vec<Note> = serde_json::from_slice(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut ids = std::collections::HashSet::new();
+    if notes.iter().any(|note| !ids.insert(note.id)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "duplicate note ID"));
     }
-    None
-}
-
-fn field_num(line: &str, key: &str) -> Option<u64> {
-    let rest = field_str(line, key)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-fn field_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let at = line.find(key)? + key.len();
-    line[at..].trim_start().strip_prefix(':').map(str::trim_start)
-}
-
-pub fn load_notes(path: &std::path::Path) -> Option<Vec<Note>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut notes = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with('{') {
-            continue;
-        }
-        let id = field_num(line, "\"id\"")?;
-        let updated = field_num(line, "\"updated\"")?;
-        let (title, _) = parse_json_str(field_str(line, "\"title\"")?)?;
-        let (body, _) = parse_json_str(field_str(line, "\"body\"")?)?;
-        notes.push(Note { id, title, body, updated });
-    }
-    Some(notes)
-}
-
-/// The starting notebook: the saved one when present (and non-empty),
-/// else the seeds (persisted immediately so the store exists).
-fn initial_notes(path: &std::path::Path) -> Vec<Note> {
-    match load_notes(path) {
-        Some(notes) if !notes.is_empty() => notes,
-        _ => {
-            let seeds = seed_notes();
-            save_notes(path, &seeds);
-            seeds
-        }
-    }
+    Ok(notes)
 }
 
 pub fn main(window: &mut Window) {
-    let store = store_path();
-    let (notes, next_rev, next_id) = {
-        let notes = initial_notes(&store);
-        let max_id = notes.iter().map(|n| n.id).max().unwrap_or(0);
-        let max_rev = notes.iter().map(|n| n.updated).max().unwrap_or(0);
-        (notes, max_rev + 1, max_id + 100)
+    let path = store_path();
+    let (notes, store, seed) = match load_notes(&path) {
+        Ok(notes) => (notes, Some(path), false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (seed_notes(), Some(path), true)
+        }
+        Err(error) => {
+            // Never replace a notebook we could not read, even on a later autosave.
+            eprintln!("Cannot load {}: {error}", path.display());
+            (Vec::new(), None, false)
+        }
     };
+    let next_id = notes.iter().map(|n| n.id).max().unwrap_or(0);
+    let next_rev = notes.iter().map(|n| n.updated).max().unwrap_or(0);
     let selected = notes.first().map(|n| n.id);
     let app = Rc::new(RefCell::new(App {
         notes,
@@ -666,6 +614,13 @@ pub fn main(window: &mut Window) {
         });
     }
 
+    if seed {
+        persist(window, &app);
+    } else if app.borrow().store.is_none() {
+        set_save_state(window, "load failed – not saved", true);
+    } else {
+        set_save_state(window, "saved", false);
+    }
     // Initial paint: select the first note.
     load_editor(window, &app);
     render_list(window, &app);

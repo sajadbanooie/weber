@@ -34,7 +34,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 - `.agents/knowledge/architecture/paint-backend-abstraction.md` — `PaintBackend` trait + `Scene` vocabulary, per-side border rendering and elliptical corner masks, global paint order (`ORDER_RECT→ORDER_BACKDROP`), how to swap wgpu↔vello without touching layout/UI
 - `.agents/knowledge/architecture/dirty-model.md` — Full invalidation, restyling, viewport-aware style reuse, layout-only sizing, repainting, frame coalescing, gesture and animation motion, localized scrolling, transformed panel reuse and overlay damage tracking
 - `.agents/knowledge/architecture/event-system.md` — Full event system: 51 event types, capture/target/bubble phases, shadow boundary retargeting, default actions, component `on_event`, desktop IME, accessibility integration, and known gaps.
-- `.agents/knowledge/architecture/testing-infra.md` — Unit tests (`from_html`), headless GPU (`new_headless`), virtual clock (`advance_time`/`pump`), Inkwell notes E2E tests, known flakiness
+- `.agents/knowledge/architecture/testing-infra.md` — Unit tests (`from_html`), headless GPU (`new_headless`), virtual clock (`advance_time`/`pump`), isolated Inkwell tests, font fixtures and CI
 - `.agents/knowledge/architecture/component-authoring.md` — `.component.html` syntax, three compilation backends (engine/code/macro), reactive vs static, shadow DOM, custom events/paint, registration, known limitations
 - `.agents/knowledge/crates/` — Per-crate knowledge base (17 workspace crates; `app`, `style-core`, `style-stylo`, `paint`, `paint-wgpu`, and `ui` are populated, the rest have an `index.md` ready for documentation)
 
@@ -63,7 +63,7 @@ The knowledge base complements the code itself — it captures intent, constrain
 - Headless GPU test patterns (`WgpuBackend::new_headless`)
 - Virtual clock / `advance_time` testing
 - End-to-end test patterns (Inkwell notes)
-- Known flaky tests and their pinning (font tests)
+- Bundled font fixtures and headless Linux CI
 - Unit test files per crate (`crates/*/tests/`)
 
 ### TODO & Roadmap

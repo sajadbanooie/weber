@@ -4,52 +4,19 @@
 
 use std::time::Duration;
 
+mod common;
+
 include!(concat!(env!("OUT_DIR"), "/app.rs"));
 
 const VIEWPORT: (f32, f32) = (1000.0, 700.0);
 
-// Persistence isolation: tests share one process (one env), so a
-// mutex serializes them and each boots with a fresh temp store.
-static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static STORE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-struct StoreGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    store: std::path::PathBuf,
-    previous_store: Option<std::ffi::OsString>,
+fn boot_isolated() -> (ui::Window, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (boot_app(dir.path()), dir)
 }
 
-impl Drop for StoreGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.previous_store {
-                Some(previous) => std::env::set_var("INKWELL_STORE", previous),
-                None => std::env::remove_var("INKWELL_STORE"),
-            }
-        }
-        let _ = std::fs::remove_file(&self.store);
-    }
-}
-
-fn boot_isolated() -> (ui::Window, StoreGuard) {
-    let lock = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let store = std::env::temp_dir().join(format!(
-        "inkwell-app-tests-{}-{}.json",
-        std::process::id(),
-        STORE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    let _ = std::fs::remove_file(&store);
-    let guard = StoreGuard {
-        _lock: lock,
-        store,
-        previous_store: std::env::var_os("INKWELL_STORE"),
-    };
-    unsafe { std::env::set_var("INKWELL_STORE", &guard.store) };
-    (boot_app(), guard)
-}
-
-fn boot_app() -> ui::Window {
-    let mut window = window();
+fn boot_app(dir: &std::path::Path) -> ui::Window {
+    let mut window = common::boot(&dir.join("notes.json"));
     window.set_viewport(VIEWPORT.0, VIEWPORT.1);
     window.pump();
     window.scene();
@@ -300,7 +267,7 @@ fn release_smoke_creates_edits_and_reopens_a_note() {
     assert_eq!(item_titles(&mut window)[0], "fresh idea");
     drop(window);
 
-    let mut reopened = boot_app();
+    let mut reopened = boot_app(_guard.path());
     assert_eq!(item_titles(&mut reopened).len(), 7);
     assert_eq!(value_of(&mut reopened, "note-title"), "fresh idea");
     assert_eq!(
@@ -418,4 +385,77 @@ fn hovering_a_note_items_child_matches_item_hover() {
         })
         .count();
     assert!(matches > 0, "a .note-item shows its :hover border");
+}
+
+#[test]
+fn failed_autosave_can_be_retried_without_another_edit() {
+    let (mut window, dir) = boot_isolated();
+    let path = dir.path().join("notes.json");
+    // A directory at the destination reliably blocks replacement even as root.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    type_text(&mut window, "editor", "retry me");
+    window.advance_time(Duration::from_millis(900));
+    window.pump();
+    assert_eq!(text_of(&mut window, "save-state"), "save failed");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    std::fs::remove_dir(&path).unwrap();
+    let editor = window.document().by_id("editor").unwrap();
+    window.dispatch(ui::Event::KeyDown(ui::KeyData {
+        target: Some(editor),
+        key: "s".into(),
+        code: "KeyS".into(),
+        location: ui::KeyLocation::Standard,
+        modifiers: ui::Modifiers {
+            ctrl: true,
+            ..ui::Modifiers::NONE
+        },
+        repeat: false,
+    }));
+    window.pump();
+    assert_eq!(text_of(&mut window, "save-state"), "saved");
+    assert!(
+        entry::load_notes(&path).unwrap()[0]
+            .body
+            .contains("retry me")
+    );
+}
+
+#[test]
+fn invalid_notebook_is_preserved_even_after_creating_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.json");
+    let broken = r#"[{"id":1,"updated":1,"body":"","title":"intact"},"#;
+    std::fs::write(&path, broken).unwrap();
+    let mut window = boot_app(dir.path());
+    assert_eq!(
+        text_of(&mut window, "save-state"),
+        "load failed – not saved"
+    );
+    click_text(&mut window, "+ new note");
+    assert_eq!(
+        text_of(&mut window, "save-state"),
+        "load failed – not saved"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+}
+
+#[test]
+fn seed_write_failure_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = boot_app(&dir.path().join("missing"));
+    assert_eq!(text_of(&mut window, "save-state"), "save failed");
+}
+
+#[test]
+fn empty_notebook_stays_empty_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.json"), "[]").unwrap();
+    let mut window = boot_app(dir.path());
+    assert!(item_titles(&mut window).is_empty());
+    click_text(&mut window, "+ new note");
+    type_text(&mut window, "editor", "first");
+    window.advance_time(Duration::from_millis(900));
+    window.pump();
+    assert_eq!(value_of(&mut boot_app(dir.path()), "editor"), "first");
 }

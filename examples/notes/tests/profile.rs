@@ -1,5 +1,7 @@
 //! TEMPORARY profiling: where does per-mousemove time go?
 
+mod common;
+
 include!(concat!(env!("OUT_DIR"), "/app.rs"));
 
 use std::time::Instant;
@@ -43,7 +45,8 @@ fn moves(window: &mut ui::Window, label: &str) {
 
 #[test]
 fn profile_mousemove() {
-    let mut window = window();
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = common::boot(&dir.path().join("notes.json"));
     window.set_viewport(1000.0, 700.0);
     window.pump();
     let _ = window.scene();

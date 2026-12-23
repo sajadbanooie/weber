@@ -1,17 +1,9 @@
 //! Persistence: the notebook survives restarts, via a JSON file on
 //! disk (`INKWELL_STORE` overrides the location).
 
+mod common;
+
 include!(concat!(env!("OUT_DIR"), "/app.rs"));
-
-fn app_window() -> ui::Window {
-    window()
-}
-
-fn temp_store(tag: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("inkwell-test-{tag}-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
-}
 
 fn titles(window: &mut ui::Window) -> Vec<String> {
     let list = window.document().by_id("note-list").unwrap();
@@ -26,11 +18,10 @@ fn titles(window: &mut ui::Window) -> Vec<String> {
         .collect()
 }
 
-// One test function: the store path is a process-global env var, so
-// the scenarios run sequentially, never in parallel threads.
 #[test]
 fn boots_from_the_saved_notebook_and_persists_edits() {
-    let store = temp_store("roundtrip");
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("notes.json");
     std::fs::write(
         &store,
         r#"[
@@ -39,10 +30,7 @@ fn boots_from_the_saved_notebook_and_persists_edits() {
 "#,
     )
     .unwrap();
-    // Point the app at the fixture BEFORE booting.
-    unsafe { std::env::set_var("INKWELL_STORE", &store) };
-
-    let mut window = window();
+    let mut window = common::boot(&store);
     window.set_viewport(1000.0, 700.0);
     window.pump();
     window.scene();
@@ -88,7 +76,7 @@ fn boots_from_the_saved_notebook_and_persists_edits() {
     );
 
     // A second boot sees the edited notebook (no seed fallback).
-    let mut window2 = app_window();
+    let mut window2 = common::boot(&store);
     window2.set_viewport(1000.0, 700.0);
     window2.pump();
     window2.scene();
@@ -102,13 +90,8 @@ fn boots_from_the_saved_notebook_and_persists_edits() {
         .to_string();
     assert!(body2.ends_with("backslashx"), "second boot loads the edit");
 
-    unsafe { std::env::remove_var("INKWELL_STORE") };
-    let _ = std::fs::remove_file(&store);
-
-    // A missing store seeds and gets created.
-    let store2 = temp_store("fresh");
-    unsafe { std::env::set_var("INKWELL_STORE", &store2) };
-    let mut window3 = app_window();
+    let store2 = dir.path().join("fresh.json");
+    let mut window3 = common::boot(&store2);
     window3.set_viewport(1000.0, 700.0);
     window3.pump();
     window3.scene();
@@ -118,25 +101,22 @@ fn boots_from_the_saved_notebook_and_persists_edits() {
         saved2.contains("welcome to inkwell"),
         "seeds persisted: {saved2}"
     );
-    unsafe { std::env::remove_var("INKWELL_STORE") };
-    let _ = std::fs::remove_file(&store2);
 }
 
 #[test]
 fn codec_directly() {
-    let store = temp_store("codec");
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("codec.json");
     let notes = vec![entry::Note {
         id: 1,
         title: "saved \"quoted\" note".into(),
         body: "line one\nline two with \\backslash".into(),
         updated: 5,
     }];
-    entry::save_notes(&store, &notes);
+    entry::save_notes(&store, &notes).unwrap();
     let loaded = entry::load_notes(&store);
-    println!("loaded: {loaded:?}");
     let loaded = loaded.expect("parse");
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].title, notes[0].title);
     assert_eq!(loaded[0].body, notes[0].body);
-    let _ = std::fs::remove_file(&store);
 }

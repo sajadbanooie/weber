@@ -1,5 +1,7 @@
 //! End-to-end pipeline test: HTML in, Scene out.
 
+mod common;
+
 use ui::Document as Ui;
 
 const HTML: &str = r#"
@@ -221,8 +223,10 @@ fn runs_carry_source_for_hit_testing() {
 
 #[test]
 fn font_weight_changes_measurement() {
+    common::fixture_fonts();
     let html = r#"<div id="n">Weight</div><div id="b">Weight</div>
     <style>
+      #n, #b { font-family: "Weber Fixture"; }
       #n { font-weight: 400; }
       #b { font-weight: 700; }
     </style>"#;
