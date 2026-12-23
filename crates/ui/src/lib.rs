@@ -1818,6 +1818,7 @@ impl Document {
                 None
             };
             let mut cx = PaintCx {
+                canvas_fill: paint_canvas_color(&mut scene, &self.doc, &self.styles, viewport),
                 candidate,
                 panel: None,
                 occurrences: 0,
@@ -2385,6 +2386,7 @@ pub(crate) type SvgCache = HashMap<NodeId, (u32, u32, u64, Option<std::sync::Arc
 
 /// Mutable state shared by all layers in one scene build.
 struct PaintCx<'a> {
+    canvas_fill: Option<NodeId>,
     candidate: Option<NodeId>,
     panel: Option<retention::Panel>,
     occurrences: usize,
@@ -2833,6 +2835,46 @@ fn build_layers<'a>(
     }
 }
 
+/// Paint a solid HTML canvas background before any scrolled or clipped boxes.
+/// An image on the root prevents propagation from the body. Keep gradients
+/// with their box until canvas image positioning is supported.
+fn paint_canvas_color(
+    scene: &mut Scene,
+    doc: &dom::Document,
+    styles: &StyleMap,
+    viewport: (f32, f32),
+) -> Option<NodeId> {
+    let child = |parent, tag: &str| {
+        doc.children(parent)
+            .iter()
+            .copied()
+            .find(|&id| doc.element(id).is_some_and(|el| el.tag == tag))
+    };
+    let html = child(doc.root(), "html")?;
+    let root = styles.get(html)?;
+    if root.display == style::Display::None || root.background_image.is_some() {
+        return None;
+    }
+    let source = if root.background.a > 0 {
+        html
+    } else {
+        child(html, "body")?
+    };
+    let st = styles.get(source)?;
+    let bg = st.background;
+    if st.display == style::Display::None || st.background_image.is_some() || bg.a == 0 {
+        return None;
+    }
+    scene.push_rect(paint::RectItem::filled(
+        0.0,
+        0.0,
+        viewport.0,
+        viewport.1,
+        color_u8(bg.r, bg.g, bg.b, bg.a),
+    ));
+    Some(source)
+}
+
 fn paint_background_border(
     scene: &mut Scene,
     lb: &LayoutBox,
@@ -2986,6 +3028,10 @@ fn paint_box<'a>(
     if let Some(node) = lb.node {
         if let Some(el) = doc.element(node) {
             let mut style = styles.get(node).cloned().unwrap_or_default();
+            if cx.canvas_fill == Some(node) {
+                // The canvas already painted this color, including its alpha.
+                style.background.a = 0;
+            }
             collapsed_table = el.tag == "table" && style.border_collapse && !lb.children.is_empty();
             if collapsed_table
                 || ((el.tag == "td" || el.tag == "th") && table::collapsed(doc, styles, node))

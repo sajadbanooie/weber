@@ -8,6 +8,13 @@ It drives the five-tier dirty model (`mark_dirty` → `mark_restyle` → `mark_l
 `mark_scroll` → `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
 
+## HTML canvas color
+
+In `src/lib.rs`, `paint_canvas_color` paints a solid root background across the
+viewport before the box traversal. A transparent, image-free HTML root uses
+the body color. The source box skips its own fill to avoid double blending.
+See `tests/canvas_background.rs` for precedence and resize checks.
+
 ## Document selection
 
 `Window::get_selection()` and `Document::get_selection()` borrow the same

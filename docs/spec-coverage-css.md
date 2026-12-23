@@ -59,6 +59,10 @@ continues a gradient across line fragments and omits borders and rounded
 corners at the break. `clone` repeats the background, padding, borders
 and corners on each fragment. This covers horizontal inline line breaks.
 
+**Partial — canvas backgrounds.** Solid HTML root colors cover the viewport.
+A transparent root without an image propagates the body's solid color.
+Gradients still paint within their element boxes.
+
 **Done — `background-image` gradients:** `linear-gradient(<angle>|
 to <side-or-corner>, <color-stop>…)` and `radial-gradient([circle|
 ellipse] [at <position>], <color-stop>…)` (also via the `background`
