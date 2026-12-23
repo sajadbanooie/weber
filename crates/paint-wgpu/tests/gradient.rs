@@ -29,6 +29,9 @@ fn linear_gradient_paints_left_to_right() {
         color_u8(255, 255, 255, 255),
     ));
     scene.push_gradient(GradientItem {
+        tile: None,
+        repeating: false,
+        interpolation: Default::default(),
         x: 50.0,
         y: 50.0,
         width: 100.0,
@@ -76,6 +79,9 @@ fn vertical_gradient_top_to_bottom() {
         color_u8(0, 0, 0, 255),
     ));
     scene.push_gradient(GradientItem {
+        tile: None,
+        repeating: false,
+        interpolation: Default::default(),
         x: 0.0,
         y: 0.0,
         width: 100.0,
@@ -117,6 +123,9 @@ fn radial_gradient_center_bright() {
         color_u8(0, 0, 0, 255),
     ));
     scene.push_gradient(GradientItem {
+        tile: None,
+        repeating: false,
+        interpolation: Default::default(),
         x: 0.0,
         y: 0.0,
         width: 100.0,
@@ -159,6 +168,9 @@ fn gradient_respects_rounded_radius() {
         color_u8(255, 255, 255, 255),
     ));
     scene.push_gradient(GradientItem {
+        tile: None,
+        repeating: false,
+        interpolation: Default::default(),
         x: 0.0,
         y: 0.0,
         width: 100.0,
@@ -196,6 +208,9 @@ fn off_center_ellipse_and_circle_have_distinct_textures() {
     let mut scene = Scene::new();
     let center = [0.25, 0.5];
     let circle = GradientItem {
+        tile: None,
+        repeating: false,
+        interpolation: Default::default(),
         x: 0.0,
         y: 0.0,
         width: 200.0,
@@ -221,6 +236,9 @@ fn off_center_ellipse_and_circle_have_distinct_textures() {
     };
     scene.push_gradient(circle.clone());
     scene.push_gradient(GradientItem {
+        tile: None,
+        repeating: false,
+        interpolation: Default::default(),
         y: 100.0,
         kind: GradientKind::Ellipse { center },
         ..circle
@@ -237,4 +255,38 @@ fn off_center_ellipse_and_circle_have_distinct_textures() {
         let actual = pixel(&img, x, y)[0];
         assert!(actual.abs_diff(expected) <= 2, "({x}, {y}): {actual}");
     }
+}
+
+#[test]
+fn tiled_stripes_conic_and_interpolation_reach_pixels() {
+    let mut w = ui::Window::from_html(
+        "<style>body{margin:0;background:repeating-linear-gradient(90deg,red 0 5px,blue 5px 10px) 0 0/20px 20px repeat-x,conic-gradient(red 0deg 180deg,blue 180deg 360deg) 0 20px/100px 40px no-repeat,linear-gradient(90deg in srgb-linear,black,white)}</style>",
+    );
+    w.set_viewport(100., 100.);
+    let img = render(w.scene(), 100, 100);
+    for x in [2, 12, 22, 92] {
+        assert!(pixel(&img, x, 10)[0] > 240);
+        assert!(pixel(&img, x + 5, 10)[2] > 240);
+    }
+    assert!(pixel(&img, 80, 40)[0] > 240);
+    assert!(pixel(&img, 20, 40)[2] > 240);
+    let mid = pixel(&img, 50, 80)[0];
+    assert!((180..=195).contains(&mid), "{mid}");
+}
+
+#[test]
+fn registered_url_is_positioned_and_clipped_over_the_lower_layer() {
+    let mut w = ui::Window::from_html(
+        "<style>body{background:url('Logo.png') right center / 20px 10px no-repeat, linear-gradient(blue,blue)}</style>",
+    );
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    w.document().provide_image("Logo.png", data.into_inner());
+    w.set_viewport(100., 100.);
+    let img = render(w.scene(), 100, 100);
+    assert!(pixel(&img, 90, 50)[0] > 240);
+    assert!(pixel(&img, 70, 50)[2] > 240);
+    assert!(pixel(&img, 90, 40)[2] > 240);
 }

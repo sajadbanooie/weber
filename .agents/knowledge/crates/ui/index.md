@@ -8,12 +8,18 @@ It drives the five-tier dirty model (`mark_dirty` → `mark_restyle` → `mark_l
 `mark_scroll` → `mark_repaint`; see `../../architecture/dirty-model.md`) and emits a
 renderer-agnostic `paint::Scene` consumed by the backend.
 
-## HTML canvas color
+## HTML canvas and layered backgrounds
 
-In `src/lib.rs`, `paint_canvas_color` paints a solid root background across the
-viewport before the box traversal. A transparent, image-free HTML root uses
-the body color. The source box skips its own fill to avoid double blending.
-See `tests/canvas_background.rs` for precedence and resize checks.
+`paint_canvas_background` picks the HTML root or, when it has no image
+and is transparent, the body. The source skips local background painting.
+`src/background.rs` resolves the same style lists for the viewport,
+blocks and inline fragments. The scene quad is the rounded painting
+area. Its `paint::Tile` stores the offset relative to that area, texture
+size and repeat stride. A zero stride disables repetition on that axis.
+The wgpu image shader samples tiles for both registered images and
+cached gradients. The gradient texture key depends on tile size, stops,
+shape, interpolation and repetition within the gradient.
+See `tests/gradient.rs` and `paint-wgpu/tests/gradient.rs`.
 
 ## Document selection
 

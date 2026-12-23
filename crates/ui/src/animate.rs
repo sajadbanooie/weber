@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use dom::NodeId;
+use style_core::values::BackgroundImage;
 use style_core::{
     AnimationDirection, AnimationSpec, Color, ComputedStyle, KeyframesMap, StyleMap, TimingFn,
     TransformOp, transform_compose,
@@ -24,6 +25,9 @@ use style_core::{
 /// transform op lists).
 #[derive(Clone, Debug)]
 pub enum AnimValue {
+    Images(Vec<BackgroundImage>),
+    /// Pixel offset and percentage of the remaining positioning area.
+    BackgroundPosition(Vec<[f32; 2]>),
     Number(f32),
     /// Horizontal and vertical pixels followed by their box fractions.
     Radius([f32; 4]),
@@ -31,9 +35,87 @@ pub enum AnimValue {
     Transform(Vec<TransformOp>),
 }
 
+fn interpolate_images(
+    a: &[BackgroundImage],
+    b: &[BackgroundImage],
+    t: f32,
+) -> Vec<BackgroundImage> {
+    use style_core::GradientKind::*;
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    let center = |a: [f32; 2], b: [f32; 2]| [mix(a[0], b[0]), mix(a[1], b[1])];
+    let discrete = || if t < 0.5 { a.to_vec() } else { b.to_vec() };
+    if a.len() != b.len() {
+        return discrete();
+    }
+    let mut result = a.to_vec();
+    for (from, to) in result.iter_mut().zip(b) {
+        if from == to {
+            continue;
+        }
+        let (BackgroundImage::Gradient(x), BackgroundImage::Gradient(y)) = (from, to) else {
+            return discrete();
+        };
+        if x.stops.len() != y.stops.len()
+            || x.repeating != y.repeating
+            || x.interpolation != y.interpolation
+        {
+            return discrete();
+        }
+        x.kind = match (x.kind, y.kind) {
+            (Linear { angle_deg: a }, Linear { angle_deg: b }) => Linear {
+                angle_deg: mix(a, b),
+            },
+            (Radial { center: a }, Radial { center: b }) => Radial {
+                center: center(a, b),
+            },
+            (Ellipse { center: a }, Ellipse { center: b }) => Ellipse {
+                center: center(a, b),
+            },
+            (
+                Conic {
+                    center: a,
+                    angle_deg: c,
+                },
+                Conic {
+                    center: b,
+                    angle_deg: d,
+                },
+            ) => Conic {
+                center: center(a, b),
+                angle_deg: mix(c, d),
+            },
+            (a, b) if a == b => a,
+            _ => return discrete(),
+        };
+        for (s, e) in x.stops.iter_mut().zip(&y.stops) {
+            s.offset = mix(s.offset, e.offset);
+            s.px = mix(s.px, e.px);
+            s.implicit &= e.implicit;
+            if let AnimValue::Color(c) =
+                AnimValue::lerp(&AnimValue::Color(s.color), &AnimValue::Color(e.color), t)
+            {
+                s.color = c
+            }
+        }
+    }
+    result
+}
+
 impl AnimValue {
     fn lerp(a: &AnimValue, b: &AnimValue, t: f32) -> AnimValue {
         match (a, b) {
+            (Self::BackgroundPosition(a), Self::BackgroundPosition(b)) => {
+                let n = a.len().max(b.len());
+                Self::BackgroundPosition(
+                    (0..n)
+                        .map(|i| {
+                            let (x, y) = (a[i % a.len()], b[i % b.len()]);
+                            std::array::from_fn(|j| x[j] + (y[j] - x[j]) * t)
+                        })
+                        .collect(),
+                )
+            }
+            (Self::Images(a), Self::Images(b)) => Self::Images(interpolate_images(a, b, t)),
             (AnimValue::Number(a), AnimValue::Number(b)) => AnimValue::Number(a + (b - a) * t),
             (AnimValue::Radius(a), AnimValue::Radius(b)) => {
                 AnimValue::Radius(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
@@ -101,6 +183,8 @@ impl AnimValue {
 
     fn approx_eq(&self, other: &AnimValue) -> bool {
         match (self, other) {
+            (Self::BackgroundPosition(a), Self::BackgroundPosition(b)) => a == b,
+            (Self::Images(a), Self::Images(b)) => a == b,
             (AnimValue::Number(a), AnimValue::Number(b)) => (a - b).abs() < 1e-3,
             (AnimValue::Radius(a), AnimValue::Radius(b)) => a == b,
             (AnimValue::Color(a), AnimValue::Color(b)) => a == b,
@@ -169,6 +253,23 @@ pub fn anim_get(style: &ComputedStyle, prop: &str, vp: (f32, f32)) -> Option<Ani
         "border-top-right-radius" => radius(1),
         "border-bottom-right-radius" => radius(2),
         "border-bottom-left-radius" => radius(3),
+        "background-position-x" | "background-position-y" => {
+            let axis = usize::from(prop.ends_with('y'));
+            let positions = &style.backgrounds.positions[axis];
+            let mut values: Vec<_> = positions
+                .iter()
+                .map(|(end, l)| {
+                    let px = l.resolve_viewport(0., f, 0., vp);
+                    let pct = l.resolve_viewport(100., f, 0., vp) - px;
+                    if *end { [-px, 100. - pct] } else { [px, pct] }
+                })
+                .collect();
+            if values.is_empty() {
+                values.push([0.; 2]);
+            }
+            AnimValue::BackgroundPosition(values)
+        }
+        "background-image" => AnimValue::Images(style.backgrounds.images.clone()),
         "background" | "background-color" => AnimValue::Color(style.background),
         "color" => AnimValue::Color(style.color),
         "border-color" | "border-top-color" => AnimValue::Color(style.border_color.top),
@@ -236,6 +337,37 @@ pub fn anim_set(style: &mut ComputedStyle, prop: &str, v: &AnimValue) {
             set(&mut style.border_radius_y, y);
             set(&mut style.radius_fraction[0], fx);
             set(&mut style.radius_fraction[1], fy);
+        }
+        "background-position-x" | "background-position-y" => {
+            use style_core::{CalcNode, Length};
+            if let AnimValue::BackgroundPosition(values) = v {
+                let axis = usize::from(prop.ends_with('y'));
+                style.backgrounds.positions[axis] = values
+                    .iter()
+                    .map(|&[px, pct]| {
+                        let len = if px == 0. {
+                            Length::Percent(pct)
+                        } else if pct == 0. {
+                            Length::Px(px)
+                        } else {
+                            Length::Calc(Box::new(CalcNode::Add(
+                                Box::new(CalcNode::Leaf(Length::Px(px))),
+                                Box::new(CalcNode::Leaf(Length::Percent(pct))),
+                            )))
+                        };
+                        (false, len)
+                    })
+                    .collect();
+            }
+        }
+        "background-image" => {
+            if let AnimValue::Images(images) = v {
+                style.backgrounds.images.clone_from(images);
+                style.background_image = match images.first() {
+                    Some(BackgroundImage::Gradient(g)) => Some(g.clone()),
+                    _ => None,
+                };
+            }
         }
         "background" | "background-color" => style.background = color(v),
         "color" => style.color = color(v),
@@ -389,7 +521,13 @@ impl NodeAnims {
                     .map(|(_, value)| style_core::decls::parse_timing(value));
                 let mut style = natural_style.clone();
                 style_core::apply_declarations(&mut style, &decls);
-                for (name, _) in decls {
+                for name in decls.into_iter().flat_map(|(name, _)| {
+                    if matches!(name.as_str(), "background" | "background-position") {
+                        expand_shorthand(&name)
+                    } else {
+                        vec![name]
+                    }
+                }) {
                     let Some(value) = anim_get(&style, &name, vp) else {
                         continue;
                     };
@@ -650,6 +788,9 @@ const ANIMATABLE: &[&str] = &[
     "border-width",
     "border-radius",
     "background-color",
+    "background-image",
+    "background-position-x",
+    "background-position-y",
     "color",
     "border-color",
     "transform",
@@ -698,7 +839,16 @@ fn expand_shorthand(prop: &str) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect(),
-        "background" => vec!["background-color".to_string()],
+        "background-position" => vec![
+            "background-position-x".into(),
+            "background-position-y".into(),
+        ],
+        "background" => vec![
+            "background-position-x".into(),
+            "background-position-y".into(),
+            "background-color".to_string(),
+            "background-image".to_string(),
+        ],
         other => vec![other.to_string()],
     }
 }

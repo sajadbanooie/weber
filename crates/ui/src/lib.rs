@@ -1800,7 +1800,17 @@ impl Document {
                 None
             };
             let mut cx = PaintCx {
-                canvas_fill: paint_canvas_color(&mut scene, &self.doc, &self.styles, viewport),
+                viewport,
+                canvas_fill: paint_canvas_background(
+                    &mut scene,
+                    &self.doc,
+                    &self.styles,
+                    &background::Context {
+                        images: &self.images,
+                        scroll: &self.scroll,
+                        viewport,
+                    },
+                ),
                 candidate,
                 panel: None,
                 occurrences: 0,
@@ -2368,6 +2378,7 @@ pub(crate) type SvgCache = HashMap<NodeId, (u32, u32, u64, Option<std::sync::Arc
 
 /// Mutable state shared by all layers in one scene build.
 struct PaintCx<'a> {
+    viewport: (f32, f32),
     canvas_fill: Option<NodeId>,
     candidate: Option<NodeId>,
     panel: Option<retention::Panel>,
@@ -2479,69 +2490,7 @@ fn box_radii(
     (x, (x != y).then_some(y))
 }
 
-/// Emit a `background-image` gradient for one box, clipped to its
-/// rounded border box and painted over the background color.
-fn push_gradient_box(
-    scene: &mut paint::Scene,
-    lb: &LayoutBox,
-    st: &style::ComputedStyle,
-    clip: Option<[f32; 4]>,
-    xf: style::Transform2D,
-    opacity: f32,
-) {
-    let Some(g) = &st.background_image else {
-        return;
-    };
-    // A sliced gradient spans the unbroken box. Translate that box to
-    // this line and expose just the fragment through the existing clip.
-    let (x, width, clip) = match &lb.inline {
-        Some(f) if !f.left || !f.right => {
-            let bounds = xf_clip(Some([lb.x, lb.y, lb.width, lb.height]), &xf);
-            (lb.x - f.offset, f.total_width, intersect_clip(clip, bounds))
-        }
-        _ => (lb.x, lb.width, clip),
-    };
-    let kind = match g.kind {
-        style::GradientKind::Linear { angle_deg } => paint::GradientKind::Linear { angle_deg },
-        style::GradientKind::Corner { right, bottom } => {
-            // The gradient line is perpendicular to the other diagonal.
-            let x = if right { lb.height } else { -lb.height };
-            let up = if bottom { -width } else { width };
-            paint::GradientKind::Linear {
-                angle_deg: x.atan2(up).to_degrees().rem_euclid(360.0),
-            }
-        }
-        style::GradientKind::Radial { center } => paint::GradientKind::Radial { center },
-        style::GradientKind::Ellipse { center } => paint::GradientKind::Ellipse { center },
-    };
-    let stops = g
-        .stops
-        .iter()
-        .map(|s| paint::GradientStop {
-            offset: s.offset,
-            color: fade(
-                color_u8(s.color.r, s.color.g, s.color.b, s.color.a),
-                opacity,
-            ),
-        })
-        .collect();
-    let (radius, radius_y) = box_radii(st, width, lb.height);
-    scene.push_gradient(paint::GradientItem {
-        x,
-        y: lb.y,
-        width,
-        height: lb.height,
-        radius,
-        radius_y,
-        kind,
-        stops,
-        clip,
-        transform: xf,
-        opacity: 1.0,
-        filter_matrix: paint::filter_matrix(&st.filter).0,
-        filter_translation: paint::filter_matrix(&st.filter).1,
-    });
-}
+mod background;
 
 /// Intersect two clip rects (our clip model is a single rect).
 fn intersect_clip(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> Option<[f32; 4]> {
@@ -2817,14 +2766,12 @@ fn build_layers<'a>(
     }
 }
 
-/// Paint a solid HTML canvas background before any scrolled or clipped boxes.
-/// An image on the root prevents propagation from the body. Keep gradients
-/// with their box until canvas image positioning is supported.
-fn paint_canvas_color(
+/// Propagate the root or body background once, below the document.
+fn paint_canvas_background(
     scene: &mut Scene,
     doc: &dom::Document,
     styles: &StyleMap,
-    viewport: (f32, f32),
+    cx: &background::Context,
 ) -> Option<NodeId> {
     let child = |parent, tag: &str| {
         doc.children(parent)
@@ -2834,30 +2781,36 @@ fn paint_canvas_color(
     };
     let html = child(doc.root(), "html")?;
     let root = styles.get(html)?;
-    if root.display == style::Display::None || root.background_image.is_some() {
+    if root.display == style::Display::None {
         return None;
     }
-    let source = if root.background.a > 0 {
+    let source = if root.has_inline_fill() {
         html
     } else {
         child(html, "body")?
     };
     let st = styles.get(source)?;
-    let bg = st.background;
-    if st.display == style::Display::None || st.background_image.is_some() || bg.a == 0 {
+    if st.display == style::Display::None || !st.has_inline_fill() {
         return None;
     }
-    scene.push_rect(paint::RectItem::filled(
-        0.0,
-        0.0,
-        viewport.0,
-        viewport.1,
-        color_u8(bg.r, bg.g, bg.b, bg.a),
-    ));
+    let lb = LayoutBox {
+        node: Some(source),
+        ifc: None,
+        inline: None,
+        x: 0.,
+        y: 0.,
+        width: cx.viewport.0,
+        height: cx.viewport.1,
+        background: st.background,
+        text: None,
+        children: vec![],
+    };
+    cx.paint(scene, &lb, st, None, paint::TRANSFORM_IDENTITY, 1., true);
     Some(source)
 }
 
 fn paint_background_border(
+    bg: &background::Context,
     scene: &mut Scene,
     lb: &LayoutBox,
     style: &style::ComputedStyle,
@@ -2872,8 +2825,19 @@ fn paint_background_border(
     let colors = style.border_color;
     let colors = [colors.top, colors.right, colors.bottom, colors.left];
     let has_border = widths.iter().zip(colors).any(|(&w, c)| w > 0.0 && c.a > 0);
-    let has_gradient = style.background_image.is_some();
-    if has_fill || has_border || has_gradient {
+    let separate = style.has_image()
+        || style
+            .backgrounds
+            .clips
+            .first()
+            .is_some_and(|b| *b != style::values::BackgroundBox::Border);
+    if separate {
+        bg.paint(scene, lb, style, clip, xf, opacity, false);
+    }
+    if separate && !has_border {
+        return;
+    }
+    if has_fill || has_border {
         let bg = style.background;
         let mut rect = paint::RectItem::filled(
             lb.x,
@@ -2888,13 +2852,8 @@ fn paint_background_border(
         rect.transform = xf;
         rect.border_color = colors.map(|c| fade(color_u8(c.r, c.g, c.b, c.a), opacity));
         (rect.filter_matrix, rect.filter_translation) = paint::filter_matrix(&style.filter);
-        // A gradient sits between the background and the border.
-        if has_gradient {
-            if has_fill {
-                scene.push_rect(rect);
-            }
-            push_gradient_box(scene, lb, style, clip, xf, opacity);
-            rect.color = [0.0; 4];
+        if separate {
+            rect.color = [0.; 4];
         }
         if has_border {
             if widths == [w.top; 4] {
@@ -2905,9 +2864,7 @@ fn paint_background_border(
             let bs = style.border_style;
             rect.border_patterns = [bs.top, bs.right, bs.bottom, bs.left].map(border_pattern);
         }
-        if has_border || !has_gradient {
-            scene.push_rect(rect);
-        }
+        scene.push_rect(rect);
     }
 }
 
@@ -2958,6 +2915,11 @@ fn paint_box<'a>(
             scene.begin_blur(sigma, clip);
         }
         paint_background_border(
+            &background::Context {
+                images,
+                scroll,
+                viewport: cx.viewport,
+            },
             scene,
             lb,
             &st,
@@ -3013,6 +2975,8 @@ fn paint_box<'a>(
             if cx.canvas_fill == Some(node) {
                 // The canvas already painted this color, including its alpha.
                 style.background.a = 0;
+                style.background_image = None;
+                style.backgrounds.images.clear();
             }
             collapsed_table = el.tag == "table" && style.border_collapse && !lb.children.is_empty();
             if collapsed_table
@@ -3060,9 +3024,18 @@ fn paint_box<'a>(
                 mask.transform = xf;
                 push_backdrop_blur(scene, mask, &style.backdrop_filter, opacity);
             }
+            if matches!(el.tag.as_str(), "img" | "svg" | "canvas") && style.has_inline_fill() {
+                background::Context {
+                    images,
+                    scroll,
+                    viewport: cx.viewport,
+                }
+                .paint(scene, lb, &style, clip, xf, opacity, false);
+            }
             if el.tag == "img" {
                 if let Some((bytes, _)) = el.attr("src").and_then(|src| images.get(src)) {
                     scene.push_image(paint::ImageItem {
+                        tile: None,
                         x: lb.x,
                         y: lb.y,
                         width: lb.width,
@@ -3077,7 +3050,7 @@ fn paint_box<'a>(
                         filter_translation: paint::filter_matrix(&style.filter).1,
                     });
                 }
-                return; // Replaced element: no background/text/children.
+                return; // Replaced element: no text or children.
             }
             if el.tag == "svg" {
                 // Replaced element: the shape children rasterize into
@@ -3109,6 +3082,7 @@ fn paint_box<'a>(
                 };
                 if let Some(bytes) = bytes {
                     scene.push_image(paint::ImageItem {
+                        tile: None,
                         x: lb.x,
                         y: lb.y,
                         width: lb.width,
@@ -3172,7 +3146,19 @@ fn paint_box<'a>(
                 scene.push_rect(shadow);
             }
             let _ = &clip;
-            paint_background_border(scene, lb, &style, clip, xf, opacity);
+            paint_background_border(
+                &background::Context {
+                    images,
+                    scroll,
+                    viewport: cx.viewport,
+                },
+                scene,
+                lb,
+                &style,
+                clip,
+                xf,
+                opacity,
+            );
             // Inset box-shadows: over the background, under content.
             // Spread is not rendered for insets.
             for sh in &style.box_shadow {

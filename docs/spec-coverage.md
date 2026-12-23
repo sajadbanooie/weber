@@ -108,24 +108,25 @@ continues a gradient across line fragments and omits borders and rounded
 corners at the break. `clone` repeats the background, padding, borders
 and corners on each fragment. This covers horizontal inline line breaks.
 
-**Done — `background-image` gradients:** `linear-gradient(<angle>|
-to <side-or-corner>, <color-stop>…)` and `radial-gradient([circle|
-ellipse] [at <position>], <color-stop>…)` (also via the `background`
-shorthand). Color stops accept any parsed color + `%` offset; missing
-offsets distribute evenly; `0deg`=up / `90deg`=right (CSS angle units
-`deg`/`rad`/`grad`/`turn`); radial centers take `%` or side keywords
-with farthest-corner sizing. Painted as `paint::GradientItem`
-(`ORDER_GRADIENT`, `Scene::gradients`) over `background-color`, under
-border/content, clipped to the rounded border box; `background-image:
-none` clears. Rendered by `paint-wgpu` (CPU-rasterized cached
-texture through the image pipeline; linear gradients honor box
-aspect; ~premultiplied interpolation). Gaps: no `url()` image
-backgrounds, no `background-position`/`-size`/`-repeat`/`-origin`/
-`-clip`, no `background-attachment`, no multi-layer `background`
-lists, no gradient `px` stop positions or `double-position` stops, no
-`repeating-*-gradient`, no `conic-gradient`, no `color-interpolation`
-control, no gradient on inline-element backgrounds, no gradient
-animation.
+**Canvas and layered backgrounds.** The HTML root background covers the
+viewport. A transparent, image-free root propagates the body's background
+instead. The source box skips its own fill and images. Block and inline
+boxes support comma-separated `background` layers, registered PNG keys
+via `url()` (see `Document::provide_image`), and gradients. The first
+layer is on top. Position, size (including cover and contain), repeat
+(including round and space), origin, clip and attachment (scroll, local,
+fixed) cycle independently. Origin and clip accept border, padding and
+content boxes. Network fetching and text clipping are unsupported.
+
+**Gradients.** Linear, radial and conic gradients support repeating forms,
+double stops, percentages, pixel lengths for linear and radial stops,
+and angles for conic stops. Missing stops are distributed between their
+neighbors after sizing. Radial sizing uses the farthest corner. Centers
+support percentages and keywords. Interpolation supports `in srgb` (default),
+`in srgb-linear` and `in oklab`. Transitions and keyframes interpolate
+background positions, matching gradient shapes and stop lists. Incompatible lists switch
+discretely. The renderer caches gradient textures up to 512 pixels on
+the longest side, so fine patterns on large surfaces can lose detail.
 
 **Done — flexbox & grid:** `display: flex`/`grid` (and the `inline-*`
 forms) run through Taffy. Flex: `flex-direction`, `flex-wrap`,

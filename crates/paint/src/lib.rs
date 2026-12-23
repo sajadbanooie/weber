@@ -281,6 +281,7 @@ fn add_vec(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 /// object-fit arrives with richer replaced-element support.
 #[derive(Clone, Debug)]
 pub struct ImageItem {
+    pub tile: Option<Tile>,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -308,6 +309,7 @@ pub struct ImageItem {
 impl ImageItem {
     pub fn plain(x: f32, y: f32, width: f32, height: f32, bytes: Arc<Vec<u8>>) -> Self {
         ImageItem {
+            tile: None,
             x,
             y,
             width,
@@ -331,22 +333,52 @@ pub struct GradientStop {
     pub color: [f32; 4],
 }
 
+/// Texture coordinates relative to the painted (clipping) box.
+/// A zero stride disables repetition on that axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tile {
+    pub offset: [f32; 2],
+    pub size: [f32; 2],
+    pub stride: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+pub enum Interpolation {
+    #[default]
+    Srgb,
+    Linear,
+    Oklab,
+}
+
 /// The shape of a gradient inside its box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GradientKind {
+    Conic {
+        center: [f32; 2],
+        angle_deg: f32,
+    },
     /// CSS angle in degrees (`0` up, `90` right, `180` down).
-    Linear { angle_deg: f32 },
+    Linear {
+        angle_deg: f32,
+    },
     /// Center in box-relative coordinates (`0..=1`); the radius
     /// reaches the farthest corner.
-    Radial { center: [f32; 2] },
+    Radial {
+        center: [f32; 2],
+    },
     /// Default radial shape, sized to the farthest corner.
-    Ellipse { center: [f32; 2] },
+    Ellipse {
+        center: [f32; 2],
+    },
 }
 
 /// A CSS gradient painted into a box (over the background color,
 /// under the border and content).
 #[derive(Clone, Debug)]
 pub struct GradientItem {
+    pub tile: Option<Tile>,
+    pub repeating: bool,
+    pub interpolation: Interpolation,
     pub x: f32,
     pub y: f32,
     pub width: f32,

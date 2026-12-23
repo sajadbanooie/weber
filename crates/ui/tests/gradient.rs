@@ -176,3 +176,106 @@ fn radial_gradient_defaults_to_ellipse() {
         );
     }
 }
+
+#[test]
+fn body_layers_propagate_once_and_resize() {
+    let mut w = Window::from_html(
+        "<style>body{margin:30px;background:conic-gradient(from 90deg at 20% 30% in oklab,red 0deg 90deg,blue 90deg 360deg) center/50% 40px no-repeat, repeating-linear-gradient(to right,red 0 10px, blue 10px 20px) green}</style>",
+    );
+    for width in [200., 400.] {
+        w.set_viewport(width, 100.);
+        let s = w.scene();
+        assert_eq!(s.gradients.len(), 2);
+        assert_eq!(s.rects.len(), 1);
+        let (back, front) = (&s.gradients[0], &s.gradients[1]);
+        assert_eq!((back.width, back.height), (width, 100.));
+        assert!(back.repeating);
+        assert_eq!(back.stops.len(), 4);
+        assert!((back.stops[1].offset - 10. / width).abs() < 0.0001);
+        assert_eq!(
+            front.kind,
+            paint::GradientKind::Conic {
+                angle_deg: 90.,
+                center: [0.2, 0.3]
+            }
+        );
+        assert_eq!(front.interpolation, paint::Interpolation::Oklab);
+        let tile = front.tile.unwrap();
+        assert_eq!(tile.size, [width / 2., 40.]);
+        assert_eq!(tile.offset, [width / 4., 30.]);
+        assert_eq!(tile.stride, [0.; 2]);
+    }
+}
+
+#[test]
+fn registered_background_uses_intrinsic_ratio_and_content_clip() {
+    let mut w = Window::from_html(
+        "<div style='width:120px;height:80px;padding:8px;border:2px solid red;background-image:url(Logo.png),linear-gradient(red,blue);background-origin:padding-box;background-clip:content-box;background-position:right bottom;background-size:40px auto;background-repeat:repeat-x'></div>",
+    );
+    let mut data = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(4, 2)
+        .write_to(&mut data, image::ImageFormat::Png)
+        .unwrap();
+    w.document().provide_image("Logo.png", data.into_inner());
+    let s = w.scene();
+    let img = &s.images[0];
+    assert_eq!((img.width, img.height), (100., 60.));
+    let tile = img.tile.unwrap();
+    assert_eq!(tile.size, [40., 20.]);
+    assert_eq!(tile.offset, [68., 48.]);
+    assert_eq!(tile.stride, [40., 0.]);
+    assert_eq!(s.gradients[0].tile.unwrap().size, [40., 76.]);
+    assert_eq!(s.order[0].0, paint::ORDER_GRADIENT);
+    assert_eq!(s.order[1].0, paint::ORDER_IMAGE);
+}
+
+#[test]
+fn gradient_keyframes_and_transitions_interpolate() {
+    for css in [
+        "#d {animation:spin 1s linear forwards} @keyframes spin{from{background:linear-gradient(0deg,red,blue)}to{background:linear-gradient(180deg,blue,red)}}",
+        "#d{background:linear-gradient(0deg,red,blue);transition:background-image 1s linear} #d.on{background:linear-gradient(180deg,blue,red)}",
+    ] {
+        let mut w = Window::from_html(&format!(
+            "<div id=d style='height:40px'></div><style>{css}</style>"
+        ));
+        w.advance_time(std::time::Duration::ZERO);
+        w.pump();
+        w.scene();
+        let d = w.document().by_id("d").unwrap();
+        w.document().add_class(d, "on");
+        w.pump();
+        w.scene();
+        w.advance_time(std::time::Duration::from_millis(500));
+        let g = &w.scene().gradients[0];
+        assert_eq!(g.kind, paint::GradientKind::Linear { angle_deg: 90. });
+        assert!((g.stops[0].color[0] - 0.5).abs() < 0.01);
+    }
+}
+
+#[test]
+fn attachment_distinguishes_viewport_box_and_scrolling_content() {
+    let mut w = Window::from_html(
+        "<div id=d style='margin:10px;width:100px;height:60px;overflow:scroll;background-image:linear-gradient(red,blue),linear-gradient(red,blue),linear-gradient(red,blue);background-attachment:fixed,scroll,local'><div style='height:200px'></div></div>",
+    );
+    w.set_viewport(300., 200.);
+    w.scene();
+    let d = w.document().by_id("d").unwrap();
+    w.document().scroll_by(d, 0., 20.);
+    let g = &w.scene().gradients;
+    assert_eq!(g[0].tile.unwrap().offset[1], -20.);
+    assert_eq!(g[1].tile.unwrap().offset, [0.; 2]);
+    assert_eq!(g[2].tile.unwrap().size, [300., 200.]);
+    assert_eq!(g[2].tile.unwrap().offset, [-g[2].x, -g[2].y]);
+}
+
+#[test]
+fn moving_gradient_interpolates_remaining_space() {
+    let mut w = Window::from_html(
+        "<style>div{width:100px;height:40px;background:linear-gradient(red,blue) 0% 0% / 200% 100%;animation:slide 1s linear forwards}@keyframes slide{to{background-position:100% 0%}}</style><div></div>",
+    );
+    w.advance_time(std::time::Duration::ZERO);
+    w.pump();
+    w.scene();
+    w.advance_time(std::time::Duration::from_millis(500));
+    assert_eq!(w.scene().gradients[0].tile.unwrap().offset, [-50., 0.]);
+}

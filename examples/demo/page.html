@@ -44,6 +44,25 @@
       <line x1="6" y1="54" x2="114" y2="54" stroke="#444" stroke-width="3" />
       <path d="M 20 12 Q 35 2 45 14" stroke="#ff9" stroke-width="3" fill="none" />
     </svg>
+    <h2>CSS backgrounds</h2>
+    <p>The gradient around the page stays fixed as you scroll.
+    This <span id="inline-wash">inline gradient</span> moves with the text.</p>
+    <div id="background-grid">
+      <div class="fcell"><div class="sample stripes"></div><span class="fcap">Pixel stripes</span></div>
+      <div class="fcell"><div class="sample rings"></div><span class="fcap">Radial rings</span></div>
+      <div class="fcell"><div class="sample spectrum"></div><span class="fcap">Conic spectrum</span></div>
+      <div class="fcell"><div class="sample rays"></div><span class="fcap">Repeating conic</span></div>
+      <div class="fcell"><div class="sample mosaic"></div><span class="fcap">Tiled logo + gradient</span></div>
+      <div class="fcell"><div class="sample inset"></div><span class="fcap">Content-box clip</span></div>
+      <div class="fcell"><div class="sample drift"></div><span class="fcap">Moving background</span></div>
+      <div class="fcell"><div class="sample turn" tabindex="0"></div><span class="fcap">Hover or focus to turn</span></div>
+    </div>
+    <p>Same endpoints, different color spaces</p>
+    <div id="color-spaces">
+      <div class="fcell"><div class="sample srgb"></div><span class="fcap">sRGB</span></div>
+      <div class="fcell"><div class="sample linear-rgb"></div><span class="fcap">Linear sRGB</span></div>
+      <div class="fcell"><div class="sample oklab"></div><span class="fcap">Oklab</span></div>
+    </div>
     <h2>CSS filters</h2>
     <p>One gradient, many <code>filter</code> values — the color matrix runs
     per fragment in the wgpu shader:</p>
@@ -75,7 +94,7 @@
       <div id="badge">absolute</div>
     </div>
     <div id="feed">
-      <p>scrollable feed — wheel over this box</p>
+      <p>Scroll here to move the local gradient with the feed.</p>
       <p>item one with enough words to wrap around inside the container</p>
       <p>item two with enough words to wrap around inside the container</p>
       <p>item three with enough words to wrap around inside the container</p>
@@ -85,6 +104,7 @@
     <img id="logo" src="logo">
   </div>
   <style>
+    body { background: linear-gradient(150deg, #93c5fd, #c4b5fd 55%, #f9a8d4) fixed; }
     #main   { margin: 24px; padding: 24px; background: #f4f4ff; border: 1px solid #ccc; border-radius: 12px; box-shadow: 1px 3px 6px rgba(30, 30, 60, 0.25); }
     h1      { font-weight: 700; text-align: center; text-shadow: 2px 2px #c8c8ee; }
     #save   { margin: 8px; }
@@ -110,6 +130,28 @@
     .hot    { background: orange; }
     #counter:hover { background: pink; }
     #counter:focus { color: blue; }
+    /* The body paints the viewport. The feed attaches its gradient to its scrollable content. */
+    #feed { background-image: linear-gradient(#ffffff, #bfdbfe, #ddd6fe); background-attachment: local; }
+    #inline-wash { background: linear-gradient(to right, #99f6e4, #fde68a); padding: 2px 5px; border-radius: 4px; }
+    #background-grid, #color-spaces { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0; }
+    .sample { width: 144px; height: 80px; border-radius: 10px; }
+    .stripes { background: repeating-linear-gradient(120deg, #312e81 0px 10px, #a5b4fc 10px 16px, #fef3c7 16px 20px); }
+    .rings { background: repeating-radial-gradient(circle at 30% 75%, #115e59 0px 7px, #5eead4 7px 12px); }
+    .spectrum { background: conic-gradient(from 45deg, #f43f5e, #fbbf24, #34d399, #2563eb, #9333ea, #f43f5e); }
+    .rays { background: repeating-conic-gradient(from 15deg, #be185d 0deg 15deg, #fbcfe8 15deg 30deg); }
+    .mosaic { background: url(logo) center / 18px 18px space, linear-gradient(135deg, #e0f2fe, #a5b4fc); }
+    .inset { border: 2px solid #6366f1; padding: 8px;
+             background-image: linear-gradient(120deg, #4338ca, #2dd4bf);
+             background-origin: content-box; background-clip: content-box; background-repeat: no-repeat; }
+    .drift { background: linear-gradient(90deg, #4338ca, #f472b6, #fbbf24, #4338ca) 0% 50% / 250% 100% no-repeat;
+             animation: drift 3s ease-in-out infinite alternate; }
+    @keyframes drift { from { background-position: 0% 50%; } to { background-position: 100% 50%; } }
+    .turn { background-image: linear-gradient(45deg, #0f766e, #99f6e4); transition: background-image 0.8s ease; }
+    .turn:hover, .turn:focus { background-image: linear-gradient(225deg, #7c3aed, #fda4af); }
+    .srgb { background: linear-gradient(90deg in srgb, #fa3956, #1555ee); }
+    .linear-rgb { background: linear-gradient(90deg in srgb-linear, #fa3956, #1555ee); }
+    .oklab { background: linear-gradient(90deg in oklab, #fa3956, #1555ee); }
+
     /* CSS filters: one gradient swatch per filter function. */
     #filter-grid { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
     .fcell      { display: flex; flex-direction: column; align-items: center; }

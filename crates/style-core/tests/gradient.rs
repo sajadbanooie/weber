@@ -176,3 +176,41 @@ fn filter_functions_parse() {
         ]
     );
 }
+
+#[test]
+fn mixed_stops_are_fixed_up_after_sizing() {
+    let gradient = parse(
+        "background-image",
+        "repeating-radial-gradient(circle, red 10px 20px, white, blue 60%)",
+    )
+    .unwrap();
+    assert!(gradient.repeating);
+    let offsets = gradient.offsets(100.);
+    for (actual, expected) in offsets.iter().zip([0.1, 0.2, 0.4, 0.6]) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+    assert_eq!(gradient.offsets(20.), vec![0.5, 1., 1., 1.]);
+}
+
+#[test]
+fn shorthand_preserves_url_case_and_resets_lists() {
+    use style_core::values::{Attachment, BackgroundBox, BackgroundImage, Repeat};
+    let mut st = ComputedStyle::default();
+    apply_declarations(&mut st,&[("background".into(),"url('Logo.png') right 5px bottom 7px / contain space round fixed content-box padding-box, repeating-conic-gradient(red 0 45deg, blue 45deg 90deg) green".into())]);
+    assert_eq!(
+        st.backgrounds.images[0],
+        BackgroundImage::Url("Logo.png".into())
+    );
+    assert_eq!(st.backgrounds.origins[0], BackgroundBox::Content);
+    assert_eq!(st.backgrounds.clips[0], BackgroundBox::Padding);
+    assert_eq!(st.backgrounds.repeats[0], [Repeat::Space, Repeat::Round]);
+    assert_eq!(st.backgrounds.attachments[0], Attachment::Fixed);
+    assert_eq!(
+        st.backgrounds.positions[1][0],
+        (true, style_core::Length::Px(7.))
+    );
+    assert!(matches!(&st.backgrounds.images[1],BackgroundImage::Gradient(g) if g.repeating));
+    apply_declarations(&mut st, &[("background".into(), "red".into())]);
+    assert!(!st.has_image());
+    assert!(st.backgrounds.attachments.is_empty());
+}

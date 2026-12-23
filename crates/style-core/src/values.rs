@@ -810,29 +810,46 @@ pub enum ContentValue {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct GradientStop {
     pub color: Color,
-    /// Position along the gradient line, `0..=1`.
+    pub px: f32,
+    pub implicit: bool,
+    /// Fraction of the gradient line, before pixel offsets.
     pub offset: f32,
 }
 
 /// The shape/direction of a `background-image` gradient.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GradientKind {
+    Conic {
+        center: [f32; 2],
+        angle_deg: f32,
+    },
     /// `linear-gradient(<angle>, …)`: the CSS angle in degrees
     /// (`0deg` points up, `90deg` points right, `180deg` down).
-    Linear { angle_deg: f32 },
+    Linear {
+        angle_deg: f32,
+    },
     /// Resolve corner directions against the final box dimensions.
-    Corner { right: bool, bottom: bool },
+    Corner {
+        right: bool,
+        bottom: bool,
+    },
     /// `radial-gradient(circle at <pos>, …)`: center in box-relative
     /// coordinates (`0..=1` on each axis). The radius reaches the
     /// farthest corner.
-    Radial { center: [f32; 2] },
+    Radial {
+        center: [f32; 2],
+    },
     /// Default radial shape, sized to the farthest corner.
-    Ellipse { center: [f32; 2] },
+    Ellipse {
+        center: [f32; 2],
+    },
 }
 
-/// A resolved CSS gradient (`linear-gradient(...)` / `radial-gradient(...)`).
+/// Gradient geometry and color stops before layout resolves pixel positions.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Gradient {
+    pub repeating: bool,
+    pub interpolation: Interpolation,
     pub kind: GradientKind,
     pub stops: Vec<GradientStop>,
 }
@@ -936,9 +953,10 @@ pub struct ComputedStyle {
     /// SVG geometry and stroke values interpreted by the SVG renderer.
     pub svg_attributes: Vec<(String, String)>,
     pub background: Color,
-    /// `background-image` when it is a CSS gradient. Backends paint it
-    /// over the background color and under content. `None` = no image.
+    /// Compatibility view of the first layer when it is a gradient.
+    /// Use `backgrounds.images` for the complete list, including URLs.
     pub background_image: Option<Gradient>,
+    pub backgrounds: Backgrounds,
     pub color: Color,
     /// An explicit insertion caret color. Auto uses the widget's default.
     pub caret_color: Option<Color>,
@@ -1070,6 +1088,7 @@ impl Default for ComputedStyle {
             svg_attributes: Vec::new(),
             background: Color::TRANSPARENT,
             background_image: None,
+            backgrounds: Backgrounds::default(),
             color: Color::BLACK,
             caret_color: None,
             font_size: 16.0,
@@ -1113,8 +1132,16 @@ impl Default for ComputedStyle {
 }
 
 impl ComputedStyle {
+    pub fn has_image(&self) -> bool {
+        self.background_image.is_some()
+            || self
+                .backgrounds
+                .images
+                .iter()
+                .any(|i| !matches!(i, BackgroundImage::None))
+    }
     pub fn has_inline_fill(&self) -> bool {
-        self.background.a > 0 || self.background_image.is_some()
+        self.background.a > 0 || self.has_image()
     }
 
     /// Do the two styles agree on everything that affects GEOMETRY?
@@ -1228,5 +1255,85 @@ impl ComputedStyle {
             matrix[5] += y.resolve(h, self.font_size, 0.);
         }
         Some(matrix)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Interpolation {
+    #[default]
+    Srgb,
+    Linear,
+    Oklab,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum BackgroundImage {
+    None,
+    Url(String),
+    Gradient(Gradient),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum BackgroundSize {
+    Cover,
+    Contain,
+    Explicit([Length; 2]),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BackgroundBox {
+    Border,
+    Padding,
+    Content,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Repeat {
+    Repeat,
+    NoRepeat,
+    Round,
+    Space,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Attachment {
+    Scroll,
+    Local,
+    Fixed,
+}
+
+/// Each longhand cycles independently over the image list.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Backgrounds {
+    pub images: Vec<BackgroundImage>,
+    pub positions: [Vec<(bool, Length)>; 2],
+    pub sizes: Vec<BackgroundSize>,
+    pub repeats: Vec<[Repeat; 2]>,
+    pub origins: Vec<BackgroundBox>,
+    pub clips: Vec<BackgroundBox>,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Gradient {
+    /// CSS stop fixup must occur after the gradient line length is known.
+    pub fn offsets(&self, length: f32) -> Vec<f32> {
+        let mut offsets: Vec<_> = self
+            .stops
+            .iter()
+            .map(|s| s.offset + s.px / length.max(f32::EPSILON))
+            .collect();
+        let mut prev = 0;
+        for i in 1..offsets.len() {
+            if self.stops[i].implicit && i + 1 < offsets.len() {
+                continue;
+            }
+            offsets[i] = offsets[i].max(offsets[prev]);
+            for j in prev + 1..i {
+                offsets[j] = offsets[prev]
+                    + (offsets[i] - offsets[prev]) * (j - prev) as f32 / (i - prev) as f32;
+            }
+            prev = i;
+        }
+        offsets
     }
 }

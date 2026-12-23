@@ -631,6 +631,7 @@ fn rounded_image_clips_its_corners() {
         color_u8(255, 255, 255, 255),
     ));
     scene.push_image(paint::ImageItem {
+        tile: None,
         x: 50.0,
         y: 50.0,
         width: 100.0,

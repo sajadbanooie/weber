@@ -414,20 +414,22 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             "padding-right" => style.padding.right = parse_length(value),
             "padding-bottom" => style.padding.bottom = parse_length(value),
             "padding-left" => style.padding.left = parse_length(value),
-            "background" => {
-                if let Some(g) = parse_gradient(value) {
-                    style.background_image = Some(g);
-                } else if let Some(c) = Color::parse(value) {
-                    style.background = c;
-                }
-            }
             "background-color" => {
                 if let Some(c) = Color::parse(value) {
                     style.background = c;
                 }
             }
-            "background-image" => {
-                style.background_image = parse_gradient(value);
+            "background"
+            | "background-image"
+            | "background-size"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "background-repeat"
+            | "background-origin"
+            | "background-clip"
+            | "background-attachment" => {
+                background::apply(style, name, value);
             }
             "color" => {
                 if let Some(c) = Color::parse(value) {
@@ -2101,7 +2103,7 @@ fn parse_gradient_direction(value: &str) -> Option<crate::GradientKind> {
 /// The `at <x> <y>` center of a radial gradient (box-relative 0..1).
 fn parse_gradient_center(value: &str) -> Option<[f32; 2]> {
     let lower = value.to_ascii_lowercase();
-    let after = if let Some(rest) = lower.strip_prefix("at ") {
+    let after = if lower.starts_with("at ") {
         &value[3..]
     } else {
         let idx = lower.find(" at ")?;
@@ -2138,114 +2140,8 @@ fn parse_gradient_center(value: &str) -> Option<[f32; 2]> {
     Some([cx.unwrap_or(0.5), cy.unwrap_or(0.5)])
 }
 
-/// Parse the color-stop list of a gradient. Missing positions are
-/// distributed evenly (first 0, last 1).
-fn parse_gradient_stops(args: &[&str]) -> Option<Vec<crate::GradientStop>> {
-    let mut parsed: Vec<(Color, Option<f32>)> = Vec::new();
-    for arg in args {
-        let toks = split_top_level(arg);
-        if toks.is_empty() {
-            continue;
-        }
-        let (color_text, offset) = match toks.last() {
-            Some(last) if last.ends_with('%') => (
-                toks[..toks.len() - 1].join(" "),
-                last.trim_end_matches('%')
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .map(|v| v / 100.0),
-            ),
-            _ => (arg.trim().to_string(), None),
-        };
-        let color = Color::parse(&color_text)?;
-        parsed.push((color, offset));
-    }
-    if parsed.len() < 2 {
-        return None;
-    }
-    let n = parsed.len();
-    let mut stops: Vec<crate::GradientStop> = parsed
-        .into_iter()
-        .enumerate()
-        .map(|(i, (color, off))| {
-            let offset = off.unwrap_or_else(|| {
-                if i == 0 {
-                    0.0
-                } else if i == n - 1 {
-                    1.0
-                } else {
-                    i as f32 / (n - 1) as f32
-                }
-            });
-            crate::GradientStop {
-                color,
-                offset: offset.clamp(0.0, 1.0),
-            }
-        })
-        .collect();
-    for i in 1..stops.len() {
-        if stops[i].offset < stops[i - 1].offset {
-            stops[i].offset = stops[i - 1].offset;
-        }
-    }
-    Some(stops)
-}
-
-/// Parse `linear-gradient(...)` / `radial-gradient(...)`. `none` and
-/// unsupported image values return `None`.
-pub fn parse_gradient(value: &str) -> Option<crate::Gradient> {
-    let v = value.trim();
-    if let Some(body) = strip_function(v, "linear-gradient") {
-        let args = split_commas(body);
-        let (first, rest) = args.split_first()?;
-        let (kind, stops) = match parse_gradient_direction(first) {
-            Some(kind) => (kind, rest),
-            None => (
-                crate::GradientKind::Linear { angle_deg: 180.0 },
-                args.as_slice(),
-            ),
-        };
-        return Some(crate::Gradient {
-            kind,
-            stops: parse_gradient_stops(stops)?,
-        });
-    }
-    if let Some(body) = strip_function(v, "radial-gradient") {
-        let args = split_commas(body);
-        let mut center = [0.5, 0.5];
-        let mut circle = false;
-        let mut start = 0;
-        if let Some(first) = args.first() {
-            let f = first.trim().to_ascii_lowercase();
-            circle = f.split_whitespace().any(|word| word == "circle");
-            if f.split_whitespace().any(|word| word == "at") {
-                if let Some(c) = parse_gradient_center(first) {
-                    center = c;
-                }
-                start = 1;
-            } else if f.starts_with("circle")
-                || f.starts_with("ellipse")
-                || f.starts_with("closest")
-                || f.starts_with("farthest")
-                || f.starts_with("contain")
-                || f.starts_with("cover")
-            {
-                start = 1;
-            }
-        }
-        let stops = parse_gradient_stops(&args[start..])?;
-        return Some(crate::Gradient {
-            kind: if circle {
-                crate::GradientKind::Radial { center }
-            } else {
-                crate::GradientKind::Ellipse { center }
-            },
-            stops,
-        });
-    }
-    None
-}
+mod background;
+pub use background::parse_gradient;
 
 /// Extract `::part(name) { ... }` rules from a scoped stylesheet.
 /// Returns `(name, declarations)` pairs. (Multi-name `::part(a b)`

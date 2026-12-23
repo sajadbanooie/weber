@@ -567,7 +567,17 @@ fn fs_text(in: VOut) -> @location(0) vec4f {
 fn fs_image(in: VOut) -> @location(0) vec4f {
     // Interpolate premultiplied texels, then restore straight RGB for
     // CSS filters and the pipeline's source-alpha blend.
-    let sample_color = textureSample(src_tex, src_sampler, in.local / in.size);
+    // Textured quads reuse the unused border attributes for tile geometry.
+    let tile = in.border_top;
+    let stride = in.border_right.xy;
+    var uv = in.local / in.size;
+    if all(tile.zw > vec2f(0.0)) {
+        let delta = in.local - tile.xy;
+        let period = select(vec2f(1.0), stride, stride > vec2f(0.0));
+        uv = (delta - floor(delta / period) * stride) / tile.zw;
+    }
+    let sample_color = textureSample(src_tex, src_sampler, uv);
+    if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) { discard; }
     let c = vec4f(sample_color.rgb / max(sample_color.a, 1e-8), sample_color.a);
     // Rounded-rectangle mask (border-radius) + element opacity.
     let half = in.size * 0.5;
@@ -810,12 +820,22 @@ fn target_state(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     }
 }
 
+mod gradient_color;
+
 /// Cache key for a CPU-rasterized gradient (geometry + stops).
 fn gradient_key(g: &paint::GradientItem) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    g.width.to_bits().hash(&mut h);
-    g.height.to_bits().hash(&mut h);
+    let [width, height] = g.tile.map_or([g.width, g.height], |t| t.size);
+    g.repeating.hash(&mut h);
+    g.interpolation.hash(&mut h);
+    width.to_bits().hash(&mut h);
+    height.to_bits().hash(&mut h);
     match g.kind {
+        paint::GradientKind::Conic { center, angle_deg } => {
+            2u8.hash(&mut h);
+            center.map(f32::to_bits).hash(&mut h);
+            angle_deg.to_bits().hash(&mut h);
+        }
         paint::GradientKind::Linear { angle_deg } => {
             0u8.hash(&mut h);
             angle_deg.to_bits().hash(&mut h);
@@ -839,7 +859,7 @@ fn gradient_key(g: &paint::GradientItem) -> u64 {
 
 /// Sample a gradient stop list at `t` (premultiplied interpolation).
 fn sample_stops(stops: &[paint::GradientStop], t: f32) -> [f32; 4] {
-    if t <= stops[0].offset {
+    if t < stops[0].offset {
         return stops[0].color;
     }
     let last = stops.len() - 1;
@@ -847,11 +867,11 @@ fn sample_stops(stops: &[paint::GradientStop], t: f32) -> [f32; 4] {
         return stops[last].color;
     }
     let mut i = 0;
-    while i + 1 < stops.len() && stops[i + 1].offset < t {
+    while i + 1 < stops.len() && stops[i + 1].offset <= t {
         i += 1;
     }
     let (a, b) = (stops[i], stops[i + 1]);
-    let span = (b.offset - a.offset).max(0.0001);
+    let span = (b.offset - a.offset).max(f32::EPSILON);
     let f = ((t - a.offset) / span).clamp(0.0, 1.0);
     let alpha = a.color[3] + (b.color[3] - a.color[3]) * f;
     if alpha <= 0.0 {
@@ -869,20 +889,22 @@ fn sample_stops(stops: &[paint::GradientStop], t: f32) -> [f32; 4] {
 /// gradients use the box's aspect for the CSS angle; radial gradients
 /// reach the farthest corner.
 fn render_gradient_texture(g: &paint::GradientItem) -> Option<(u32, u32, Vec<u8>)> {
-    if g.width <= 0.0 || g.height <= 0.0 || g.stops.len() < 2 {
+    let [width, height] = g.tile.map_or([g.width, g.height], |t| t.size);
+    if width <= 0.0 || height <= 0.0 || g.stops.len() < 2 {
         return None;
     }
     // CSS pixels, capped so a huge box doesn't allocate a huge texture.
-    let scale = (512.0 / g.width.max(g.height)).min(1.0);
-    let w = ((g.width * scale).round() as u32).max(1);
-    let h = ((g.height * scale).round() as u32).max(1);
+    let scale = (512.0 / width.max(height)).min(1.0);
+    let w = ((width * scale).round() as u32).max(1);
+    let h = ((height * scale).round() as u32).max(1);
     // Work in box-relative coordinates. For an ellipse, start with the
     // farthest-side radii and scale both by sqrt(2) to reach the corner.
     let (center, weights, radial) = match g.kind {
+        paint::GradientKind::Conic { center, .. } => (center, [width, height], false),
         paint::GradientKind::Linear { angle_deg } => {
             let (sin, cos) = angle_deg.to_radians().sin_cos();
-            let dx = g.width * sin;
-            let dy = -g.height * cos;
+            let dx = width * sin;
+            let dy = -height * cos;
             let len = dx.abs() + dy.abs();
             ([0.5, 0.5], [dx / len, dy / len], false)
         }
@@ -892,12 +914,17 @@ fn render_gradient_texture(g: &paint::GradientItem) -> Option<(u32, u32, Vec<u8>
                 let k = std::f32::consts::FRAC_1_SQRT_2;
                 [k / rx, k / ry]
             } else {
-                let radius = (rx * g.width).hypot(ry * g.height);
-                [g.width / radius, g.height / radius]
+                let radius = (rx * width).hypot(ry * height);
+                [width / radius, height / radius]
             };
             (center, weights, true)
         }
     };
+    let mut stops = g.stops.clone();
+    for stop in &mut stops {
+        let [r, green, b, _] = stop.color;
+        stop.color[..3].copy_from_slice(&gradient_color::decode([r, green, b], g.interpolation));
+    }
     let mut data = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         let py = (y as f32 + 0.5) / h as f32;
@@ -905,12 +932,29 @@ fn render_gradient_texture(g: &paint::GradientItem) -> Option<(u32, u32, Vec<u8>
             let px = (x as f32 + 0.5) / w as f32;
             let dx = (px - center[0]) * weights[0];
             let dy = (py - center[1]) * weights[1];
-            let t = if radial {
+            let t = if let paint::GradientKind::Conic { angle_deg, .. } = g.kind {
+                ((dx.atan2(-dy) - angle_deg.to_radians()) / std::f32::consts::TAU).rem_euclid(1.)
+            } else if radial {
                 (dx * dx + dy * dy).sqrt()
             } else {
                 0.5 + dx + dy
             };
-            let c = sample_stops(&g.stops, t.clamp(0.0, 1.0));
+            let t = if g.repeating {
+                let first = g.stops[0].offset;
+                let period = g.stops.last()?.offset - first;
+                if period > 0. {
+                    first + (t - first).rem_euclid(period)
+                } else {
+                    f32::INFINITY
+                }
+            } else {
+                t
+            };
+            let mut c = sample_stops(&stops, t);
+            if g.interpolation != paint::Interpolation::Srgb {
+                let rgb = gradient_color::encode([c[0], c[1], c[2]], g.interpolation);
+                c[..3].copy_from_slice(&rgb);
+            }
             data.push((c[0].clamp(0.0, 1.0) * 255.0).round() as u8);
             data.push((c[1].clamp(0.0, 1.0) * 255.0).round() as u8);
             data.push((c[2].clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -1960,6 +2004,11 @@ impl PaintBackend for WgpuBackend {
                         .with_transform(img.transform);
                         (inst.radius, inst.radius_y) =
                             fit_radii(img.radius, img.radius_y, img.width, img.height);
+                        if let Some(tile) = img.tile {
+                            inst.border_color[0] =
+                                [tile.offset[0], tile.offset[1], tile.size[0], tile.size[1]];
+                            inst.border_color[1][..2].copy_from_slice(&tile.stride);
+                        }
                         inst.filter_matrix = img.filter_matrix;
                         inst.filter_translation = img.filter_translation;
                         textured_instances.push(inst);
@@ -1983,6 +2032,11 @@ impl PaintBackend for WgpuBackend {
                         .with_transform(g.transform);
                         (inst.radius, inst.radius_y) =
                             fit_radii(g.radius, g.radius_y, g.width, g.height);
+                        if let Some(tile) = g.tile {
+                            inst.border_color[0] =
+                                [tile.offset[0], tile.offset[1], tile.size[0], tile.size[1]];
+                            inst.border_color[1][..2].copy_from_slice(&tile.stride);
+                        }
                         inst.filter_matrix = g.filter_matrix;
                         inst.filter_translation = g.filter_translation;
                         textured_instances.push(inst);
