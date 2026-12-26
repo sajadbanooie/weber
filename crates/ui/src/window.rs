@@ -264,6 +264,8 @@ pub struct Window {
     components: Vec<ComponentEntry>,
     component_index: HashMap<NodeId, usize>,
     pending_attr_changes: Vec<PendingAttr>,
+    /// Owner of the current left-button mouse drag.
+    mouse_capture: Option<NodeId>,
     /// `setPointerCapture`: pointer id -> capture node.
     pointer_capture: HashMap<i32, NodeId>,
     /// Open modal `<dialog>`s (innermost last). Focus is trapped inside.
@@ -318,6 +320,7 @@ impl Window {
             components: Vec::new(),
             component_index: HashMap::new(),
             pending_attr_changes: Vec::new(),
+            mouse_capture: None,
             pointer_capture: HashMap::new(),
             modal_dialogs: Vec::new(),
             script_defs: HashMap::new(),
@@ -365,6 +368,15 @@ impl Window {
             document: &mut self.document,
             node,
         }
+    }
+
+    /// Apply temporary sizing inputs together. The common flex parent
+    /// allows reuse of the layout solver for eligible flex changes.
+    /// Other changes use ordinary layout. A geometry read flushes the batch.
+    pub fn update_layout(&mut self, root: NodeId, update: impl FnOnce(&mut crate::LayoutUpdate)) {
+        let mut batch = crate::LayoutUpdate::default();
+        update(&mut batch);
+        batch.apply(&mut self.document, root);
     }
 
     /// Control transient presentation or animate it on the window clock.
@@ -850,6 +862,20 @@ impl Window {
     /// observes the attribute (the inward channel).
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
         self.document.set_attribute(node, name, value);
+        self.notify_attribute_set(node, name, value);
+    }
+
+    /// Set component data that has no built-in DOM or HTML semantics.
+    /// CSS selector and generated-content dependencies are still tracked,
+    /// and mutation observers and component callbacks still receive the write.
+    /// Use [Self::set_attribute] for attributes such as class, style, slot,
+    /// or input state that can change engine behavior directly.
+    pub fn set_component_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        self.document.set_component_attribute(node, name, value);
+        self.notify_attribute_set(node, name, value);
+    }
+
+    fn notify_attribute_set(&mut self, node: NodeId, name: &str, value: &str) {
         if let Some(&idx) = self.component_index.get(&node) {
             if self.components[idx].observed.iter().any(|n| n == name) {
                 if self.components[idx].instance.is_some() {
@@ -890,6 +916,33 @@ impl Window {
     }
 
     // ---- pointer capture -------------------------------------------------
+
+    /// Route mouse moves and the left-button release to this node.
+    pub fn set_mouse_capture(&mut self, node: NodeId) {
+        self.cancel_selection_drag();
+        self.mouse_capture = Some(node);
+    }
+
+    /// Release mouse capture if this node owns it.
+    pub fn release_mouse_capture(&mut self, node: NodeId) {
+        if self.mouse_capture == Some(node) {
+            self.mouse_capture = None;
+        }
+    }
+
+    /// Resolve capture before hit-testing a mouse move.
+    pub fn mouse_capture_target(&self) -> Option<NodeId> {
+        self.mouse_capture.filter(|&node| {
+            self.document.is_connected(node)
+                && !self.document.dom().is_inert(node)
+                && self.modal_allows_target(node)
+                && self
+                    .document
+                    .dom()
+                    .element(node)
+                    .is_none_or(|el| el.attr("disabled").is_none())
+        })
+    }
 
     /// `setPointerCapture`: route all `pointer_id` events to `node`.
     pub fn set_pointer_capture(&mut self, node: NodeId, pointer_id: i32) {
@@ -1055,6 +1108,7 @@ impl Window {
             }
         }
         let old = self.focused;
+        self.release_mouse_capture(old);
         self.event_queue
             .push(Event::FocusOut(Event::focus_data(old, Some(node))));
         self.event_queue
@@ -1178,6 +1232,13 @@ impl Window {
 
     /// End engine-owned drags on loss of platform pointer input.
     pub fn cancel_drag(&mut self) {
+        if let Some(owner) = self.mouse_capture.take() {
+            self.dispatch(Event::PointerCancel(pointer_data_for(owner, 0)));
+        }
+        self.cancel_selection_drag();
+    }
+
+    fn cancel_selection_drag(&mut self) {
         self.selecting = false;
         self.selection_scroll = None;
         self.scrollbar_drag = None;
@@ -1199,12 +1260,6 @@ impl Window {
     pub fn dispatch(&mut self, mut event: Event) {
         let target = event.target();
         match &mut event {
-            Event::MouseMove(_) => {
-                // :hover follows the true hit-tested node, including
-                // internal shadow nodes such as popup rows. Not
-                // cancelable.
-                self.update_hover(target);
-            }
             Event::MouseDown(d) if d.buttons != 0 => {
                 // :active while a button is held (any press sets it;
                 // a release clears it).
@@ -1237,7 +1292,7 @@ impl Window {
                 if self.active.take().is_some() {
                     self.document.mark_restyle();
                 }
-                self.cancel_drag();
+                self.cancel_selection_drag();
             }
             _ => {}
         }
@@ -1248,7 +1303,7 @@ impl Window {
         match &event {
             Event::MouseDown(d) if d.button == MouseButton::Left => {
                 let point = (d.x, d.y);
-                self.cancel_drag();
+                self.cancel_selection_drag();
                 // A modal `<dialog>` blocks text selection behind it.
                 let allowed = self.point_allows_selection(point);
                 // A press on a scrollbar starts a thumb drag instead
@@ -1716,14 +1771,18 @@ impl Window {
             .unwrap_or_default();
         self.hovered = target;
         self.document.set_hover(target);
-        // MouseLeave before MouseEnter.
+        // Deliver boundary events before the move that caused them.
         for &n in old_chain.iter().filter(|n| !new_chain.contains(n)) {
-            self.dispatch(Event::MouseLeave(mouse_data(n, target)));
-            self.dispatch(Event::PointerLeave(pointer_data(n, target)));
+            self.propagate(&Event::MouseLeave(mouse_data(n, target)));
+            self.run_microtasks();
+            self.propagate(&Event::PointerLeave(pointer_data(n, target)));
+            self.run_microtasks();
         }
         for &n in new_chain.iter().filter(|n| !old_chain.contains(n)) {
-            self.dispatch(Event::MouseEnter(mouse_data(n, old)));
-            self.dispatch(Event::PointerEnter(pointer_data(n, old)));
+            self.propagate(&Event::MouseEnter(mouse_data(n, old)));
+            self.run_microtasks();
+            self.propagate(&Event::PointerEnter(pointer_data(n, old)));
+            self.run_microtasks();
         }
     }
 
@@ -1796,6 +1855,7 @@ impl Window {
     /// instances. Focus falls back to the root (the "focus the body"
     /// behavior) with the usual event sequence.
     fn sweep_detached(&mut self) {
+        self.mouse_capture = self.mouse_capture_target();
         let root = self.document.root();
         if self.focused != root && !self.document.is_connected(self.focused) {
             self.focus(root);
@@ -1886,7 +1946,7 @@ impl Window {
             }
             let events = std::mem::take(&mut self.event_queue);
             for event in events {
-                self.propagate(&event);
+                self.deliver_queued_event(event);
                 // A microtask checkpoint after every task.
                 self.run_microtasks();
                 did_work = true;
@@ -1910,6 +1970,42 @@ impl Window {
             }
         }
         self.sync_style_state();
+    }
+
+    fn deliver_queued_event(&mut self, mut event: Event) {
+        // Resolve capture in delivery order so a queued press can
+        // capture before the moves and release in the same batch.
+        match &mut event {
+            Event::MouseMove(data) => {
+                if let Some(owner) = self.mouse_capture_target() {
+                    data.target = Some(owner);
+                }
+                self.update_hover(data.target);
+            }
+            Event::MouseUp(data) if data.button == MouseButton::Left => {
+                if let Some(owner) = self.mouse_capture_target() {
+                    let physical_target = data.target;
+                    data.target = Some(owner);
+                    self.propagate(&event);
+                    self.release_mouse_capture(owner);
+                    self.update_hover(physical_target.filter(|&node| {
+                        self.document.is_connected(node)
+                            && !self.document.dom().is_inert(node)
+                            && self.modal_allows_target(node)
+                    }));
+                    return;
+                }
+                self.mouse_capture = None;
+            }
+            Event::PointerCancel(_) => self.mouse_capture = None,
+            _ => {}
+        }
+        self.propagate(&event);
+        if matches!(event, Event::MouseDown(_))
+            && let Some(owner) = self.mouse_capture_target()
+        {
+            self.update_hover(Some(owner));
+        }
     }
 
     /// Where an event targeted at `node` is treated as targeted for

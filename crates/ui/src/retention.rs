@@ -1,19 +1,28 @@
-//! One transformed stacking context can reuse its slices of the current scene.
+//! Independent transformed stacking contexts reuse slices of the current scene.
 //! Item geometry stays in pre-transform coordinates. Only the common matrix
 //! changes, so assembly copies no items and retains no second scene.
 use super::{LayoutBox, NodeId, Scene, VisualStyles, style};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Default)]
 pub(super) struct Retention {
-    pub panel: Option<Panel>,
-    pub pending: bool,
+    pub reserved: HashSet<NodeId>,
+    pub panels: HashMap<NodeId, Panel>,
+    pub pending: HashSet<NodeId>,
     pub assembled_items: u64,
 }
 
+#[derive(Default)]
+pub(super) struct Candidate {
+    pub occurrences: usize,
+    pub panel: Option<Panel>,
+}
+
 pub(super) struct Panel {
-    pub node: NodeId,
     parent: paint::Transform,
+    x: f32,
+    width: f32,
     rects: Range<usize>,
     texts: Range<usize>,
     images: Range<usize>,
@@ -21,7 +30,7 @@ pub(super) struct Panel {
 }
 
 fn simple(lb: &LayoutBox, styles: &VisualStyles, root: bool) -> bool {
-    (root || !styles.moving(lb))
+    (root || !styles.motion_context(lb))
         && !super::clips_overflow(lb, styles)
         && lb
             .node
@@ -40,18 +49,13 @@ impl Panel {
         parent: paint::Transform,
         scene: &Scene,
     ) -> Option<Self> {
-        styles
-            .effects
-            .get(&lb.node?)
-            .copied()
-            .unwrap_or_default()
-            .panel_matrix()?;
         if !simple(lb, styles, true) {
             return None;
         }
         Some(Self {
-            node: lb.node?,
             parent,
+            x: lb.x,
+            width: lb.width,
             rects: scene.rects.len()..0,
             texts: scene.texts.len()..0,
             images: scene.images.len()..0,
@@ -85,7 +89,15 @@ impl Panel {
         self.rects.len() + self.texts.len() + self.images.len() + self.gradients.len()
     }
 
-    pub fn assemble(&self, scene: &mut Scene, local: paint::Transform) -> u64 {
+    pub fn assemble(
+        &self,
+        scene: &mut Scene,
+        effect: super::motion::Effects,
+        translation: (f32, f32),
+    ) -> u64 {
+        let mut local = effect.box_matrix(self.x, self.width);
+        local[4] += translation.0;
+        local[5] += translation.1;
         let xf = style::transform_mul(self.parent, local);
         for item in &mut scene.rects[self.rects.clone()] {
             item.transform = xf;
@@ -102,7 +114,3 @@ impl Panel {
         self.len() as u64
     }
 }
-
-// The sole retained entry stores indices into the live Scene. Keep its
-// per-document memory bound explicit as the paint vocabulary evolves.
-const _: () = assert!(std::mem::size_of::<Retention>() <= 128);

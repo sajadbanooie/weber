@@ -70,6 +70,34 @@ fn flex_align_items_center() {
 }
 
 #[test]
+fn clipped_width_sizer_does_not_inflate_flex_row_height() {
+    let mut window = Window::from_html(
+        r#"<style>
+          * { box-sizing: border-box; }
+          #row { display: flex; align-items: center; gap: 12px; font: 13px Arial, sans-serif; }
+          #control { min-width: 80px; border: 1px solid; padding: 7px; }
+          #value, #sizer > div { padding-right: 16px; }
+          #sizer { height: 0; overflow: hidden; }
+        </style>
+        <div id="row">Speed <div><div><div id="control"><span id="value">1×</span>
+          <div id="sizer"><div>0.5×</div><div>1×</div><div>2×</div></div>
+        </div></div></div></div>"#,
+    );
+    window.pump();
+
+    let row = layout_of(&mut window, "row");
+    let control = layout_of(&mut window, "control");
+    let sizer = layout_of(&mut window, "sizer");
+    assert_eq!(sizer.height, 0.0);
+    assert_eq!(control.width, 80.0);
+    assert_eq!(row.height, control.height);
+    assert!(
+        (control.y + control.height - sizer.y - 8.0).abs() <= 1.0,
+        "the control ends after its visible text plus padding and border"
+    );
+}
+
+#[test]
 fn flex_column_stacks() {
     let mut window = flex_window("flex-direction: column; gap: 10px;");
     window.pump();

@@ -19,3 +19,6 @@ paint-wgpu = { path = "../paint-wgpu", optional = true }
 winit = { workspace = true, optional = true }
 accesskit = { version = "0.25.2", optional = true }
 accesskit_winit = { version = "0.34.2", optional = true }
+
+[dev-dependencies]
+widgets = { workspace = true }

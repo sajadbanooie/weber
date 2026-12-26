@@ -8,8 +8,8 @@
 use dom::{Document, NodeId};
 
 use crate::{
-    AnimationDirection, AnimationSpec, Color, ComputedStyle, Display, Length, Sides, StyleState, TimingFn,
-    TransitionSpec,
+    AnimationDirection, AnimationSpec, Color, ComputedStyle, Display, Length, Sides, StyleState,
+    TimingFn, TransitionSpec,
 };
 
 /// Parse a whitespace-separated 1–4 value box shorthand into sides.
@@ -208,8 +208,10 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                     "none" => Display::None,
                     "inline" => Display::Inline,
                     "inline-block" => Display::InlineBlock,
-                    "flex" | "inline-flex" => Display::Flex,
-                    "grid" | "inline-grid" => Display::Grid,
+                    "flex" => Display::Flex,
+                    "inline-flex" => Display::InlineFlex,
+                    "grid" => Display::Grid,
+                    "inline-grid" => Display::InlineGrid,
                     _ => Display::Block,
                 };
             }
@@ -300,11 +302,14 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             "place-items" | "place-self" => {
                 let mut values = value.split_whitespace();
                 let Some(block) = values.next() else { continue };
-                let inline = values.next().unwrap_or(if name == "place-items" && block == "baseline" {
-                    "start"
-                } else {
-                    block
-                });
+                let inline =
+                    values
+                        .next()
+                        .unwrap_or(if name == "place-items" && block == "baseline" {
+                            "start"
+                        } else {
+                            block
+                        });
                 if values.next().is_some() {
                     continue;
                 }
@@ -604,6 +609,15 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
                 "separate" | "initial" => style.border_collapse = false,
                 _ => {}
             },
+            "border-spacing" => {
+                let parts = split_top_level(value);
+                if let [horizontal] = parts.as_slice() {
+                    let spacing = parse_length(horizontal);
+                    style.border_spacing = (spacing.clone(), spacing);
+                } else if let [horizontal, vertical] = parts.as_slice() {
+                    style.border_spacing = (parse_length(horizontal), parse_length(vertical));
+                }
+            }
             "border-color" => {
                 style.border_color = parse_color_sides(value);
             }
@@ -1162,7 +1176,10 @@ fn parse_track(tok: &str) -> crate::TrackSize {
         "max-content" => return T::MaxContent,
         _ => {}
     }
-    if let Some(inner) = tok.strip_prefix("fit-content(").and_then(|s| s.strip_suffix(')')) {
+    if let Some(inner) = tok
+        .strip_prefix("fit-content(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
         return T::FitContent(parse_length(inner));
     }
     if let Some(fr) = tok.strip_suffix("fr") {

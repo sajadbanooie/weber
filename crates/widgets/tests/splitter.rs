@@ -86,7 +86,8 @@ fn mouse_drag_continues_outside_the_divider_and_ends_on_release() {
     let (mut window, host, divider) = fixture("vertical");
     let (x, y, width, height) = bounds(&mut window, divider);
     let (x, y) = (x + width / 2., y + height / 2.);
-    assert_eq!(window.hit_test((x, y)), Some(divider));
+    let thumb = window.document().dom().children(divider)[1];
+    assert_eq!(window.hit_test((x, y)), Some(thumb));
     let outside = window.document().by_id("outside").unwrap();
     let mouse = |target, x, buttons| MouseData {
         target: Some(target),
@@ -117,7 +118,7 @@ fn mouse_drag_continues_outside_the_divider_and_ends_on_release() {
             window.set_attribute(host, "style", "display:block;width:500px;height:200px");
         }
     });
-    window.dispatch(Event::MouseDown(mouse(divider, x, 1)));
+    window.dispatch(Event::MouseDown(mouse(thumb, x, 1)));
     window.pump();
     assert_eq!(window.active_element(), divider);
     window.scene();
@@ -128,7 +129,7 @@ fn mouse_drag_continues_outside_the_divider_and_ends_on_release() {
     assert_eq!(inputs.get(), 1);
     let live = bounds(&mut window, divider);
     assert!(live.0 > x + 160.);
-    // The observable attributes and listener's CSS change require a cascade.
+    // The listener's CSS change requires a cascade.
     assert_eq!(window.document().style_pass_count(), passes + 1);
     window.dispatch(Event::MouseUp(mouse(outside, x + 120., 0)));
     window.dispatch(Event::MouseMove(mouse(outside, x - 100., 1)));

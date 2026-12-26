@@ -27,7 +27,8 @@ after DOM or state changes.
 **Partial:** pseudo-elements — `::before`/`::after` match and
 generate inline content (`content` strings and `attr(name)`), styled
 by their own rules (they inherit from the host); the pseudo's text
-joins the host's inline flow with spec collapsing. Gaps: no
+joins the host's inline flow with spec collapsing or surrounds its
+rendered shadow tree. Gaps: no
 `::first-line`/`::first-letter`/`::marker`/`::selection`, no
 block-level pseudo boxes, pseudo content inside INLINE hosts isn't
 injected, `var()` in pseudo rules, animated pseudo rules, counters,
@@ -244,7 +245,7 @@ animation-composition animation-range-end animation-range-start
 animation-timeline appearance backface-visibility background-blend-mode
 baseline-source
 border-image-outset border-image-repeat border-image-slice border-image-source
-border-image-width border-spacing caption-side
+border-image-width caption-side
 clip clip-path color-scheme column-count column-span column-width
 contain container-name container-type corner-bottom-left-shape
 corner-bottom-right-shape corner-end-end-shape corner-end-start-shape

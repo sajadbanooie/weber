@@ -43,10 +43,6 @@ impl Effects {
         style_core::transform_mul(self.matrix(), local)
     }
 
-    pub(super) fn panel_matrix(self) -> Option<[f32; 6]> {
-        (self.horizontal == (0., 1.)).then(|| self.matrix())
-    }
-
     fn matrix(self) -> [f32; 6] {
         let (sin, cos) = self.degrees.to_radians().sin_cos();
         let (a, b) = (cos * self.scale, sin * self.scale);
@@ -180,23 +176,50 @@ impl<'a> Motion<'a> {
                 self.store(e);
             }
         }
-        // Keep the stacking context and its paint ranges only while a
-        // transform still establishes it. Opacity changes affect item colors.
-        if p != Property::Opacity
-            && self
+        if p == Property::Opacity {
+            self.document.mark_repaint();
+        } else {
+            self.transform_changed();
+        }
+    }
+
+    fn transform_changed(&mut self) {
+        let retention = &mut self.document.retention;
+        let keeps_context = retention.reserved.contains(&self.node)
+            || self.document.translations.contains_key(&self.node)
+            || self
                 .document
-                .retention
-                .panel
-                .as_ref()
-                .is_some_and(|panel| panel.node == self.node)
-            && ((p == Property::Translate && v != (0., 0.))
-                || self.document.translations.contains_key(&self.node)
-                || self.effects().transformed())
-        {
-            self.document.retention.pending = true;
+                .effects
+                .get(&self.node)
+                .is_some_and(|e| e.transformed() || e.opacity != 1.);
+        if keeps_context && retention.panels.contains_key(&self.node) {
+            retention.pending.insert(self.node);
         } else {
             self.document.mark_repaint();
         }
+    }
+
+    /// Keep a stacking context for this node, even at an identity transform,
+    /// so independent drag targets can reuse their existing paint ranges.
+    ///
+    /// Enable on each independent target before presenting the first frame of
+    /// the gesture. Subsequent translation, scale, rotation, and box-relative
+    /// horizontal writes coalesce until redraw. The renderer rebuilds normally
+    /// whenever the ranges are unavailable. Pass false to release the stacking
+    /// context reservation while keeping the current motion values.
+    pub fn retain_transform(self, retain: bool) -> Self {
+        if self.live() {
+            let reserved = &mut self.document.retention.reserved;
+            let changed = if retain {
+                reserved.insert(self.node)
+            } else {
+                reserved.remove(&self.node)
+            };
+            if changed {
+                self.document.mark_repaint();
+            }
+        }
+        self
     }
 
     fn direct(mut self, p: Property, v: Pair) -> Self {
@@ -234,7 +257,7 @@ impl<'a> Motion<'a> {
         {
             e.horizontal = (shift, scale);
             self.store(e);
-            self.document.mark_repaint();
+            self.transform_changed();
         }
         self
     }
@@ -270,11 +293,13 @@ impl<'a> Motion<'a> {
         self
     }
 
-    /// Stop motion and reveal the current CSS sample. Scroll position persists.
+    /// Stop motion, release paint retention, and reveal the current CSS sample.
+    /// Scroll position persists.
     pub fn clear(self) {
         let this = self.cancel();
         let translated = this.document.translations.remove(&this.node).is_some();
-        if this.document.effects.remove(&this.node).is_some() || translated {
+        let reserved = this.document.retention.reserved.remove(&this.node);
+        if this.document.effects.remove(&this.node).is_some() || translated || reserved {
             this.document.mark_repaint();
         }
     }

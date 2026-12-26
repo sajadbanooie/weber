@@ -461,6 +461,10 @@ pub enum Display {
     /// its own contents as a block container.
     InlineBlock,
     None,
+    /// Inline-level flex container (`display: inline-flex`).
+    InlineFlex,
+    /// Inline-level grid container (`display: inline-grid`).
+    InlineGrid,
     /// `display: flex` / `inline-flex` (a flex container).
     Flex,
     /// `display: grid` / `inline-grid` (a grid container).
@@ -962,6 +966,8 @@ pub struct ComputedStyle {
     pub padding: Sides<Length>,
     /// Inherited CSS border-collapse model for tables.
     pub border_collapse: bool,
+    /// Inherited horizontal and vertical spacing between separate table borders.
+    pub border_spacing: (Length, Length),
     /// Per-side border widths (px).
     pub border_width: Sides<f32>,
     /// Per-side border colors.
@@ -1126,6 +1132,7 @@ impl Default for ComputedStyle {
             margin: Sides::new(Length::ZERO),
             padding: Sides::new(Length::ZERO),
             border_collapse: false,
+            border_spacing: (Length::px(2.0), Length::px(2.0)),
             border_width: Sides::new(0.0),
             border_color: Sides::new(Color::BLACK),
             border_style: Sides::new(BorderStyle::Solid),
@@ -1241,6 +1248,7 @@ impl ComputedStyle {
             && self.margin == other.margin
             && self.padding == other.padding
             && self.border_collapse == other.border_collapse
+            && self.border_spacing == other.border_spacing
             && self.border_width == other.border_width
             && self.border_style == other.border_style
             && self.border_radius == other.border_radius

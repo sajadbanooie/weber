@@ -94,9 +94,10 @@ pub struct TextRun {
 - No cross-item kerning in inline flow
 - Inline elements' vertical padding/borders not painted
 
-Inline blocks with visible overflow use the last in-flow line's baseline.
-Absolutely positioned children such as select menus and arrows are skipped.
-Clipped or lineless inline blocks fall back to their bottom edge.
+Inline blocks with visible overflow use the last eligible in-flow line box
+as a baseline, descending through nested in-flow wrappers and skipping
+positioned children such as select menus and arrows. Clipped or lineless
+inline blocks use their bottom margin edge as the fallback baseline.
 
 ## Key Functions
 

@@ -180,6 +180,13 @@ a 2D context and read their tag's text as input.
   `cargo run -p weber-cards`.
 - [`examples/demo`](examples/demo) — the kitchen sink: every widget,
   canvas, SVG, transforms, animations, tag groups.
+- [Split-pane demo](examples/features/divider.html) — drag a retained
+  divider and resize the panes on release. Run `cargo run -p features --bin divider`.
+- [Weber Layout Studio](examples/features/layout-showcase.html) demonstrates grid,
+  flexbox, text flow, clipping and a split pane with live reflow. Open it with
+  `cargo run -p features --bin layout-showcase` and resize the window to see reflow.
+  Run `cargo test -p features --bin layout-showcase` for the geometry and
+  offscreen pixel checks.
 - [`examples/notes`](examples/notes) — **Inkwell**, a complete notes
   app: dynamic list rendering, debounced autosave on timers, search
   and sort, tabs, a dialog, canvas charts, a custom-paint word meter,

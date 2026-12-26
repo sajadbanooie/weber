@@ -212,6 +212,17 @@ fn click_exact(window: &mut ui::Window, needle: &str) {
 
 ## Test Organization
 
+### Layout Studio
+
+`cargo run -p features --bin layout-showcase` opens a five-slide desktop layout
+demo. `cargo test -p features --bin layout-showcase` uses the same
+`examples/features/layout-showcase.html` in a headless window to check slide
+navigation, wide and narrow geometry, and batched live split-pane reflow.
+The wgpu test samples solid tiles, gutters, clipped edges, and split panes away
+from text and antialiased edges so it can check rendering across machines with
+different fonts. The narrow split pane also compares the resized frame
+with a full layout at both drag limits.
+
 ### By Crate
 
 | Crate | Test Files | Focus |

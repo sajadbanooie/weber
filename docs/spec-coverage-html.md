@@ -92,8 +92,9 @@ reserves and paints both edges. Decorated flows, atomic boxes, glue and
 vertical shifts use the greedy item-based breaker (`shape_flow`), which
 wraps at whitespace and hangs trailing spaces. The flow breaker loses
 cross-item kerning and never emergency-breaks an overlong word.
-Inline blocks use their last in-flow line's baseline, falling back to
-the bottom edge for clipped overflow or no line boxes. Auto-width
+Inline blocks use their last eligible in-flow line's baseline, including
+line boxes inside nested in-flow wrappers, falling back to the bottom
+margin edge for clipped overflow or no line boxes. Auto-width
 inline blocks shrink-to-fit via max-content with their text shaped at
 the containing width. `sub`/`super`/`middle` shifts are
 em-approximations.
@@ -134,7 +135,9 @@ rasterization reproduces layout's measurements exactly.
 **Done:** `white-space` (normal/nowrap/pre/pre-wrap/pre-line —
 the CSS Text 4 `white-space-collapse`/`text-wrap-mode` longhands map
 onto the same modes; `<pre>` gets `white-space: pre` from the UA
-sheet; hard newlines break lines, tabs expand to 8 spaces);
+sheet; hard newlines break lines, tabs expand to 8 spaces; wrapping
+policy follows each text run so nested `nowrap` spans stay unbroken;
+only CSS document whitespace collapses and nonbreaking spaces are kept);
 `font-style: italic` (a real italic face when the shaper finds one,
 else a synthetic oblique shear at paint time); `text-decoration`
 (underline/overline/line-through, `text-decoration-color`, painted as
@@ -231,7 +234,7 @@ thumb. A select exposes `control`,
 `value`. Checkboxes and radios expose `control`, switches expose `track`
 and `thumb`, and ranges also expose `fill`. Other parts include `field`
 on file inputs, `field` and `legend` on fieldsets, `tablist` and `tab`
-on tabs, and `divider` on splitters.
+on tabs, and `divider`, `divider-line`, and `thumb` on splitters.
 
 Set shared popup properties on `:root` so they reach both select menus
 and the date, color and file dialogs mounted under the document body.
@@ -256,6 +259,9 @@ input::part(field) { border-radius: 6px; }
 `<ui-splitter>` resizes two slotted panes with pointer dragging or
 keyboard commands on a focusable separator. It supports both divider
 orientations and exposes its value and limits to desktop accessibility.
+Live dragging updates both panes in one typed sizing batch.
+Add `resize-on-release` to preview the divider with a retained transform
+and resize the panes on release.
 
 Set 3 (text editing): `<input>` single-line and `<textarea>` multi-line
 (Enter splits lines, Backspace/Delete merge at line edges, arrows cross
@@ -297,8 +303,9 @@ IME preedit. It allows paste and blocks copy and cut. Changing between
 Escape clears a `search` input. `tel` preserves phone punctuation.
 `url` and `email` trim surrounding ASCII whitespace, including each
 address in a `multiple` email list. `number` supports arrow stepping.
-`range` uses a draggable slider with arrows, Home and End. Both use
-`min`, `max` and `step` for stepping.
+`range` uses a draggable slider with arrows, Home and End. It captures
+left-button drags, clamps to live track bounds, and keeps hover on
+the slider until release. Both use `min`, `max` and `step` for stepping.
 
 **Partial — specialized inputs.** `date`, `month`, `week`, `time` and
 `datetime-local` use editable ISO-style strings with syntax and calendar

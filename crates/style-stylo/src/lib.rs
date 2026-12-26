@@ -18,11 +18,15 @@ use style_core::ElementStyle;
 
 use dom::{Document, NodeId};
 use selectors::Element;
-use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
+use selectors::attr::{
+    AttrSelectorOperation, CaseSensitivity, NamespaceConstraint, ParsedAttrSelectorOperation,
+};
 use selectors::context::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, QuirksMode,
 };
 use selectors::matching::{SelectorCaches, matches_selector};
+use selectors::parser::{Component, RelativeSelector};
+use selectors::visitor::SelectorVisitor;
 use selectors::{OpaqueElement, SelectorList};
 use style::properties::{
     Importance, PropertyDeclaration, PropertyDeclarationId, declaration_block::AppendableValue,
@@ -303,8 +307,44 @@ impl Debug for Rule {
     }
 }
 
+#[derive(Default)]
+struct AttributeSelectors {
+    // True when any selector tests the value, in addition to its presence.
+    names: HashMap<String, bool>,
+}
+
+impl SelectorVisitor for AttributeSelectors {
+    type Impl = SelectorImpl;
+
+    fn visit_simple_selector(&mut self, selector: &Component<SelectorImpl>) -> bool {
+        let (name, lower, reads_value) = match selector {
+            Component::AttributeInNoNamespaceExists {
+                local_name,
+                local_name_lower,
+            } => (local_name, local_name_lower, false),
+            Component::AttributeInNoNamespace { local_name, .. } => (local_name, local_name, true),
+            Component::AttributeOther(attr) => (
+                &attr.local_name,
+                &attr.local_name_lower,
+                !matches!(attr.operation, ParsedAttrSelectorOperation::Exists),
+            ),
+            _ => return true,
+        };
+        for name in [name, lower] {
+            let reads = self.names.entry(name.0.to_string()).or_default();
+            *reads |= reads_value;
+        }
+        true
+    }
+
+    fn visit_relative_selector_list(&mut self, list: &[RelativeSelector<SelectorImpl>]) -> bool {
+        list.iter().all(|relative| relative.selector.visit(self))
+    }
+}
+
 pub struct StyloEngine {
     rules: Vec<Rule>,
+    attribute_selectors: AttributeSelectors,
     /// `@keyframes` from the document stylesheet (+ scoped sheets),
     /// each tagged with its `@media` condition, if any.
     keyframes_all: std::collections::HashMap<String, KeyframesEntry>,
@@ -334,8 +374,13 @@ impl StyloEngine {
         static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
         static_prefs::set_pref!("layout.css.has-selector.enabled", true);
         let (rules, keyframes_all, font_faces) = parse_rules(css, 0);
+        let mut attribute_selectors = AttributeSelectors::default();
+        for rule in &rules {
+            rule.selector.visit(&mut attribute_selectors);
+        }
         let mut engine = StyloEngine {
             rules,
+            attribute_selectors,
             keyframes_all,
             keyframes: style_core::KeyframesMap::new(),
             scoped: std::collections::HashMap::new(),
@@ -664,6 +709,13 @@ impl<'a> Element for El<'a> {
 // ---- cascade --------------------------------------------------------------
 
 impl StyleEngine for StyloEngine {
+    fn attribute_affects_selectors(&self, name: &str, presence_changed: bool) -> bool {
+        self.attribute_selectors
+            .names
+            .get(name)
+            .is_some_and(|&reads_value| presence_changed || reads_value)
+    }
+
     fn set_media_size(&mut self, width: f32, height: f32) {
         self.media_size = (width, height);
         self.rebuild_keyframes_filter();
@@ -707,6 +759,9 @@ impl StyleEngine for StyloEngine {
     fn set_scoped_styles(&mut self, scope: NodeId, css: &str) {
         let start = self.rules.len() as usize + self.scoped.values().map(Vec::len).sum::<usize>();
         let (rules, kf, faces) = parse_rules(css, start);
+        for rule in &rules {
+            rule.selector.visit(&mut self.attribute_selectors);
+        }
         self.font_faces.extend(faces);
         self.keyframes_all.extend(kf);
         self.rebuild_keyframes_filter();
@@ -815,6 +870,7 @@ inherited_fields!(
     text_align,
     white_space,
     border_collapse,
+    border_spacing,
     font_style,
     text_decoration,
     letter_spacing,

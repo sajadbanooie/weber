@@ -237,6 +237,8 @@ pub struct Document {
     drivers: Vec<motion::Driver>,
     layout_overrides: HashMap<NodeId, Sizing>,
     layout_dirty: bool,
+    layout_update: Option<(NodeId, Vec<NodeId>)>,
+    reused_sizing_count: u64,
     layout: Option<layout::PositionedLayout>,
     scroll_dirty: bool,
     scroll_target: Option<NodeId>,
@@ -338,6 +340,8 @@ impl Document {
             drivers: Vec::new(),
             layout_overrides: HashMap::new(),
             layout_dirty: false,
+            layout_update: None,
+            reused_sizing_count: 0,
             scroll_dirty: false,
             scroll_target: None,
             fraction_path: None,
@@ -498,6 +502,9 @@ impl Document {
             return;
         }
         self.mark_repaint();
+        if let Some(layout) = &mut self.layout {
+            layout.discard_sizing_cache();
+        }
         if self.animator.tick(&mut self.styles, now, viewport) {
             self.relayout_with_current_styles(viewport);
         }
@@ -550,6 +557,7 @@ impl Document {
     }
 
     fn mark_layout(&mut self) {
+        self.layout_update = None;
         self.layout_dirty = true;
         self.mark_repaint();
     }
@@ -571,8 +579,8 @@ impl Document {
     }
 
     fn invalidate_scene(&mut self) {
-        self.retention.panel = None;
-        self.retention.pending = false;
+        self.retention.panels.clear();
+        self.retention.pending.clear();
         self.scene = None;
     }
 
@@ -673,12 +681,27 @@ impl Document {
     }
 
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        self.write_attribute(node, name, value, false);
+    }
+
+    /// Write a component data attribute with no built-in engine semantics.
+    /// See [Window::set_component_attribute] for the notifying variant.
+    pub fn set_component_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        self.write_attribute(node, name, value, true);
+    }
+
+    fn write_attribute(&mut self, node: NodeId, name: &str, value: &str, component_data: bool) {
         let old_value = self
             .doc
             .element(node)
             .and_then(|el| el.attr(name))
             .map(str::to_string);
         self.doc.set_attribute(node, name, value);
+        if component_data {
+            self.invalidate_data_attribute(node, name, old_value.as_deref(), Some(value));
+        } else {
+            self.invalidate_attribute(node, name, old_value.as_deref(), Some(value));
+        }
         self.record_mutation(
             node,
             MutationKind::Attributes {
@@ -686,10 +709,9 @@ impl Document {
                 old_value,
             },
         );
-        self.mark_dirty();
     }
 
-    /// `removeAttribute`: remove `name`, record a mutation, mark dirty.
+    /// `removeAttribute`: remove `name` and record a mutation.
     /// No-op if the attribute isn't present.
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
         let old_value = self
@@ -701,6 +723,7 @@ impl Document {
         if removed.is_none() && old_value.is_none() {
             return; // attribute wasn't present; no mutation
         }
+        self.invalidate_attribute(node, name, old_value.as_deref(), None);
         self.record_mutation(
             node,
             MutationKind::Attributes {
@@ -708,7 +731,62 @@ impl Document {
                 old_value,
             },
         );
-        self.mark_dirty();
+    }
+
+    fn invalidate_attribute(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        // The range's value has no built-in layout or style effect. The
+        // widget updates the fill and thumb independently via motion.
+        if name != "value"
+            || !self.doc.element(node).is_some_and(|el| {
+                el.tag == "input"
+                    && el
+                        .attr("type")
+                        .is_some_and(|ty| ty.eq_ignore_ascii_case("range"))
+            })
+        {
+            self.mark_dirty();
+            return;
+        }
+        self.invalidate_data_attribute(node, name, old, new);
+    }
+
+    fn invalidate_data_attribute(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        if old == new {
+            return;
+        }
+        if self
+            .engine
+            .attribute_affects_selectors(name, old.is_some() != new.is_some())
+        {
+            self.mark_restyle();
+        }
+        // Layout resolves attr() to text, so a cascade can produce the
+        // same computed styles even when the generated text has changed.
+        if self.styles.pseudo(node).is_some_and(|pseudo| {
+            [pseudo.before.as_ref(), pseudo.after.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|style| match &style.content {
+                    style::ContentValue::Items(items) => items
+                        .iter()
+                        .any(|item| matches!(item, style::ContentItem::Attr(attr) if attr == name)),
+                    _ => false,
+                })
+        }) {
+            self.mark_layout();
+        }
     }
 
     pub fn add_class(&mut self, node: NodeId, class: &str) {
@@ -1518,11 +1596,15 @@ impl Document {
     }
 
     fn relayout_with_current_styles(&mut self, viewport: (f32, f32)) {
+        self.invalidate_scene();
         self.register_font_faces();
         // Discard per-node resources for detached subtrees.
         let doc = &self.doc;
         self.effects.retain(|n, _| visual_connected(doc, *n));
         self.translations.retain(|n, _| visual_connected(doc, *n));
+        self.retention
+            .reserved
+            .retain(|n| visual_connected(doc, *n));
         self.layout_overrides
             .retain(|n, _| visual_connected(doc, *n));
         // Lend layout the effective sizes for all passes, including scroll
@@ -1554,8 +1636,26 @@ impl Document {
         };
         let mut scroll = std::mem::take(&mut self.scroll);
         self.last_viewport = viewport;
-        let mut layout =
-            layout::PositionedLayout::new(doc, &self.styles, viewport, &intrinsics, &mut scroll);
+        let update = self.layout_update.take();
+        let reused = update.as_ref().is_some_and(|(root, nodes)| {
+            self.layout.as_mut().is_some_and(|layout| {
+                layout.update_flex_sizes(doc, &self.styles, &intrinsics, &mut scroll, *root, nodes)
+            })
+        });
+        let mut layout = if reused {
+            self.reused_sizing_count += 1;
+            self.layout.take().unwrap()
+        } else {
+            self.relayout_count += 1;
+            layout::PositionedLayout::new_with_sizing_cache(
+                doc,
+                &self.styles,
+                viewport,
+                &intrinsics,
+                &mut scroll,
+                update.is_some(),
+            )
+        };
         scroll.page_extent = page_extent_for(&layout, scroll.viewport_offset);
         if clamp_scroll_state(&mut scroll, &layout, viewport) {
             layout.reposition(&self.styles, &scroll);
@@ -1578,7 +1678,6 @@ impl Document {
             true
         });
         self.layout = Some(layout);
-        self.relayout_count += 1;
     }
 
     /// Full style computations, excluding incremental hover and animation updates.
@@ -1593,12 +1692,17 @@ impl Document {
         self.relayout_count
     }
 
+    /// Resizing passes that reused the existing Taffy tree.
+    pub fn reused_sizing_count(&self) -> u64 {
+        self.reused_sizing_count
+    }
+
     /// Scenes built for this document, excluding cached scene reads.
     pub fn scene_build_count(&self) -> u64 {
         self.scene_build_count
     }
 
-    /// Paint items reassembled in place across translation-only frames.
+    /// Paint items whose transforms were updated in place.
     pub fn scene_reused_item_count(&self) -> u64 {
         self.retention.assembled_items
     }
@@ -1641,6 +1745,7 @@ impl Document {
                 )
             {
                 self.styled_hover = self.style_state.hovered;
+                self.layout.as_mut().unwrap().discard_sizing_cache();
                 if self.animator.apply_hover(
                     &mut self.styles,
                     updates,
@@ -1661,6 +1766,9 @@ impl Document {
         let needs_layout =
             self.layout_dirty || self.layout.is_none() || !paint_only_change(&self.styles, &styles);
         self.styles = styles;
+        if let Some(layout) = &mut self.layout {
+            layout.discard_sizing_cache();
+        }
         self.restyle_only = false;
         if needs_layout {
             self.layout = None;
@@ -1737,13 +1845,14 @@ impl Document {
             css: &self.styles,
             effects: &self.effects,
             translations: &self.translations,
+            reserved: &self.retention.reserved,
             popups: &self.popups,
         }
     }
 
     /// Is the cached scene stale (a rebuild is due)?
     pub(crate) fn scene_is_stale(&self) -> bool {
-        self.scene.is_none() || self.retention.pending
+        self.scene.is_none() || !self.retention.pending.is_empty()
     }
 
     /// The scene to paint this frame. Rebuilds style → layout → scene
@@ -1759,22 +1868,16 @@ impl Document {
         viewport: (f32, f32),
         fragments: HashMap<NodeId, Canvas2d>,
     ) -> &Scene {
-        if self.retention.pending {
-            self.retention.pending = false;
+        if !self.retention.pending.is_empty() {
             if self.last_viewport == viewport && fragments.is_empty() {
-                let panel = self.retention.panel.as_ref().unwrap();
-                let mut local = self
-                    .effects
-                    .get(&panel.node)
-                    .map_or([1., 0., 0., 1., 0., 0.], |effect| {
-                        effect.panel_matrix().expect("eligible retained transform")
-                    });
-                if let Some(&(x, y)) = self.translations.get(&panel.node) {
-                    local[4] += x;
-                    local[5] += y;
+                let scene = self.scene.as_mut().unwrap();
+                for node in self.retention.pending.drain() {
+                    self.retention.assembled_items += self.retention.panels[&node].assemble(
+                        scene,
+                        self.effects.get(&node).copied().unwrap_or_default(),
+                        self.translations.get(&node).copied().unwrap_or_default(),
+                    );
                 }
-                self.retention.assembled_items +=
-                    panel.assemble(self.scene.as_mut().unwrap(), local);
             } else {
                 self.mark_repaint();
             }
@@ -1804,23 +1907,42 @@ impl Document {
                 }
             }
             let mut painters = std::mem::take(&mut self.canvas_painters);
-            let candidate = if self.popups.is_empty()
-                && self.translations.len() <= 1
+            let mut candidates = HashMap::new();
+            if self.popups.is_empty()
                 && painters.is_empty()
                 && fragments.is_empty()
                 && sel.is_none()
                 && caret.is_none()
             {
-                self.translations.keys().next().copied().or_else(|| {
-                    if self.effects.len() != 1 {
-                        return None;
-                    }
-                    let (&id, effect) = self.effects.iter().next()?;
-                    effect.transformed().then_some(id)
-                })
-            } else {
-                None
-            };
+                candidates.extend(
+                    self.retention
+                        .reserved
+                        .iter()
+                        .map(|&id| (id, retention::Candidate::default())),
+                );
+                // Preserve opportunistic reuse for single-node motion
+                // alongside explicitly reserved targets.
+                let mut translations = self
+                    .translations
+                    .keys()
+                    .copied()
+                    .filter(|id| !self.retention.reserved.contains(id));
+                let single = if let Some(id) = translations.next() {
+                    translations.next().is_none().then_some(id)
+                } else {
+                    let mut effects = self
+                        .effects
+                        .iter()
+                        .filter(|(id, _)| !self.retention.reserved.contains(id));
+                    effects
+                        .next()
+                        .filter(|(_, effect)| effect.transformed() && effects.next().is_none())
+                        .map(|(&id, _)| id)
+                };
+                if let Some(id) = single {
+                    candidates.insert(id, retention::Candidate::default());
+                }
+            }
             let mut cx = PaintCx {
                 viewport,
                 canvas_fill: paint_canvas_background(
@@ -1833,14 +1955,13 @@ impl Document {
                         viewport,
                     },
                 ),
-                candidate,
-                panel: None,
-                occurrences: 0,
+                candidates,
                 cache: &mut self.svg_cache,
             };
             build_scene(
                 self.layout.as_ref().unwrap(),
                 &VisualStyles {
+                    reserved: &self.retention.reserved,
                     css: &self.styles,
                     effects: &self.effects,
                     translations: &self.translations,
@@ -1857,9 +1978,25 @@ impl Document {
                 &mut cx,
                 &mut scene,
             );
-            // A fragmented layout box could paint in multiple contexts.
-            if cx.occurrences == 1 && scene.surfaces.is_empty() {
-                self.retention.panel = cx.panel;
+            self.retention.panels.clear();
+            // Group effects and external surfaces can depend on other entries.
+            if !cx.candidates.is_empty()
+                && scene.order.iter().all(|&(kind, _)| {
+                    matches!(
+                        kind,
+                        paint::ORDER_RECT
+                            | paint::ORDER_TEXT
+                            | paint::ORDER_IMAGE
+                            | paint::ORDER_GRADIENT
+                    )
+                })
+            {
+                self.retention
+                    .panels
+                    .extend(cx.candidates.into_iter().filter_map(|(node, candidate)| {
+                        // A fragmented box can paint in multiple contexts.
+                        (candidate.occurrences == 1).then_some((node, candidate.panel?))
+                    }));
             }
             self.canvas_painters = painters;
             // A caret whose text node produced no run (empty field)
@@ -2108,6 +2245,95 @@ impl Sizing {
     }
 }
 
+/// A batch of temporary sizing writes. The batch is applied when the
+/// closure passed to [Window::update_layout] returns.
+#[derive(Default)]
+pub struct LayoutUpdate {
+    changes: HashMap<NodeId, Sizing>,
+}
+
+impl LayoutUpdate {
+    /// Set width in CSS pixels, subject to normal layout constraints.
+    pub fn set_width_px(&mut self, node: NodeId, px: f32) {
+        if valid_size(px) {
+            self.changes.entry(node).or_default().width = Some(style::Length::Px(px));
+        }
+    }
+
+    /// Set height in CSS pixels.
+    pub fn set_height_px(&mut self, node: NodeId, px: f32) {
+        if valid_size(px) {
+            self.changes.entry(node).or_default().height = Some(style::Length::Px(px));
+        }
+    }
+
+    /// Set the flex base size in CSS pixels.
+    pub fn set_flex_basis_px(&mut self, node: NodeId, px: f32) {
+        if valid_size(px) {
+            self.changes.entry(node).or_default().basis = Some(style::Length::Px(px));
+        }
+    }
+
+    /// Set the unitless share of positive free space.
+    pub fn set_flex_grow(&mut self, node: NodeId, factor: f32) {
+        if valid_size(factor) {
+            self.changes.entry(node).or_default().grow = Some(factor);
+        }
+    }
+
+    fn apply(self, doc: &mut Document, root: NodeId) {
+        let mut nodes = Vec::new();
+        let mut flex_only = true;
+        for (node, update) in self.changes {
+            if !doc.doc.is_element(node) || !visual_connected(&doc.doc, node) {
+                continue;
+            }
+            let sizing = doc.layout_overrides.entry(node).or_default();
+            if update.width.is_some() && sizing.width != update.width {
+                sizing.width = update.width;
+                flex_only = false;
+            }
+            if update.height.is_some() && sizing.height != update.height {
+                sizing.height = update.height;
+                flex_only = false;
+            }
+            if update.basis.is_some() && sizing.basis != update.basis {
+                sizing.basis = update.basis;
+                nodes.push(node);
+            }
+            if update.grow.is_some() && sizing.grow != update.grow {
+                sizing.grow = update.grow;
+                if !nodes.contains(&node) {
+                    nodes.push(node);
+                }
+            }
+        }
+        if flex_only && nodes.is_empty() {
+            return;
+        }
+        if flex_only && !doc.layout_dirty {
+            doc.layout_update = Some((root, nodes));
+        } else if flex_only
+            && let Some((pending_root, pending)) = &mut doc.layout_update
+            && *pending_root == root
+        {
+            for node in nodes {
+                if !pending.contains(&node) {
+                    pending.push(node);
+                }
+            }
+        } else {
+            doc.layout_update = None;
+        }
+        doc.layout_dirty = true;
+        doc.mark_repaint();
+    }
+}
+
+fn valid_size(value: f32) -> bool {
+    value.is_finite() && value >= 0.
+}
+
 /// Temporary sizing inputs. Negative or non-finite values are ignored.
 pub struct LayoutOverride<'a> {
     document: &'a mut Document,
@@ -2117,8 +2343,7 @@ pub struct LayoutOverride<'a> {
 impl LayoutOverride<'_> {
     fn set(self, value: f32, update: impl FnOnce(&mut Sizing)) {
         let doc = self.document;
-        if !value.is_finite()
-            || value < 0.
+        if !valid_size(value)
             || !doc.doc.is_element(self.node)
             || !visual_connected(&doc.doc, self.node)
         {
@@ -2228,6 +2453,7 @@ struct VisualStyles<'a> {
     css: &'a StyleMap,
     effects: &'a HashMap<NodeId, motion::Effects>,
     translations: &'a HashMap<NodeId, (f32, f32)>,
+    reserved: &'a std::collections::HashSet<NodeId>,
 }
 
 impl std::ops::Deref for VisualStyles<'_> {
@@ -2238,12 +2464,13 @@ impl std::ops::Deref for VisualStyles<'_> {
 }
 
 impl VisualStyles<'_> {
-    fn moving(&self, lb: &LayoutBox) -> bool {
+    fn motion_context(&self, lb: &LayoutBox) -> bool {
         lb.node.is_some_and(|n| {
             self.effects
                 .get(&n)
                 .is_some_and(|e| e.transformed() || e.opacity != 1.)
                 || self.translations.contains_key(&n)
+                || self.reserved.contains(&n)
         })
     }
 
@@ -2265,7 +2492,7 @@ fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
     };
     // Transformed boxes stack like positioned z-auto ones (they are
     // stacking contexts per CSS Transforms §3).
-    if (st.has_transform() || styles.moving(lb) || filter_blur(&st.filter) > 0.)
+    if (st.has_transform() || styles.motion_context(lb) || filter_blur(&st.filter) > 0.)
         && st.z_index.unwrap_or(0) == 0
     {
         return Layer::Pos(0);
@@ -2287,7 +2514,7 @@ fn is_stacking_context(lb: &LayoutBox, styles: &VisualStyles) -> bool {
     lb.node.and_then(|n| styles.get(n)).is_some_and(|st| {
         st.has_transform()
             || filter_blur(&st.filter) > 0.
-            || styles.moving(lb)
+            || styles.motion_context(lb)
             || st.position == style::Position::Sticky
             || (st.position != style::Position::Static && st.z_index.is_some())
     })
@@ -2474,9 +2701,7 @@ pub(crate) type SvgCache = HashMap<NodeId, (u32, u32, u64, Option<std::sync::Arc
 struct PaintCx<'a> {
     viewport: (f32, f32),
     canvas_fill: Option<NodeId>,
-    candidate: Option<NodeId>,
-    panel: Option<retention::Panel>,
-    occurrences: usize,
+    candidates: HashMap<NodeId, retention::Candidate>,
     cache: &'a mut SvgCache,
 }
 
@@ -2798,13 +3023,14 @@ fn drain_deferred(
         deferred.sort_by_key(|d| d.0);
         let (_, lb, clip, xf, opacity) = deferred.remove(0);
         if is_stacking_context(lb, styles) || clips_overflow(lb, styles) {
-            let panel = if cx.candidate.is_some() && cx.candidate == lb.node && clip.is_none() {
-                retention::Panel::begin(lb, styles, xf, scene)
-            } else {
-                None
-            };
-            // A stacking context or a clipping container: its
-            // positioned descendants order within it, not here.
+            let panel = lb.node.and_then(|node| {
+                if clip.is_some() || !cx.candidates.contains_key(&node) {
+                    return None;
+                }
+                Some((node, retention::Panel::begin(lb, styles, xf, scene)?))
+            });
+            // Paint the whole context, including its positioned descendants,
+            // before closing the ranges in their existing scene order.
             let mut inner = Vec::new();
             build_layers(
                 lb, styles, doc, images, scroll, clip, sel, caret, &mut inner, painters, xf,
@@ -2813,8 +3039,9 @@ fn drain_deferred(
             drain_deferred(
                 styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, inner,
             );
-            if let Some(panel) = panel {
-                cx.panel = panel.finish(scene, box_transform(lb, styles).unwrap());
+            if let Some((node, panel)) = panel {
+                let local = box_transform(lb, styles).unwrap_or(paint::TRANSFORM_IDENTITY);
+                cx.candidates.get_mut(&node).unwrap().panel = panel.finish(scene, local);
             }
         } else {
             build_layers(
@@ -3006,6 +3233,10 @@ fn paint_box<'a>(
     cx: &mut PaintCx,
     scene: &mut Scene,
 ) {
+    let node = lb.inline.as_ref().map(|fragment| fragment.node).or(lb.node);
+    if let Some(candidate) = node.and_then(|node| cx.candidates.get_mut(&node)) {
+        candidate.occurrences += 1;
+    }
     if let Some(fragment) = &lb.inline {
         let Some(mut st) = styles.get(fragment.node).cloned() else {
             return;
@@ -3051,9 +3282,6 @@ fn paint_box<'a>(
             scene.end_blur();
         }
         return;
-    }
-    if cx.candidate.is_some() && cx.candidate == lb.node {
-        cx.occurrences += 1;
     }
     // This box's own transform composes onto the accumulated one.
     let xf = match box_transform(lb, styles) {
@@ -3148,12 +3376,16 @@ fn paint_box<'a>(
             }
             if el.tag == "img" {
                 if let Some((bytes, _)) = el.attr("src").and_then(|src| images.get(src)) {
+                    // Inline replaced leaves retain their outer box for
+                    // line metrics and expose the image's content box as
+                    // a paint-only child.
+                    let image_box = lb.children.first().unwrap_or(lb);
                     scene.push_image(paint::ImageItem {
                         tile: None,
-                        x: lb.x,
-                        y: lb.y,
-                        width: lb.width,
-                        height: lb.height,
+                        x: image_box.x,
+                        y: image_box.y,
+                        width: image_box.width,
+                        height: image_box.height,
                         bytes: bytes.clone(),
                         radius,
                         radius_y,

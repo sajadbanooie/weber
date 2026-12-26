@@ -32,8 +32,8 @@ The knowledge base complements the code itself — it captures intent, constrain
 
 - `.agents/knowledge/architecture/crate-dependencies.md` — Crate dependency direction rules, the 8-question guardrails test, feature flags, build.rs platform flow
 - `.agents/knowledge/architecture/paint-backend-abstraction.md` — `PaintBackend` trait + `Scene` vocabulary, per-side border rendering and elliptical corner masks, global paint order (`ORDER_RECT→ORDER_BACKDROP`), how to swap wgpu↔vello without touching layout/UI
-- `.agents/knowledge/architecture/dirty-model.md` — Full invalidation, restyling, viewport-aware style reuse, layout-only sizing, repainting, frame coalescing, gesture and animation motion, localized scrolling, transformed panel reuse and overlay damage tracking
-- `.agents/knowledge/architecture/event-system.md` — Full event system: 51 event types, capture/target/bubble phases, shadow boundary retargeting, default actions, component `on_event`, desktop IME, accessibility integration, and known gaps.
+- `.agents/knowledge/architecture/dirty-model.md` — Full invalidation, restyling, component data attribute updates, viewport-aware style reuse, batched flex sizing, repainting, frame coalescing, gesture and animation motion, localized scrolling, retained drag paint ranges and overlay damage tracking
+- `.agents/knowledge/architecture/event-system.md` — Event types, propagation phases, shadow boundary retargeting, mouse capture and hover during control drags, default actions, component `on_event`, desktop IME, accessibility, and known gaps.
 - `.agents/knowledge/architecture/testing-infra.md` — Unit tests (`from_html`), headless GPU (`new_headless`), virtual clock (`advance_time`/`pump`), isolated Inkwell tests, font fixtures and CI
 - `.agents/knowledge/architecture/component-authoring.md` — `.component.html` syntax, three compilation backends (engine/code/macro), reactive vs static, typed props, live slots, scoped CSS, [compiled cards example](../../examples/cards), custom events/paint, registration, known limitations
 - `.agents/knowledge/crates/` — Per-crate knowledge base (17 workspace crates; `app`, `style-core`, `style-stylo`, `paint`, `paint-wgpu`, and `ui` are populated, the rest have an `index.md` ready for documentation)
@@ -63,12 +63,15 @@ The knowledge base complements the code itself — it captures intent, constrain
 ### Testing Infrastructure
 
 - Headless GPU test patterns (`WgpuBackend::new_headless`)
+- [Layout Studio](architecture/testing-infra.md#layout-studio) shares five desktop demo slides with headless geometry and pixel tests.
 - Virtual clock / `advance_time` testing
 - End-to-end test patterns (Inkwell notes)
 - Bundled font fixtures and headless Linux CI
 - Unit test files per crate (`crates/*/tests/`)
 
 ### TODO & Roadmap
+
+- [Weber Web proposal](../../docs/weber-web.md) — Draft for an independent browser runtime with Rust/Wasm, a JavaScript bridge and browser-owned rendering.
 
 - `TODO.md` — First-release and next-version goals
 - Focused spec-coverage gaps and planned work

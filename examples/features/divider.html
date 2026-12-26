@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Weber Split Pane</title>
+<style>
+  body {
+    margin: 32px;
+    background: #f2f5f9;
+    color: #17283e;
+    font: 16px system-ui, sans-serif;
+  }
+  h1 { margin: 0 0 8px; font-size: 30px; }
+  p { margin: 0 0 20px; }
+  ui-splitter { display: block; height: 340px; }
+  ui-splitter::part(divider) { flex-basis: 16px; background: #2563eb; }
+  ui-splitter::part(divider):focus { background: #1242ad; }
+  .pane { box-sizing: border-box; height: 100%; padding: 20px; background: #fff; }
+  .secondary { background: #e2eaf5; }
+  h2 { margin: 0 0 12px; font-size: 18px; }
+  .pane p { line-height: 1.5; }
+</style>
+</head>
+<body>
+  <h1>Split pane</h1>
+  <p>Drag the blue divider. Release to resize the panes, or focus it and use the arrow keys.</p>
+  <ui-splitter id="split" resize-on-release value="42" min="15" max="85"
+               aria-labelledby="primary-title" aria-controls="primary">
+    <section class="pane" id="primary" slot="primary">
+      <h2 id="primary-title">Outline</h2>
+      <p>Overview<br>Layout<br>Interaction</p>
+    </section>
+    <section class="pane secondary" slot="secondary">
+      <h2>Preview</h2>
+      <p>Try slow drags, quick sweeps, and dragging past either limit.</p>
+    </section>
+  </ui-splitter>
+</body>
+</html>

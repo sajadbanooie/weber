@@ -23,6 +23,7 @@ members = [
     "examples/notes",
     "examples/features",
     "examples/starter",
+    "examples/model_visualizer",
     "examples/greenhouse",
     "examples/cards",
 ]

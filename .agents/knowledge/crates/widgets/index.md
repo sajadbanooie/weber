@@ -61,10 +61,22 @@ the Switch role in the desktop accessibility tree. Click, Space,
 ```
 
 By default the vertical divider sits between side-by-side panes.
-During dragging, typed flex growth factors divide the current available space.
-Changes to `value` and `aria-valuenow` still invalidate styles. Release and
-cancellation both keep the last live value and restore proportional CSS
-defaults before removing the overrides.
+Mouse capture keeps drag events on the divider as the pointer crosses the panes.
+The separator exposes `divider`, `divider-line`, and `thumb` parts.
+During live dragging, `Window::update_layout` applies both flex growth
+factors together. Fractional sizing follows the pointer between integer
+value changes. Mutation observers, accessibility and input events still
+observe the integer value. Selector and generated text dependencies
+control attribute invalidation. Release and cancellation preserve the
+latest live sizing and restore proportional CSS defaults before removing
+the overrides.
+
+Add the boolean `resize-on-release` attribute to move only the divider
+during a drag. It reserves a paint range with `Motion::retain_transform`
+and translates the divider at subpixel precision. Release commits the
+rounded percentage with one value change and `Input` event when the
+value changed. Cancellation restores the committed position. Try it with
+`cargo run -p features --bin divider`.
 
 Use `orientation="horizontal"` and give the splitter a CSS height
 to stack the panes. `value`, `min`, and `max` are integer percentages

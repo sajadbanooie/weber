@@ -124,25 +124,35 @@ struct Shell {
     config: RunConfig,
 }
 
+fn dispatch_winit(
+    window: &mut Window,
+    mapper: &mut ui::winit::WinitMapper,
+    event: &WindowEvent,
+    scale: f64,
+) {
+    if matches!(event, WindowEvent::Focused(false)) {
+        window.cancel_drag();
+    }
+    let capture = match event {
+        WindowEvent::CursorMoved { .. } => window.mouse_capture_target(),
+        _ => None,
+    };
+    let events = mapper.map_event(event, scale, window.active_element(), &mut |point| {
+        capture.or_else(|| window.hit_test(point))
+    });
+    for event in events {
+        window.dispatch(event);
+    }
+}
+
 impl Shell {
     /// Map a winit event batch through the engine and deliver.
     fn handle_winit(&mut self, event: &WindowEvent) {
-        if matches!(event, WindowEvent::Focused(false)) {
-            self.window.cancel_drag();
-        }
         if matches!(event, WindowEvent::Ime(_)) && self.ime_target.is_none() {
             return;
         }
         let scale = self.window_handle.as_ref().unwrap().scale_factor();
-        let focused = self.window.active_element();
-        let events = {
-            let window = &mut self.window;
-            self.mapper
-                .map_event(event, scale, focused, &mut |p| window.hit_test(p))
-        };
-        for ev in events {
-            self.window.dispatch(ev);
-        }
+        dispatch_winit(&mut self.window, &mut self.mapper, event, scale);
         self.finish_turn();
     }
 
@@ -458,6 +468,86 @@ pub fn run(window: Window, config: RunConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use ui::Event;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, MouseButton};
+
+    #[test]
+    fn slider_release_over_button_delivers_mouse_up_then_restores_hover() {
+        let mut window = Window::from_html(
+            r#"<style>#neighbor:hover { background: red; }</style>
+            <input id="range" type="range" value="50" style="display:block;width:240px">
+            <button id="neighbor" style="position:absolute;left:300px;top:80px;width:200px;height:40px">Neighbor</button>"#,
+        );
+        widgets::register_input(&mut window);
+        window.pump();
+        let range = window.document().by_id("range").unwrap();
+        let neighbor = window.document().by_id("neighbor").unwrap();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let range_log = Rc::clone(&log);
+        window.add_event_listener(range, move |window, event| {
+            if let Event::MouseUp(data) = event.event {
+                assert_eq!(window.mouse_capture_target(), Some(range));
+                assert_eq!((data.x, data.y, data.buttons), (450., 100., 0));
+                range_log.borrow_mut().push("range up");
+            }
+        });
+        let button_log = Rc::clone(&log);
+        window.add_event_listener(neighbor, move |window, event| {
+            let name = match event.event {
+                Event::MouseEnter(_) => {
+                    assert_eq!(window.mouse_capture_target(), None);
+                    "button enter"
+                }
+                Event::MouseLeave(_) => "button leave",
+                Event::MouseMove(_) => "button move",
+                Event::MouseUp(_) => "button up",
+                Event::Click(_) => "button click",
+                _ => return,
+            };
+            button_log.borrow_mut().push(name);
+        });
+
+        let cursor = |x, y| WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, y),
+        };
+        let left = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        };
+        let mut mapper = ui::winit::WinitMapper::new();
+        let turn = |window: &mut Window, mapper: &mut _, event| {
+            dispatch_winit(window, mapper, &event, 1.);
+            window.pump();
+        };
+        let button_hovered =
+            |w: &mut Window| w.scene().rects.iter().any(|r| r.color == [1., 0., 0., 1.]);
+
+        turn(&mut window, &mut mapper, cursor(60., 14.));
+        turn(&mut window, &mut mapper, left(ElementState::Pressed));
+        assert_eq!(window.mouse_capture_target(), Some(range));
+        turn(&mut window, &mut mapper, cursor(450., 100.));
+        assert_eq!(
+            window
+                .document()
+                .dom()
+                .element(range)
+                .unwrap()
+                .attr("value"),
+            Some("100")
+        );
+        assert!(log.borrow().is_empty());
+        assert!(!button_hovered(&mut window));
+
+        turn(&mut window, &mut mapper, left(ElementState::Released));
+        assert_eq!(window.mouse_capture_target(), None);
+        assert_eq!(&*log.borrow(), &["range up", "button enter"]);
+        assert!(button_hovered(&mut window));
+    }
 
     #[test]
     fn one_redraw_per_burst_and_animation_can_request_the_next_frame() {

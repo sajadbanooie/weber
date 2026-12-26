@@ -679,6 +679,170 @@ fn search_escape_and_contact_fields() {
 }
 
 #[test]
+fn range_drag_coalesces_paint_at_both_endpoints_without_losing_value_events() {
+    let mut w = Window::from_html(
+        r#"<style>
+            input[value] { background: white; }
+        </style>
+        <input id="field" type="range" value="0" style="display:block;width:240px">
+        <p>Unrelated content</p>"#,
+    );
+    register_input(&mut w);
+    w.pump();
+    let host = w.document().by_id("field").unwrap();
+    let inputs = Rc::new(RefCell::new(Vec::new()));
+    let log = inputs.clone();
+    w.add_event_listener(host, move |w, ev| {
+        if let Event::Input(input) = &ev.event {
+            assert_eq!(input.data.as_deref(), Some(value_of(w, host).as_str()));
+            log.borrow_mut().push(input.data.clone().unwrap());
+        }
+    });
+    let mutations = Rc::new(RefCell::new(Vec::new()));
+    let log = mutations.clone();
+    w.observe_mutations(
+        host,
+        ui::MutationObserverOpts {
+            attributes: true,
+            ..Default::default()
+        },
+        move |_, records| {
+            for record in records {
+                if let ui::MutationKind::Attributes { name, old_value } = &record.kind {
+                    assert_eq!(name, "value");
+                    log.borrow_mut().push(old_value.clone().unwrap());
+                }
+            }
+        },
+    );
+    let mouse = |x| ui::MouseData {
+        target: Some(host),
+        x,
+        y: 14.,
+        button: ui::MouseButton::Left,
+        buttons: 1,
+        modifiers: ui::Modifiers::NONE,
+        detail: 1,
+        related_target: None,
+    };
+    w.dispatch(Event::MouseDown(mouse(68.)));
+    w.pump();
+    let order = w.scene().order.clone();
+    let style_count = w.document().style_pass_count();
+    let layout_count = w.document().relayout_count();
+    let snapshot = |w: &mut Window, fraction| {
+        let scene = w.scene();
+        assert_eq!(scene.order, order);
+        let fill = scene
+            .rects
+            .iter()
+            .find(|r| r.height == 6. && r.color == [0., 0.4, 0.8, 1.])
+            .unwrap();
+        let thumb = scene
+            .rects
+            .iter()
+            .find(|r| r.width == 14. && r.height == 14.)
+            .unwrap();
+        assert_eq!(fill.transform[0], fraction);
+        assert_eq!(thumb.transform[4], fill.width * fraction);
+        if fraction == 0. {
+            assert_eq!(thumb.transform, ui::paint::TRANSFORM_IDENTITY);
+        } else {
+            assert_eq!(fill.transform, ui::paint::TRANSFORM_IDENTITY);
+        }
+        [fill.transform, thumb.transform]
+    };
+
+    for (positions, fraction) in [([128., 188., -20.], 0.), ([128., 188., 500.], 1.)] {
+        let scene_count = w.document().scene_build_count();
+        let reused = w.document().scene_reused_item_count();
+        for x in positions {
+            w.dispatch(Event::MouseMove(mouse(x)));
+            w.pump();
+        }
+        assert_eq!(w.document().scene_reused_item_count(), reused);
+        assert_eq!(w.document().scene_build_count(), scene_count);
+        let cached = snapshot(&mut w, fraction);
+        assert_eq!(w.document().scene_build_count(), scene_count);
+        assert_eq!(w.document().scene_reused_item_count(), reused + 2);
+        w.request_repaint();
+        assert_eq!(snapshot(&mut w, fraction), cached);
+    }
+
+    assert_eq!(w.document().style_pass_count(), style_count);
+    assert_eq!(w.document().relayout_count(), layout_count);
+    assert_eq!(
+        &*inputs.borrow(),
+        &["25", "50", "75", "0", "50", "75", "100"]
+    );
+    assert_eq!(
+        &*mutations.borrow(),
+        &["0", "25", "50", "75", "0", "50", "75"]
+    );
+}
+
+#[test]
+fn range_value_selector_restyles_and_reflows_only_for_geometry() {
+    let mut w = Window::from_html(
+        r#"<style>
+            #group:has(> input:is([value="25"], [value="50"])) #indicator { background: red; }
+            #group:has(> input[value="50"]) #indicator { width: 120px; }
+            #indicator { background: blue; width: 60px; height: 20px; }
+        </style>
+        <div id="group">
+            <input id="field" type="range" value="0"><div id="indicator"></div>
+        </div>"#,
+    );
+    register_input(&mut w);
+    w.pump();
+    w.scene();
+    let host = w.document().by_id("field").unwrap();
+    let style_count = w.document().style_pass_count();
+    let layout_count = w.document().relayout_count();
+    let red = [1., 0., 0., 1.];
+
+    w.set_attribute(host, "value", "25");
+    assert!(
+        w.scene()
+            .rects
+            .iter()
+            .any(|r| r.color == red && r.width == 60.)
+    );
+    assert_eq!(w.document().style_pass_count(), style_count + 1);
+    assert_eq!(w.document().relayout_count(), layout_count);
+
+    w.set_attribute(host, "value", "50");
+    assert!(
+        w.scene()
+            .rects
+            .iter()
+            .any(|r| r.color == red && r.width == 120.)
+    );
+    assert_eq!(w.document().style_pass_count(), style_count + 2);
+    assert_eq!(w.document().relayout_count(), layout_count + 1);
+}
+
+#[test]
+fn range_value_generated_content_reflows_without_restyling() {
+    let mut w = Window::from_html(
+        r#"<style>input::before { content: attr(value); }</style>
+        <input type="range" id="field" value="9" style="display:block;width:240px">"#,
+    );
+    register_input(&mut w);
+    w.pump();
+    let host = w.document().by_id("field").unwrap();
+    let scene = w.scene();
+    assert!(scene.texts.iter().any(|t| t.content == "9"));
+    let style_count = w.document().style_pass_count();
+    let layout_count = w.document().relayout_count();
+
+    w.set_attribute(host, "value", "100");
+    assert!(w.scene().texts.iter().any(|t| t.content == "100"));
+    assert_eq!(w.document().style_pass_count(), style_count);
+    assert_eq!(w.document().relayout_count(), layout_count + 1);
+}
+
+#[test]
 fn range_drag_uses_track_geometry() {
     let (mut w, host) = fixture(r#"type="range" style="display:block;width:240px""#);
     let doc = w.document();
@@ -695,7 +859,7 @@ fn range_drag_uses_track_geometry() {
     let (x, y, width) = (b.x, b.y + 3., b.width);
     assert!(width > 0.);
     w.add_event_listener(host, move |w, ev| {
-        if matches!(ev.event, Event::Input(_)) {
+        if matches!(&ev.event, Event::Input(input) if input.data.as_deref() == Some("25")) {
             w.set_attribute(host, "style", "display:block;width:320px");
             w.motion(host).translate(30., 0.);
         }
@@ -749,6 +913,154 @@ fn range_drag_uses_track_geometry() {
         assert_eq!(w.document().scene_build_count(), builds);
         assert_eq!(value_of(&mut w, host), "75");
     }
+}
+
+#[test]
+fn range_captures_mouse_across_other_elements_until_left_release() {
+    let mut w = Window::from_html(
+        r#"<style>#neighbor:hover { background: red; }</style>
+        <input id="range" type="range" value="50" style="display:block;width:240px">
+        <div id="neighbor" style="position:absolute;left:300px;top:80px;width:200px;height:40px"></div>"#,
+    );
+    register_input(&mut w);
+    w.pump();
+    let host = w.document().by_id("range").unwrap();
+    let neighbor = w.document().by_id("neighbor").unwrap();
+    assert_eq!(w.hit_test((450., 100.)), Some(neighbor));
+    let shadow = w.document().dom().shadow_root(host).unwrap();
+    let track = w.document().dom().children(shadow)[0];
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let other = log.clone();
+    w.add_event_listener(neighbor, move |_, ev| match ev.event {
+        Event::MouseEnter(_) => other.borrow_mut().push("neighbor enter"),
+        Event::MouseLeave(_) => other.borrow_mut().push("neighbor leave"),
+        Event::MouseMove(_) => other.borrow_mut().push("neighbor move"),
+        Event::MouseUp(_) => other.borrow_mut().push("neighbor up"),
+        _ => {}
+    });
+    let range = log.clone();
+    w.add_event_listener(host, move |_, ev| match &ev.event {
+        Event::MouseMove(d) => {
+            assert_eq!(d.target, Some(host));
+            assert_eq!(d.buttons, 1);
+            assert_eq!(d.y, 100.);
+            range.borrow_mut().push("range move");
+        }
+        Event::MouseUp(d) if d.button == ui::MouseButton::Left => {
+            assert_eq!((d.x, d.y, d.buttons), (450., 100., 0));
+            range.borrow_mut().push("range up");
+        }
+        _ => {}
+    });
+    let data = |target, x, y, buttons| ui::MouseData {
+        target,
+        x,
+        y,
+        button: ui::MouseButton::Left,
+        buttons,
+        modifiers: ui::Modifiers::NONE,
+        detail: 1,
+        related_target: None,
+    };
+
+    w.dispatch(Event::MouseDown(data(Some(track), 60., 14., 1)));
+    w.dispatch(Event::MouseMove(data(Some(neighbor), 450., 100., 1)));
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), Some(host));
+    assert_eq!(value_of(&mut w, host), "100");
+    assert_eq!(&*log.borrow(), &["range move"]);
+    let neighbor_hovered =
+        |w: &mut Window| w.scene().rects.iter().any(|r| r.color == [1., 0., 0., 1.]);
+    assert!(!neighbor_hovered(&mut w));
+
+    let mut right_up = data(Some(host), 450., 100., 1);
+    right_up.button = ui::MouseButton::Right;
+    w.dispatch(Event::MouseUp(right_up));
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), Some(host));
+
+    w.dispatch(Event::MouseMove(data(None, -50., 100., 1)));
+    w.dispatch(Event::MouseUp(data(Some(neighbor), 450., 100., 0)));
+    w.pump();
+    assert_eq!(value_of(&mut w, host), "0");
+    assert_eq!(w.mouse_capture_target(), None);
+    assert_eq!(
+        &*log.borrow(),
+        &["range move", "range move", "range up", "neighbor enter"]
+    );
+    assert!(neighbor_hovered(&mut w));
+
+    w.dispatch(Event::MouseMove(data(Some(neighbor), 450., 100., 0)));
+    w.pump();
+    assert_eq!(log.borrow().last(), Some(&"neighbor move"));
+    assert_eq!(value_of(&mut w, host), "0");
+}
+
+#[test]
+fn range_capture_cancels_on_disable_blur_input_loss_cancel_or_removal() {
+    let (mut w, host) = fixture(r#"type="range" style="display:block;width:240px""#);
+    let down = Event::MouseDown(ui::MouseData {
+        target: Some(host),
+        x: 60.,
+        y: 14.,
+        button: ui::MouseButton::Left,
+        buttons: 1,
+        modifiers: ui::Modifiers::NONE,
+        detail: 1,
+        related_target: None,
+    });
+    w.dispatch(down.clone());
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), Some(host));
+    w.set_attribute(host, "disabled", "");
+    assert_eq!(w.mouse_capture_target(), None);
+    w.dispatch(down.clone());
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), None);
+
+    w.remove_attribute(host, "disabled");
+    w.dispatch(down.clone());
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), Some(host));
+    let root = w.document().root();
+    assert!(w.focus(root));
+    assert_eq!(w.mouse_capture_target(), None);
+    w.pump();
+
+    w.dispatch(down.clone());
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), Some(host));
+    w.cancel_drag();
+    assert_eq!(w.mouse_capture_target(), None);
+
+    w.dispatch(down.clone());
+    w.dispatch(Event::PointerCancel(ui::PointerData {
+        target: Some(host),
+        pointer_id: 1,
+        pointer_type: ui::PointerType::Mouse,
+        is_primary: true,
+        x: 60.,
+        y: 14.,
+        button: ui::MouseButton::Left,
+        buttons: 0,
+        pressure: 0.,
+        width: 1.,
+        height: 1.,
+        modifiers: ui::Modifiers::NONE,
+    }));
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), None);
+
+    w.dispatch(down);
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), Some(host));
+    let parent = w.document().dom().parent(host).unwrap();
+    w.document().remove(host);
+    assert_eq!(w.mouse_capture_target(), None);
+    w.pump();
+    w.document().append(parent, host);
+    w.pump();
+    assert_eq!(w.mouse_capture_target(), None);
 }
 
 #[test]

@@ -189,6 +189,30 @@ Custom events cross the component boundary:
 
 Custom events have `composed: true` by default, allowing them to cross shadow boundaries.
 
+## Mouse capture for control drags
+
+An enabled range requests left-button mouse capture on its host through
+`Window::set_mouse_capture`. The desktop mapper uses
+`Window::mouse_capture_target` to skip hit-testing captured cursor moves.
+`Window` also resolves capture in event delivery order, before updating
+hover and building the propagation path. This handles embedders that
+queue the press, moves, and release together. The original coordinates
+and button state reach the range, which maps each sample onto its live
+track and clamps the value at the ends.
+
+The captured host anchors the hover path. A left release goes to the
+owner while capture is active. The shell hit-tests the release position
+once and compares that physical target with the same button's press
+target for click synthesis. After mouse-up delivery, `Window` releases
+capture and uses the physical target to restore hover. Pointer
+cancellation and platform focus loss cancel the drag. The range releases
+capture on blur and when disabled, and `Window` drops capture for
+disconnected targets.
+
+Platform cancellation sends a mouse `PointerCancel` to the capture owner.
+The splitter uses it to discard a retained divider preview when the
+window loses platform focus.
+
 ## Desktop IME and accessibility
 
 The winit mapper associates preedit with the focused target and
@@ -212,7 +236,7 @@ feature.
 | **Passive listener option** | Listed as **missing** — `passive: true` in `ListenerOpts` may not be fully enforced |
 | **Pointer capture** (`setPointerCapture`, `releasePointerCapture`, `hasPointerCapture`) | Partially implemented: `Window::set_pointer_capture()`, `release_pointer_capture()`, `has_pointer_capture()` exist; auto-release on `PointerUp`/`PointerCapture`/`PointerLostCapture` events emitted |
 | **Touch-action** | Not wired — embedder fires move only |
-| **Hover enter/leave chain tracking** | Embedder fires move only; chain tracking not fully modeled |
+| **Hover enter/leave chain tracking** | `Window` synthesizes mouse and pointer boundary events when the hover path changes. |
 | **`CompositionEvent` default actions** | May have gaps — check spec-coverage docs |
 | **Drag Data MIME types** | Other MIME types beyond plain text are a documented gap |
 

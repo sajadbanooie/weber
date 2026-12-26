@@ -19,8 +19,8 @@ pub use supports::{
     SUPPORTED_PROPERTIES, SupportsCondition, property_supported, split_supports_blocks,
 };
 pub use values::{
-    AnimationDirection, AnimationSpec, BorderStyle, BoxShadow, ContentItem, ContentValue, Gradient, GradientKind,
-    GradientStop, TextShadow, TimingFn, TransitionSpec,
+    AnimationDirection, AnimationSpec, BorderStyle, BoxShadow, ContentItem, ContentValue, Gradient,
+    GradientKind, GradientStop, TextShadow, TimingFn, TransitionSpec,
 };
 pub use values::{
     CalcNode, Clear, Color, ComputedStyle, ContentDistribution, Corners, Display, Filter,
@@ -162,6 +162,12 @@ pub struct FontFaceDecl {
 pub type KeyframesMap = std::collections::HashMap<String, Vec<(f32, Vec<(String, String)>)>>;
 
 pub trait StyleEngine {
+    /// Whether a non-presentational attribute mutation can change selector
+    /// matching. Engines without dependency information return true.
+    fn attribute_affects_selectors(&self, _name: &str, _presence_changed: bool) -> bool {
+        true
+    }
+
     /// Optional incremental cascade for a hover-only change. The lookup
     /// supplies unanimated parent styles. None requests a full cascade.
     fn hover_updates<'a>(

@@ -29,7 +29,6 @@ pub(crate) struct Range {
     track: NodeId,
     fill: NodeId,
     handle: NodeId,
-    dragging: bool,
 }
 
 impl Range {
@@ -75,8 +74,9 @@ impl Range {
             track,
             fill,
             handle,
-            dragging: false,
         };
+        window.motion(fill).retain_transform(true);
+        window.motion(handle).retain_transform(true);
         control.render(window);
         control
     }
@@ -107,15 +107,24 @@ impl Range {
 
 impl Component for Range {
     fn observed_attributes(&self) -> &[&str] {
-        &["min", "max", "step", "value"]
+        &["min", "max", "step", "value", "disabled"]
     }
-    fn on_attribute_changed(&mut self, w: &mut Window, _: &str, _: Option<&str>) {
-        self.render(w)
+    fn on_attribute_changed(&mut self, w: &mut Window, name: &str, value: Option<&str>) {
+        if name == "disabled" {
+            if value.is_some() {
+                w.release_mouse_capture(self.host);
+            }
+        } else {
+            self.render(w);
+        }
     }
     fn on_event(&mut self, w: &mut Window, event: &Event) {
+        if matches!(event, Event::Blur(_)) {
+            w.release_mouse_capture(self.host);
+            return;
+        }
         let el = w.document().dom().element(self.host).unwrap();
         if el.attr("disabled").is_some() {
-            self.dragging = false;
             return;
         }
         let scale = Scale::new(el, true);
@@ -129,18 +138,14 @@ impl Component for Range {
                 "End" => scale.adjust(scale.max, 0),
                 _ => return,
             },
-            Event::MouseUp(_) | Event::Blur(_) => {
-                self.dragging = false;
-                return;
-            }
             Event::MouseDown(d) if d.button == MouseButton::Left => {
-                self.dragging = true;
                 let Some(t) = self.point(w, d.x, d.y) else {
                     return;
                 };
+                w.set_mouse_capture(self.host);
                 scale.adjust(scale.min * (1. - t) + scale.max * t, 0)
             }
-            Event::MouseMove(d) if self.dragging => {
+            Event::MouseMove(d) if w.mouse_capture_target() == Some(self.host) => {
                 let Some(t) = self.point(w, d.x, d.y) else {
                     return;
                 };

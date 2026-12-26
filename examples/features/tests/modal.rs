@@ -28,9 +28,8 @@ fn opening_shows_the_dialog_and_closing_releases_it() {
     let close = w.document().by_id("close-modal").expect("close button");
     let modal = w.document().by_id("modal").expect("dialog");
 
-    let visible = |w: &mut ui::Window| {
-        box_center(w.document().layout_tree((800.0, 600.0)), modal).is_some()
-    };
+    let visible =
+        |w: &mut ui::Window| box_center(w.document().layout_tree((800.0, 600.0)), modal).is_some();
     assert!(!visible(&mut w), "dialog starts hidden");
 
     click(&mut w, open);

@@ -1476,6 +1476,89 @@ fn translated_panel_matches_full_rebuild() {
 }
 
 #[test]
+fn retained_drag_transforms_match_rebuilds_across_endpoints_and_invalidation() {
+    let html = r#"<style>
+        body { margin: 0; }
+        #first, #second { position: absolute; top: 16px; height: 24px; }
+        #first { left: 10px; width: 70px; background: red; }
+        #second { left: 10px; width: 15px; background: blue; }
+        #overlay { position: absolute; z-index: 1; left: 40px; top: 24px; width: 12px;
+                   height: 24px; background: lime; }
+    </style>
+    <div id=first></div><div id=overlay></div><div id=second></div>"#;
+    let mut cached = ui::Window::from_html(html);
+    let mut reference = ui::Window::from_html(html);
+    let mut gpu = WgpuBackend::new_headless(160, 96);
+    for w in [&mut cached, &mut reference] {
+        w.set_viewport(160., 96.);
+        for id in ["first", "second"] {
+            let node = w.document().by_id(id).unwrap();
+            w.motion(node).retain_transform(true);
+        }
+        w.scene();
+    }
+
+    for (step, fraction) in [0., 0.5, 1., 0.25, 0.5, 0.75, 0.25, 0., 0.5, 1., 0.25]
+        .into_iter()
+        .enumerate()
+    {
+        let reused = cached.document().scene_reused_item_count();
+        let builds = cached.document().scene_build_count();
+        for w in [&mut cached, &mut reference] {
+            let first = w.document().by_id("first").unwrap();
+            let second = w.document().by_id("second").unwrap();
+            match step {
+                3 => w.set_attribute(first, "style", "width: 90px; z-index: 2"),
+                5 => w.set_attribute(first, "style", "width: 90px; overflow: hidden"),
+                7 => w.set_attribute(first, "style", "width: 90px; filter: blur(1px)"),
+                9 => w.remove_attribute(first, "style"),
+                _ => {}
+            }
+            w.motion(first).horizontal(0., fraction);
+            w.motion(second)
+                .translate(70. * fraction, 0.)
+                .rotate(20. * fraction);
+        }
+        let reused_items = match step {
+            0 => 1,
+            3 | 5..=9 => 0,
+            _ => 2,
+        };
+        reference.request_repaint();
+        gpu.present(cached.scene());
+        let pixels = gpu.read_pixels();
+        gpu.present(reference.scene());
+        assert!(pixels == gpu.read_pixels(), "step {step}");
+        if matches!(step, 0 | 2) {
+            let pixel = (20 * 160 + 30) * 4;
+            let expected = if step == 0 {
+                [255; 4]
+            } else {
+                [255, 0, 0, 255]
+            };
+            assert_eq!(pixels[pixel..pixel + 4], expected);
+        }
+        assert_eq!(
+            cached.document().scene_build_count(),
+            builds + u64::from(reused_items == 0),
+            "step {step}"
+        );
+        assert_eq!(
+            cached.document().scene_reused_item_count(),
+            reused + reused_items,
+            "step {step}"
+        );
+        for point in [(12., 20.), (40., 25.), (68., 26.)] {
+            assert_eq!(
+                cached.hit_test(point),
+                reference.hit_test(point),
+                "step {step}, {point:?}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "release headless frame timing"]
 fn panel_frame_timing() {
     let html = format!(

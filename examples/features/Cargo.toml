@@ -2,6 +2,7 @@
 name = "features"
 version = "0.1.0"
 edition = "2024"
+default-run = "features"
 
 [dependencies]
 ui = { workspace = true, features = ["winit"] }
@@ -10,3 +11,6 @@ app = { path = "../../crates/app", features = ["run"] }
 
 [build-dependencies]
 app = { path = "../../crates/app" }
+
+[dev-dependencies]
+paint-wgpu = { workspace = true }

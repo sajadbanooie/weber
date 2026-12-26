@@ -362,6 +362,17 @@ pub struct RichSpan<'a> {
 /// wrap at that width; `None` lays out a single line. Alignment
 /// positions runs within `width` (layout-time only).
 pub fn shape_rich(spans: &[RichSpan], width: Option<f32>, align: TextAlign) -> ShapedText {
+    shape_rich_with_strut(spans, width, align, (16.0, 19.2))
+}
+
+/// Shape rich text while including the container's CSS strut in each line.
+/// `strut` contains the container font size and used line-height.
+pub fn shape_rich_with_strut(
+    spans: &[RichSpan],
+    width: Option<f32>,
+    align: TextAlign,
+    strut: (f32, f32),
+) -> ShapedText {
     let mut h = DefaultHasher::new();
     0u8.hash(&mut h);
     for sp in spans {
@@ -371,16 +382,23 @@ pub fn shape_rich(spans: &[RichSpan], width: Option<f32>, align: TextAlign) -> S
     }
     width.map(f32::to_bits).hash(&mut h);
     (align as u8).hash(&mut h);
+    strut.0.to_bits().hash(&mut h);
+    strut.1.to_bits().hash(&mut h);
     let key = h.finish();
     if let Some(hit) = cache_get(key) {
         return hit;
     }
-    let shaped = shape_rich_uncached(spans, width, align);
+    let shaped = shape_rich_uncached(spans, width, align, strut);
     cache_put(key, &shaped);
     shaped
 }
 
-fn shape_rich_uncached(spans: &[RichSpan], width: Option<f32>, align: TextAlign) -> ShapedText {
+fn shape_rich_uncached(
+    spans: &[RichSpan],
+    width: Option<f32>,
+    align: TextAlign,
+    strut: (f32, f32),
+) -> ShapedText {
     with_font_system(|fs| {
         // Buffer metrics: the largest span's, so its line height
         // bounds the rest; per-span metrics override per glyph.
@@ -508,9 +526,31 @@ fn shape_rich_uncached(spans: &[RichSpan], width: Option<f32>, align: TextAlign)
                 runs: Vec::new(),
             });
         }
+        apply_strut(&mut lines, strut);
         let height = lines.iter().map(|l| l.height).sum();
         ShapedText { height, lines }
     })
+}
+
+/// Enlarge each shaped line to contain the container's CSS strut while
+/// preserving the child baseline and descent where they are larger.
+fn apply_strut(lines: &mut [ShapedLine], (font_size, line_height): (f32, f32)) {
+    let leading = (line_height - font_size) * 0.5;
+    let strut_ascent = (font_size * 0.8 + leading).max(0.0);
+    let strut_descent = (font_size * 0.2 + leading).max(0.0);
+    let mut old_top = 0.0;
+    let mut new_top = 0.0;
+    for line in lines {
+        let old_height = line.height;
+        let child_baseline = (line.baseline - old_top).max(0.0);
+        let child_descent = (old_height - child_baseline).max(0.0);
+        let baseline = child_baseline.max(strut_ascent);
+        let height = baseline + child_descent.max(strut_descent);
+        line.baseline = new_top + baseline;
+        line.height = height;
+        old_top += old_height;
+        new_top += height;
+    }
 }
 
 /// Shape `text` per `font` — the single-span case of [`shape_rich`].
@@ -595,6 +635,7 @@ pub enum FlowItem<'a> {
         font: FontSpec,
         size: f32,
         vshift: VShift,
+        wrap: bool,
     },
     /// Unbreakable zero-content spacing (inline box horizontal
     /// padding/border/margin). No runs are emitted for glue.
@@ -649,6 +690,8 @@ struct Piece {
     /// Trailing / leading whitespace width (text pieces).
     trailing_ws: f32,
     leading_ws: f32,
+    /// Whether this piece contributes CSS soft-wrap opportunities.
+    can_wrap: bool,
     /// First-glyph x within the piece's own buffer (text only).
     origin_x: f32,
     /// None for glue (spacing only).
@@ -677,6 +720,10 @@ struct PieceRun {
     atom: Option<usize>,
 }
 
+fn is_css_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
+}
+
 /// Split a shaped text item's glyphs into pieces at whitespace break
 /// opportunities (a piece ends after its trailing whitespace).
 fn text_pieces(
@@ -686,6 +733,7 @@ fn text_pieces(
     font: &FontSpec,
     size: f32,
     vshift: VShift,
+    wrap: bool,
 ) -> Vec<Piece> {
     let line_height = font.line_height.unwrap_or(size * 1.2);
     let mut attrs = Attrs::new().weight(Weight(font.weight));
@@ -709,7 +757,7 @@ fn text_pieces(
     }
 
     let is_space =
-        |g: &cosmic_text::LayoutGlyph| text[g.start..g.end].chars().all(char::is_whitespace);
+        |g: &cosmic_text::LayoutGlyph| text[g.start..g.end].chars().all(is_css_whitespace);
     let mut pieces = Vec::new();
     let mut chunk: Vec<&cosmic_text::LayoutGlyph> = Vec::new();
     let flush = |fs: &mut FontSystem,
@@ -739,7 +787,7 @@ fn text_pieces(
             let mut ws_before = 0usize;
             for (i, c) in content.chars().enumerate() {
                 carets[i] += i as f32 * ls + ws_before as f32 * ws;
-                if c.is_whitespace() {
+                if is_css_whitespace(c) {
                     ws_before += 1;
                 }
             }
@@ -772,6 +820,7 @@ fn text_pieces(
             width: last.x + last.w - first.x + extra,
             trailing_ws,
             leading_ws,
+            can_wrap: wrap,
             origin_x: first.x,
             run: Some(PieceRun {
                 span,
@@ -792,8 +841,8 @@ fn text_pieces(
     };
     for g in glyphs {
         chunk.push(g);
-        if is_space(g) {
-            // A break opportunity follows whitespace.
+        if wrap && is_space(g) {
+            // A break opportunity follows CSS document whitespace.
             flush(fs, &mut chunk, &mut pieces);
         }
     }
@@ -824,6 +873,29 @@ fn resolve_vshift(v: VShift, run: &PieceRun, base: (f32, f32, f32)) -> Option<f3
 /// Lay out an inline flow of text, glue, and atomic boxes into lines.
 /// `width: None` lays out a single unwrapped line (max-content).
 pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> ShapedText {
+    shape_flow_with_strut(items, width, align, (16.0, 19.2))
+}
+
+/// Shape mixed inline content with the container's CSS strut.
+pub fn shape_flow_with_strut(
+    items: &[FlowItem],
+    width: Option<f32>,
+    align: TextAlign,
+    strut: (f32, f32),
+) -> ShapedText {
+    shape_flow_with_line_widths(items, width, align, strut, &[])
+}
+
+/// Shape mixed inline content with a separate available interval for
+/// each line. The pair is the line's left offset and available width,
+/// used by float exclusions in the surrounding block formatting context.
+pub fn shape_flow_with_line_widths(
+    items: &[FlowItem],
+    width: Option<f32>,
+    align: TextAlign,
+    strut: (f32, f32),
+    line_widths: &[(f32, f32)],
+) -> ShapedText {
     let mut h = DefaultHasher::new();
     1u8.hash(&mut h);
     for item in items {
@@ -834,6 +906,7 @@ pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> S
                 font,
                 size,
                 vshift,
+                wrap,
             } => {
                 0u8.hash(&mut h);
                 span.hash(&mut h);
@@ -841,6 +914,7 @@ pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> S
                 hash_font(&mut h, font);
                 size.to_bits().hash(&mut h);
                 hash_vshift(&mut h, vshift);
+                wrap.hash(&mut h);
             }
             FlowItem::Open(e) => {
                 3u8.hash(&mut h);
@@ -876,22 +950,40 @@ pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> S
         }
     }
     width.map(f32::to_bits).hash(&mut h);
+    for (left, available) in line_widths {
+        left.to_bits().hash(&mut h);
+        available.to_bits().hash(&mut h);
+    }
     (align as u8).hash(&mut h);
+    strut.0.to_bits().hash(&mut h);
+    strut.1.to_bits().hash(&mut h);
     let key = h.finish();
     if let Some(hit) = cache_get(key) {
         return hit;
     }
-    let shaped = shape_flow_uncached(items, width, align);
+    let shaped = shape_flow_uncached(items, width, align, strut, line_widths);
     cache_put(key, &shaped);
     shaped
 }
 
-fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> ShapedText {
+fn shape_flow_uncached(
+    items: &[FlowItem],
+    width: Option<f32>,
+    align: TextAlign,
+    strut: (f32, f32),
+    line_widths: &[(f32, f32)],
+) -> ShapedText {
     with_font_system(|fs| {
+        let (strut_size, strut_line_height) = strut;
+        let strut_leading = (strut_line_height - strut_size) * 0.5;
+        let strut_ascent = (strut_size * 0.8 + strut_leading).max(0.0);
+        let strut_descent = (strut_size * 0.2 + strut_leading).max(0.0);
         let mut open = Vec::new();
         // Flatten items into pieces.
         let mut pieces: Vec<Piece> = Vec::new();
-        let mut base: Option<(f32, f32, f32)> = None; // paragraph's first text metrics
+        // The container is the vertical-align reference even on atom-only
+        // lines, and its strut is the minimum line ascent and descent.
+        let base = (strut_size, strut_ascent, strut_descent);
         for item in items {
             match item {
                 FlowItem::Text {
@@ -900,17 +992,12 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                     font,
                     size,
                     vshift,
+                    wrap,
                 } => {
-                    if base.is_none() && !text.is_empty() {
-                        // Approximation for middle/text-top/text-bottom:
-                        // the paragraph's base font metrics.
-                        let lh = font.line_height.unwrap_or(size * 1.2);
-                        base = Some((*size, lh * 0.4, lh * 0.2));
-                    }
                     let mut offset = 0;
                     for part in text.split_inclusive('\n') {
                         let chunk = part.trim_end_matches('\n');
-                        let mut words = text_pieces(fs, *span, chunk, font, *size, *vshift);
+                        let mut words = text_pieces(fs, *span, chunk, font, *size, *vshift, *wrap);
                         if offset != 0 {
                             for run in words.iter_mut().filter_map(|p| p.run.as_mut()) {
                                 run.start += offset;
@@ -952,6 +1039,7 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                         width: *width,
                         trailing_ws: 0.0,
                         leading_ws: 0.0,
+                        can_wrap: false,
                         origin_x: 0.0,
                         run: None,
                     });
@@ -974,6 +1062,7 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                         width: *width,
                         trailing_ws: 0.0,
                         leading_ws: 0.0,
+                        can_wrap: false,
                         origin_x: 0.0,
                         run: Some(PieceRun {
                             span: usize::MAX, // atoms don't map to text spans
@@ -993,22 +1082,22 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 }
             }
         }
-        let base = base.unwrap_or((16.0, 12.8, 3.2));
-
         // Greedy line breaking at whitespace opportunities: a break
         // before a piece is allowed iff the previous piece ended in
         // whitespace or the piece itself starts with it.
-        let avail = width.unwrap_or(f32::MAX);
+        let fallback_avail = width.unwrap_or(f32::MAX);
+        let line_avail = |index: usize| {
+            line_widths
+                .get(index)
+                .map_or(fallback_avail, |(_, available)| *available)
+        };
         let mut lines: Vec<Vec<Piece>> = Vec::new();
         let mut line: Vec<Piece> = Vec::new();
         let mut x = 0.0f32;
         let mut prev_trailing_ws = 0.0f32;
         let mut prev_atom = false;
         for piece in pieces {
-            let is_atom = piece
-                .run
-                .as_ref()
-                .is_some_and(|r| r.atom.is_some());
+            let is_atom = piece.run.as_ref().is_some_and(|r| r.atom.is_some());
             if piece.hard_break {
                 line.push(piece);
                 lines.push(std::mem::take(&mut line));
@@ -1019,8 +1108,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
             }
             // Soft wrap opportunities surround atomic inlines even
             // without whitespace (css-text-3).
-            let break_allowed = prev_trailing_ws > 0.0
-                || piece.leading_ws > 0.0
+            let break_allowed = (prev_trailing_ws > 0.0 && line.last().is_some_and(|p| p.can_wrap))
+                || (piece.leading_ws > 0.0 && piece.can_wrap)
                 || prev_atom
                 || is_atom;
             // Skip pure-whitespace pieces at a line start (the
@@ -1028,14 +1117,15 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
             let blank = piece
                 .run
                 .as_ref()
-                .is_some_and(|r| r.atom.is_none() && r.content.trim().is_empty());
+                .is_some_and(|r| r.atom.is_none() && r.content.chars().all(is_css_whitespace));
             if line.is_empty() && blank && piece.boxes.is_empty() {
                 prev_trailing_ws = piece.trailing_ws.max(piece.width);
                 prev_atom = false;
                 continue;
             }
             // Reserve cloned end edges while probing each possible break.
-            let fits = x + piece.advance(line.is_empty(), true) - piece.trailing_ws <= avail + 0.01;
+            let fits = x + piece.advance(line.is_empty(), true) - piece.trailing_ws
+                <= line_avail(lines.len()) + 0.01;
             if !line.is_empty() && !fits && break_allowed {
                 lines.push(std::mem::take(&mut line));
                 x = 0.0;
@@ -1060,8 +1150,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
         for line in lines {
             // First pass: baseline and depth from the items whose
             // shift resolves now; top/bottom-aligned items join after.
-            let mut baseline_rel = 0.0f32;
-            let mut below_rel = 0.0f32;
+            let mut baseline_rel = strut_ascent;
+            let mut below_rel = strut_descent;
             let mut resolved: Vec<Option<f32>> = Vec::with_capacity(line.len());
             for piece in &line {
                 let v = piece
@@ -1075,7 +1165,31 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 }
             }
             let mut line_height = baseline_rel + below_rel;
-            // Second pass: top/bottom align against the line box.
+            // Top/bottom aligned boxes are positioned against the final
+            // line box. Their own height can enlarge it, so solve the
+            // extents before assigning shifts instead of treating them as
+            // paint-only offsets after the line has been sized.
+            let top_extent = line
+                .iter()
+                .zip(&resolved)
+                .filter_map(|(piece, shift)| {
+                    let run = piece.run.as_ref()?;
+                    (run.vshift == VShift::Top)
+                        .then_some(run.height)
+                        .filter(|_| shift.is_none())
+                })
+                .fold(line_height, f32::max);
+            let bottom_extent = line
+                .iter()
+                .zip(&resolved)
+                .filter_map(|(piece, shift)| {
+                    let run = piece.run.as_ref()?;
+                    (run.vshift == VShift::Bottom)
+                        .then_some(run.height)
+                        .filter(|_| shift.is_none())
+                })
+                .fold(line_height, f32::max);
+            line_height = line_height.max(top_extent).max(bottom_extent);
             for (piece, v) in line.iter().zip(resolved.iter_mut()) {
                 if v.is_some() {
                     continue;
@@ -1089,8 +1203,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 *v = Some(shift);
             }
             if line_height <= 0.0 {
-                line_height = base.0 * 1.2;
-                baseline_rel = base.0;
+                line_height = strut_line_height;
+                baseline_rel = strut_ascent;
             }
 
             // Alignment offset (measured without the trailing
@@ -1103,13 +1217,19 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 .sum::<f32>()
                 - line[last].trailing_ws
                 - line[0].leading_ws.min(line[0].width - line[0].trailing_ws);
-            let offset = match (align, width) {
-                (TextAlign::Center, Some(w)) => ((w - used) / 2.0).max(0.0),
-                (TextAlign::Right, Some(w)) => (w - used).max(0.0),
+            let (line_left, line_width) = line_widths
+                .get(shaped_lines.len())
+                .copied()
+                .unwrap_or((0.0, width.unwrap_or(f32::MAX)));
+            let align_offset = match (align, width, line_widths.get(shaped_lines.len())) {
+                (TextAlign::Center, _, Some(_)) => ((line_width - used) / 2.0).max(0.0),
+                (TextAlign::Right, _, Some(_)) => (line_width - used).max(0.0),
+                (TextAlign::Center, Some(w), None) => ((w - used) / 2.0).max(0.0),
+                (TextAlign::Right, Some(w), None) => (w - used).max(0.0),
                 _ => 0.0,
             };
 
-            let mut x = offset;
+            let mut x = line_left + align_offset;
             let mut runs = Vec::new();
             let mut fragments = Vec::new();
             let mut active = Vec::new();
@@ -1182,8 +1302,8 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
             shaped_lines.push(ShapedLine {
                 fragments: Vec::new(),
                 advance: 0.,
-                baseline: base.0,
-                height: base.0 * 1.2,
+                baseline: strut_ascent,
+                height: strut_line_height,
                 runs: Vec::new(),
             });
         }

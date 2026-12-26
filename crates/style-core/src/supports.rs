@@ -36,7 +36,6 @@ pub const SUPPORTED_PROPERTIES: &[&str] = &[
     "background-origin",
     "background-clip",
     "background-attachment",
-
     "baseline-shift",
     "block-size",
     "border",
@@ -59,6 +58,7 @@ pub const SUPPORTED_PROPERTIES: &[&str] = &[
     "border-bottom-style",
     "border-bottom-width",
     "border-collapse",
+    "border-spacing",
     "border-color",
     "border-end-end-radius",
     "border-end-start-radius",

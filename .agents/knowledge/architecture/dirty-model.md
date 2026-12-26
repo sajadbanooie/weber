@@ -47,8 +47,24 @@ preserves the displayed transform. Translation is applied last. Opacity
 multiplies CSS opacity. Range controls use `horizontal(shift, scale)`
 relative to box width and `Document::box_fraction` for inverse mapping.
 The last queried box path is cached until relayout. Each sample still reads
-live bounds and inverse transforms. Observable input value changes still
-follow normal attribute invalidation.
+live bounds and inverse transforms. Mouse capture skips the desktop
+move hit test and keeps the hover path anchored on the range host.
+Each changed range value goes through `Window::set_attribute`, preserving
+component notifications and mutation records. Stylo indexes attribute
+selectors while loading document and scoped sheets, including selectors
+inside functional pseudo-classes. Value comparisons request a cascade.
+Presence selectors request one only when the attribute appears or
+disappears. The existing style comparison decides whether the cascade
+needs reflow. Generated `attr(value)` text requests layout directly
+because layout resolves the text from the DOM. On a shadow host such
+as a mounted range, generated text surrounds the rendered shadow tree.
+Listener mutations use the normal invalidation rules. The next track
+geometry read flushes pending style and layout before mapping the point.
+
+Samples within the same step skip the value write. The fill and thumb
+carrier reserve independent stacking contexts with
+`Motion::retain_transform(true)`. Each changed value updates their live
+motion state. Redraw applies the latest transforms to both paint ranges.
 
 The animation builder starts on drop (250 ms, CSS ease by default).
 `spring()` selects a critically damped release. `momentum` and
@@ -58,25 +74,30 @@ cancels the release. `Window::scene` advances drivers from elapsed window
 time, including virtual time, and delivers scroll events before painting.
 See `crates/ui/src/motion.rs` and `crates/ui/tests/motion.rs`.
 
-## Reusing a transformed panel
+## Reusing transformed paint ranges
 
-A single transient translation, uniform scale or rotation can establish a reusable stacking
-context in `drain_deferred`. The initial build records four ranges into
-the document's existing scene and the parent transform. Subsequent moves
-coalesce until the next scene read. Assembly replaces each item's matrix
-from the parent and latest gesture matrix, preserving local geometry and
-global paint order. Hit testing reads the live override independently.
+`Window::motion(node).retain_transform(true)` keeps a visual stacking
+context even when its motion is the identity. Opt in on each independent
+drag target before the first scene. `retain_transform(false)` releases
+the reservation while keeping the current transform. `clear()` releases
+it and clears motion. Existing single-node motion can still reuse a scene
+while its transform establishes a stacking context.
 
-`crates/ui/src/retention.rs` bounds this metadata to 128 bytes per document.
-There is no second scene or item copying. Compare `scene_reused_item_count()`
-with `scene_build_count()` to measure assembly work separately. Clearing
-the override or any ordinary invalidation drops the ranges, including on
-scroll, resource replacement and removal. Clipped or filtered subtrees,
-nested CSS transforms, custom painting, surfaces, selection, caret and
-ambiguous ordering use normal construction. The headless comparison in
-`crates/paint-wgpu/tests/offscreen.rs` forces rebuilds by clearing and
-restoring the gesture. Run its ignored `panel_frame_timing` test in
-release mode with `--nocapture` to compare frames including GPU readback.
+The scene build records disjoint ranges for rectangles, text, images and
+gradients, along with each context's parent matrix and box geometry.
+Each redraw applies the latest motion to just the changed ranges and
+keeps the existing global paint order. A zero-width horizontal scale is
+assembled directly, so it can also grow again without a matrix inverse.
+Hit testing reads current motion independently of the scene.
+
+Layout, scroll, attribute-driven restyling and other scene invalidation
+discard the ranges and rebuild them when eligible. Nested motion contexts,
+clipped or filtered subtrees, nested CSS transforms, custom painting,
+external surfaces, selection and caret use ordinary construction when
+their ranges cannot be reused. Compare `scene_reused_item_count()` with
+`scene_build_count()` to measure work. The headless tests in
+`crates/paint-wgpu/tests/offscreen.rs` compare the retained result with a
+forced rebuild. The ignored `panel_frame_timing` test includes GPU readback.
 
 ## Overlay damage and presentation
 
@@ -91,9 +112,11 @@ geometry. Removal therefore restores the last painted area.
 The backend clears that region to white and replays paint order with each
 scissor intersected against it. An unchanged frame skips scene drawing.
 Headless targets preserve pixels directly. Desktop targets retain a private
-frame and copy it to each acquired surface. Backdrop sampling, unavailable
-history, uncertain bounds, a full rect buffer or damage covering at least
-half the target require full drawing. Scale changes and target recreation
+frame and copy it to each acquired surface. Any blur group or backdrop
+operation in the frame disables damage tracking for that frame, even when
+an unrelated control is the only thing that moved. Unavailable history,
+uncertain bounds, a full rect buffer or damage covering at least half the
+target also require full drawing. Scale changes and target recreation
 discard history. See `crates/paint-wgpu/src/damage.rs` for the pixel tests
 and the phase 8 section of `docs/weber-interactive-rendering.md` for timing.
 
@@ -170,6 +193,26 @@ Typed sizing changes set `layout_dirty` and invalidate the scene. The
 cached layout remains present so the engine knows it has valid styles.
 For an isolated change, `relayout_if_needed` calls
 `relayout_with_current_styles` without matching selectors.
+
+`Window::update_layout(root, |sizes| ...)` applies typed sizing changes
+as a batch. It shares the temporary overrides used by
+`Window::layout_override(node)`. A geometry read sees the newest complete
+batch. Otherwise the desktop redraw coalesces pending writes to the
+same root. Width and height use ordinary reflow. For flex grow and
+basis, Weber can keep the Taffy tree and remeasure the hinted flex
+container's inline contexts while reusing measurements outside it.
+The engine validates the direct-child relationship and falls back when
+outside inline measurement changes or when the layout uses floats,
+inline atoms, or extracted containing-block proxies. A restyle also
+drops the solver cache. Box extraction and scene construction still run
+for a resized frame. Compare `reused_sizing_count()`, `relayout_count()`,
+and `scene_build_count()`.
+
+`Window::set_component_attribute` writes component data with no built-in
+engine semantics. It preserves notifications and mutation records and
+checks CSS attribute selectors and generated content. The splitter uses
+this API for its value and separator accessibility value during drag.
+Use ordinary attribute writes for data with built-in semantics.
 
 ### 4. `mark_scroll` — Update positions
 

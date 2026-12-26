@@ -6,6 +6,8 @@
 //! target fires `Click`; other buttons fire `AuxClick`) and spec
 //! `key`/`code` names.
 
+use std::collections::HashMap;
+
 use winit::event::{ElementState, Ime, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey, PhysicalKey};
 
@@ -79,7 +81,7 @@ pub struct WinitMapper {
     scale: f32,
     modifiers: ModifiersState,
     buttons: u16,
-    down_target: Option<NodeId>,
+    down_targets: HashMap<WinitButton, Option<NodeId>>,
     composition_target: Option<NodeId>,
     preedit_visible: bool,
 }
@@ -122,15 +124,19 @@ impl WinitMapper {
                 };
                 vec![Event::MouseMove(self.mouse_data(button, hit_test))]
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let button = mouse_button(*button);
+            WindowEvent::MouseInput {
+                state,
+                button: winit_button,
+                ..
+            } => {
+                let button = mouse_button(*winit_button);
                 match state {
                     ElementState::Pressed => {
                         // The bit is set BEFORE the event is built:
                         // mousedown.buttons includes the new button.
                         self.buttons |= button_bit(button);
                         let data = self.mouse_data(button, hit_test);
-                        self.down_target = data.target;
+                        self.down_targets.insert(*winit_button, data.target);
                         vec![Event::MouseDown(data)]
                     }
                     ElementState::Released => {
@@ -138,7 +144,8 @@ impl WinitMapper {
                         // not carry the released button.
                         self.buttons &= !button_bit(button);
                         let data = self.mouse_data(button, hit_test);
-                        let same_target = data.target == self.down_target;
+                        let same_target =
+                            self.down_targets.remove(winit_button) == Some(data.target);
                         let mut out = vec![Event::MouseUp(data.clone())];
                         if same_target {
                             out.push(match button {
@@ -146,7 +153,6 @@ impl WinitMapper {
                                 _ => Event::AuxClick(data),
                             });
                         }
-                        self.down_target = None;
                         out
                     }
                 }
@@ -172,7 +178,11 @@ impl WinitMapper {
                 })]
             }
             WindowEvent::Ime(ime) => self.map_ime(ime, focused),
-            WindowEvent::Focused(false) => self.cancel_composition(),
+            WindowEvent::Focused(false) => {
+                self.buttons = 0;
+                self.down_targets.clear();
+                self.cancel_composition()
+            }
             WindowEvent::KeyboardInput { .. } if self.preedit_visible => Vec::new(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let mut events = self.cancel_composition();
@@ -389,10 +399,49 @@ mod tests {
     }
 
     #[test]
+    fn focus_loss_clears_held_mouse_buttons_and_pending_click() {
+        let mut mapper = WinitMapper::new();
+        let target = NodeId(7);
+        press(&mut mapper, WB::Left, Some(target));
+        mapper.map_event(&WindowEvent::Focused(false), 1.0, target, &mut |_| {
+            Some(target)
+        });
+        let moved = mapper.map_event(
+            &WindowEvent::CursorMoved {
+                device_id: winit::event::DeviceId::dummy(),
+                position: winit::dpi::PhysicalPosition::new(40., 20.),
+            },
+            2.0,
+            target,
+            &mut |_| Some(target),
+        );
+        assert!(matches!(moved.as_slice(), [Event::MouseMove(data)]
+            if (data.x, data.y, data.buttons) == (20., 10., 0)));
+        let up = mapper.map_event(
+            &WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state: ElementState::Released,
+                button: WB::Left,
+            },
+            1.0,
+            target,
+            &mut |_| Some(target),
+        );
+        assert!(matches!(up.as_slice(), [Event::MouseUp(data)] if data.buttons == 0));
+    }
+
+    #[test]
     fn release_on_different_target_fires_no_click() {
         let mut mapper = WinitMapper::new();
         press(&mut mapper, WB::Left, Some(NodeId(1)));
-        let mut hit = move |_: (f32, f32)| Some(NodeId(2));
+        // A right press over the release target must not affect
+        // the left button's pending click.
+        press(&mut mapper, WB::Right, Some(NodeId(2)));
+        let mut hit_count = 0;
+        let mut hit = |_: (f32, f32)| {
+            hit_count += 1;
+            Some(NodeId(2))
+        };
         let up = mapper.map_event(
             &WindowEvent::MouseInput {
                 device_id: winit::event::DeviceId::dummy(),
@@ -403,8 +452,9 @@ mod tests {
             NodeId(0),
             &mut hit,
         );
-        assert_eq!(up.len(), 1, "no click without matching press target");
-        assert!(matches!(&up[0], Event::MouseUp(_)));
+        assert_eq!(hit_count, 1);
+        assert!(matches!(up.as_slice(), [Event::MouseUp(data)]
+            if data.target == Some(NodeId(2)) && data.buttons == 2));
     }
 
     #[test]

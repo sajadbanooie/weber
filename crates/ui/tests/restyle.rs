@@ -472,3 +472,63 @@ fn resize_falls_back_for_engines_without_viewport_reuse() {
     window.scene();
     assert_eq!(calls.get(), before + 1);
 }
+
+#[test]
+fn component_data_writes_preserve_mutations_and_invalidate_css_dependencies() {
+    let mut window = Window::from_html(
+        r#"<style>
+            #pane { width:80px; }
+            #pane[data-mode=wide] { width:160px; }
+            #pane::after { content:attr(data-caption); }
+        </style>
+        <div id=pane data-mode=small></div>"#,
+    );
+    let pane = window.document().by_id("pane").unwrap();
+    let mutations = Rc::new(Cell::new(0));
+    let observed = mutations.clone();
+    window.observe_mutations(
+        pane,
+        ui::MutationObserverOpts {
+            attributes: true,
+            ..Default::default()
+        },
+        move |_, records| observed.set(observed.get() + records.len()),
+    );
+    window.scene();
+    let styles = window.document().style_pass_count();
+    let layouts = window.document().relayout_count();
+    let scenes = window.document().scene_build_count();
+    window.set_component_attribute(pane, "aria-valuenow", "40");
+    window.pump();
+    window.scene();
+    assert_eq!(mutations.get(), 1);
+    assert_eq!(window.document().style_pass_count(), styles);
+    assert_eq!(window.document().relayout_count(), layouts);
+    assert_eq!(window.document().scene_build_count(), scenes);
+
+    window.set_component_attribute(pane, "data-mode", "wide");
+    window.scene();
+    assert_eq!(window.document().style_pass_count(), styles + 1);
+    assert_eq!(window.document().relayout_count(), layouts + 1);
+
+    window.set_component_attribute(pane, "data-caption", "Live width");
+    window.pump();
+    let viewport = window.viewport();
+    let layout = window.document().layout_tree(viewport);
+    fn width(layout: &ui::layout::LayoutBox, node: dom::NodeId) -> Option<f32> {
+        if layout.node == Some(node) {
+            Some(layout.width)
+        } else {
+            layout.children.iter().find_map(|child| width(child, node))
+        }
+    }
+    assert_eq!(width(layout, pane), Some(160.));
+    assert!(
+        window
+            .scene()
+            .texts
+            .iter()
+            .any(|text| text.content.contains("Live"))
+    );
+    assert_eq!(mutations.get(), 3);
+}

@@ -475,10 +475,8 @@ impl Select {
     }
 
     fn sync_sizer(&mut self, window: &mut Window, options: &[SelectOption]) {
-        let key: Vec<(NodeId, String)> = options
-            .iter()
-            .map(|o| (o.node, o.label.clone()))
-            .collect();
+        let key: Vec<(NodeId, String)> =
+            options.iter().map(|o| (o.node, o.label.clone())).collect();
         if key == self.sizer_key {
             return;
         }
