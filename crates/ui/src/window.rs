@@ -1200,10 +1200,10 @@ impl Window {
         let target = event.target();
         match &mut event {
             Event::MouseMove(_) => {
-                // :hover follows the (retargeted) cursor owner. Not
+                // :hover follows the true hit-tested node, including
+                // internal shadow nodes such as popup rows. Not
                 // cancelable.
-                let t = target.map(|t| self.retargeted_target(t));
-                self.update_hover(t);
+                self.update_hover(target);
             }
             Event::MouseDown(d) if d.buttons != 0 => {
                 // :active while a button is held (any press sets it;

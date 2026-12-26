@@ -214,3 +214,27 @@ fn shorthand_preserves_url_case_and_resets_lists() {
     assert!(!st.has_image());
     assert!(st.backgrounds.attachments.is_empty());
 }
+
+#[test]
+fn srgb_color_mix_normalizes_weights_and_preserves_alpha() {
+    use style_core::Color;
+    assert_eq!(
+        Color::parse("color-mix(in srgb, rgb(255, 0, 0), blue)"),
+        Some(Color::rgb(128, 0, 128))
+    );
+    assert_eq!(
+        Color::parse("color-mix(in srgb, red 75%, blue 75%)"),
+        Some(Color::rgb(128, 0, 128))
+    );
+    assert_eq!(
+        Color::parse("color-mix(in srgb, red 25%, blue 25%)"),
+        Some(Color {
+            r: 128,
+            g: 0,
+            b: 128,
+            a: 128
+        })
+    );
+    assert_eq!(Color::parse("color-mix(in srgb, red 0%, blue 0%)"), None);
+    assert_eq!(Color::parse("color-mix(in srgb, red 110%, blue)"), None);
+}

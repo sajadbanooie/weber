@@ -98,6 +98,8 @@ impl Checkbox {
             .unwrap()
             .attr("switch")
             .is_some();
+        doc.dom_mut()
+            .set_control_box(self.host, if is_switch { self.track } else { self.box_ });
         let box_display = if is_switch { "none" } else { "block" };
         doc.set_default_style(
             self.box_,
@@ -193,6 +195,7 @@ impl Radio {
         doc.set_default_style(row, "display: flex; gap: 6px; align-items: center;");
         let circle = doc.create_element("div");
         doc.set_attribute(circle, "part", "control");
+        doc.dom_mut().set_control_box(host, circle);
         doc.set_default_style(
             circle,
             "display: block; width: 14px; height: 14px; border: 1px solid #888; \
@@ -342,6 +345,11 @@ struct SelectOption {
 pub struct Select {
     host: NodeId,
     display: NodeId,
+    /// Hidden in-flow label column giving the select the intrinsic width
+    /// of its longest option without painting or hit-testing it.
+    sizer: NodeId,
+    sizer_rows: Vec<NodeId>,
+    sizer_key: Vec<(NodeId, String)>,
     /// The open popup's option rows (index-aligned with options()).
     rows: Vec<NodeId>,
     popup: Option<NodeId>,
@@ -360,17 +368,20 @@ impl Select {
             doc.set_attribute(host, "tabindex", "0");
         }
         // The popup positions against the host.
-        doc.set_default_style(host, "position: relative; display: inline-block;");
+        doc.set_default_style(
+            host,
+            "position: relative; display: inline-block; color: var(--select-color, black);",
+        );
         doc.set_attribute(host, "aria-expanded", "false");
         let root = doc.dom_mut().attach_shadow(host);
         let box_ = doc.create_element("div");
         doc.set_attribute(box_, "part", "control");
+        doc.dom_mut().set_control_box(host, box_);
         doc.set_default_style(
             box_,
             "display: block; position: relative; min-width: 80px; border-radius: 4px; \
              border: 1px solid var(--select-border, #888); padding: var(--select-padding, 3px 8px); \
-             background: var(--select-background, var(--input-background, white)); \
-             color: var(--select-color, black);",
+             background: var(--select-background, var(--input-background, white));",
         );
         let display = doc.create_element("span");
         doc.set_attribute(display, "part", "value");
@@ -384,10 +395,17 @@ impl Select {
         );
         doc.set_text(arrow, "▾");
         doc.append(box_, arrow);
+        let sizer = doc.create_element("div");
+        doc.set_attribute(sizer, "aria-hidden", "true");
+        doc.set_default_style(sizer, "opacity: 0; height: 0; overflow: hidden;");
+        doc.append(box_, sizer);
         doc.append(root, box_);
-        let sel = Select {
+        let mut sel = Select {
             host,
             display,
+            sizer,
+            sizer_rows: Vec::new(),
+            sizer_key: Vec::new(),
             rows: Vec::new(),
             popup: None,
             open: false,
@@ -413,6 +431,7 @@ impl Select {
                     .set_attribute(host, "data-default-index", &i.to_string());
             }
         }
+        sel.sync_sizer(window, &options);
         sel.sync_display(window, default_index.map(|i| &options[i]));
         sel
     }
@@ -455,6 +474,32 @@ impl Select {
         window.document().set_text(self.display, text);
     }
 
+    fn sync_sizer(&mut self, window: &mut Window, options: &[SelectOption]) {
+        let key: Vec<(NodeId, String)> = options
+            .iter()
+            .map(|o| (o.node, o.label.clone()))
+            .collect();
+        if key == self.sizer_key {
+            return;
+        }
+        let doc = window.document();
+        for &row in &self.sizer_rows {
+            doc.dom_mut().set_option_source(row, None);
+            doc.dom_mut().remove_child(row);
+        }
+        self.sizer_rows.clear();
+        for option in options {
+            let row = doc.create_element("div");
+            doc.dom_mut().set_option_source(row, Some(option.node));
+            doc.set_default_style(row, "padding-right: 16px;");
+            let text = doc.dom_mut().create_text(option.label.clone());
+            doc.append(row, text);
+            doc.append(self.sizer, row);
+            self.sizer_rows.push(row);
+        }
+        self.sizer_key = key;
+    }
+
     fn open_popup(&mut self, window: &mut Window) {
         if self.open {
             return;
@@ -472,7 +517,7 @@ impl Select {
             popup,
             "position: absolute; top: 100%; left: 0; min-width: 100%; box-sizing: border-box; z-index: 1000; \
              background: var(--popup-background, var(--select-background, white)); \
-             color: var(--popup-color, var(--select-color, black)); \
+             color: var(--popup-color); \
              border: 1px solid var(--popup-border-color, var(--select-border, #888)); \
              border-radius: var(--popup-radius, 4px); \
              box-shadow: var(--popup-shadow, 0 2px 6px rgba(0,0,0,0.2));",
@@ -480,6 +525,7 @@ impl Select {
         self.rows.clear();
         for (index, option) in options.iter().enumerate() {
             let row = doc.create_element("div");
+            doc.dom_mut().set_option_source(row, Some(option.node));
             let active = selected == Some(index);
             doc.set_attribute(
                 row,
@@ -492,7 +538,7 @@ impl Select {
                 row,
                 if active {
                     "padding: var(--select-padding, 3px 8px); color: var(--popup-selected-color); \
-                     background: var(--popup-selected-background, var(--select-selected-background, var(--popup-item-background, #dbeafe)));"
+                     background: var(--popup-selected-background, var(--select-selected-background, var(--popup-item-background, rgba(80, 140, 240, 0.22))));"
                 } else {
                     "padding: var(--select-padding, 3px 8px); background: var(--popup-item-background, transparent);"
                 },
@@ -504,6 +550,7 @@ impl Select {
         }
         let root = doc.dom().shadow_root(self.host).unwrap();
         doc.append(root, popup);
+        doc.set_popup(self.host, popup, true);
         self.popup = Some(popup);
     }
 
@@ -515,6 +562,10 @@ impl Select {
         window.set_attribute(self.host, "aria-expanded", "false");
         if let Some(popup) = self.popup.take() {
             let doc = window.document();
+            doc.set_popup(self.host, popup, false);
+            for &row in &self.rows {
+                doc.dom_mut().set_option_source(row, None);
+            }
             if let Some(parent) = doc.dom().parent(popup) {
                 doc.dom_mut().remove_child(popup);
                 let _ = parent;
@@ -568,7 +619,13 @@ impl Component for Select {
             self.close_popup(window);
             index = Some(matching);
         }
+        self.sync_sizer(window, &options);
         self.sync_display(window, index.map(|i| &options[i]));
+    }
+
+    fn on_mutation(&mut self, window: &mut Window, _records: &[ui::MutationRecord]) {
+        let options = self.options(window);
+        self.sync_sizer(window, &options);
     }
 
     fn on_event(&mut self, window: &mut Window, event: &Event) {

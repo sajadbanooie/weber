@@ -764,3 +764,56 @@ fn number_ignores_letters_and_keeps_partial_decimal_editable() {
     type_key(&mut w, "ArrowUp");
     assert_eq!(value_of(&mut w, host), "-2.5");
 }
+
+#[test]
+fn padded_range_keeps_thumb_centered_after_restyling() {
+    let (mut w, host) = fixture(r#"type="range" value="50" style="display:block;width:240px""#);
+    let shadow = w.document().dom().shadow_root(host).unwrap();
+    let track = w.document().dom().children(shadow)[0];
+    let carrier = w.document().dom().children(track)[1];
+    let thumb = w.document().dom().children(carrier)[0];
+    w.set_attribute(
+        host,
+        "style",
+        "display:block;width:240px;padding:12px;border:2px solid blue;background:#ff00ff",
+    );
+    w.pump();
+    let scene = w.scene();
+    let rail = scene
+        .rects
+        .iter()
+        .find(|r| r.color == [1., 0., 1., 1.])
+        .unwrap();
+    let center = (rail.x + rail.width / 2., rail.y + rail.height / 2.);
+    assert_eq!(w.hit_test(center), Some(thumb));
+}
+
+#[test]
+fn blurred_empty_input_keeps_line_height_without_placeholder() {
+    let host_height = |window: &mut Window, host: ui::dom::NodeId| -> f32 {
+        let _ = window.scene();
+        let layout = window.document().layout_tree((800.0, 600.0)).clone();
+        fn find<'a>(
+            lb: &'a ui::layout::LayoutBox,
+            node: ui::dom::NodeId,
+        ) -> Option<&'a ui::layout::LayoutBox> {
+            if lb.node == Some(node) {
+                return Some(lb);
+            }
+            lb.children.iter().find_map(|c| find(c, node))
+        }
+        find(&layout, host).unwrap().height
+    };
+    let (mut empty, empty_host) = fixture("");
+    let (mut filled, filled_host) = fixture(r#"value="x""#);
+    empty.pump();
+    filled.pump();
+    assert_eq!(field_text(&mut empty, empty_host), "");
+    let empty_h = host_height(&mut empty, empty_host);
+    let filled_h = host_height(&mut filled, filled_host);
+    assert!(
+        (empty_h - filled_h).abs() < 1.0,
+        "blurred empty field keeps the with-text height: {empty_h} vs {filled_h}"
+    );
+    assert!(empty_h > 20.0, "empty field does not collapse: {empty_h}");
+}

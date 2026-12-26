@@ -68,6 +68,8 @@ pub struct Document {
     nodes: Vec<Node>,
     // Component-owned defaults are separate from author attributes.
     default_styles: HashMap<NodeId, String>,
+    control_boxes: HashMap<NodeId, NodeId>,
+    option_sources: HashMap<NodeId, NodeId>,
     /// id attribute -> node, kept roughly in sync by mutation methods.
     id_index: HashMap<String, NodeId>,
     /// shadow root -> its host element.
@@ -94,6 +96,28 @@ impl Document {
         } else {
             self.default_styles.insert(node, css.to_owned());
         }
+    }
+
+    /// Route author box decorations to the visible control in the host's shadow tree.
+    pub fn set_control_box(&mut self, host: NodeId, control: NodeId) {
+        self.control_boxes.insert(host, control);
+    }
+
+    pub fn control_box(&self, host: NodeId) -> Option<NodeId> {
+        self.control_boxes.get(&host).copied()
+    }
+
+    /// Associate a transient shadow menu row with its light-DOM option.
+    pub fn set_option_source(&mut self, row: NodeId, option: Option<NodeId>) {
+        if let Some(option) = option {
+            self.option_sources.insert(row, option);
+        } else {
+            self.option_sources.remove(&row);
+        }
+    }
+
+    pub fn option_source(&self, row: NodeId) -> Option<NodeId> {
+        self.option_sources.get(&row).copied()
     }
 
     pub fn default_style(&self, node: NodeId) -> Option<&str> {

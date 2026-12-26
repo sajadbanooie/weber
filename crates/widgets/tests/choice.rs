@@ -311,7 +311,9 @@ fn checkbox_flex_row_lays_out() {
 #[test]
 fn select_popup_clicks_do_not_fall_through_to_content_below() {
     let mut window = Window::from_html(
-        r#"<select id="s"><option>red</option><option>green</option><option>blue</option></select><textarea id="t"></textarea>"#,
+        r#"<div style="overflow:hidden;position:relative;z-index:1">
+            <select id="s"><option>red</option><option>green</option><option>blue</option></select>
+           </div><textarea id="t" style="position:relative;z-index:2000"></textarea>"#,
     );
     widgets::register_textarea(&mut window);
     register_input(&mut window);
@@ -326,6 +328,18 @@ fn select_popup_clicks_do_not_fall_through_to_content_below() {
     let shadow = window.document().dom().shadow_root(s).unwrap();
     let popup = window.document().dom().children(shadow)[1];
     let popup_rows = window.document().dom().children(popup).to_vec();
+
+    // Only the popup escapes the clipping context, even above a higher-z sibling.
+    let scene = window.scene();
+    let mut labels = scene.texts.iter().filter(|t| t.content == "green");
+    assert!(labels.next().unwrap().clip.is_none());
+    assert!(labels.next().is_none(), "popup should paint once");
+    assert!(
+        scene
+            .texts
+            .iter()
+            .any(|t| t.content == "red" && t.clip.is_some())
+    );
 
     // A point on row 1 ("green"): the popup extends down over the
     // textarea — verify the overlap is real, then click through
@@ -463,4 +477,129 @@ fn select_displays_labels_but_syncs_values() {
     );
     assert_eq!(window.document().dom().text_content(display), "English");
     assert_eq!(window.form_data(form).get("language"), Some("en"));
+}
+
+#[test]
+fn author_styles_paint_one_box_on_the_visible_control() {
+    for (html, part) in [
+        ("<input value='abc'>", "field"),
+        ("<input type=number value=4>", "field"),
+        ("<textarea>abc</textarea>", "field"),
+        ("<select><option>abc</option></select>", "control"),
+        ("<input type=file>", "field"),
+        ("<input type=range>", "track"),
+        ("<input type=checkbox>", "control"),
+        ("<input type=checkbox switch>", "track"),
+        ("<input type=radio>", "control"),
+    ] {
+        let mut window = Window::from_html(&format!(
+            "<style>
+                body {{ color:#00ff00 }}
+                input, select, textarea {{
+                    display:block; width:220px; background:#ff00ff; color:inherit;
+                    border:2px solid #0000ff; padding:0; border-radius:2px;
+                }}
+                ::part({part}) {{ border-radius:5px }}
+            </style>{html}"
+        ));
+        widgets::register_all(&mut window);
+        window.pump();
+        let scene = window.scene();
+        let boxes: Vec<_> = scene
+            .rects
+            .iter()
+            .filter(|r| r.color == [1., 0., 1., 1.])
+            .collect();
+        assert_eq!(boxes.len(), 1, "{html}");
+        assert_eq!(boxes[0].radius, [5.; 4], "{html}");
+        assert_eq!(boxes[0].border_width, 2., "{html}");
+        for text in scene.texts.iter().filter(|t| t.content == "abc") {
+            assert_eq!(text.color, [0., 1., 0., 1.], "{html}");
+        }
+    }
+}
+
+#[test]
+fn label_centers_choice_and_text_and_paints_checked_background() {
+    for kind in ["checkbox", "radio"] {
+        let mut window = fixture(&format!(
+            r#"
+            <div><label><input id="choice" type="{kind}">Check</label></div>
+            <style>
+                div {{ display:flex; width:200px }}
+                label {{ --c:red; flex:1; text-align:center; padding:9px 0; color:var(--c); font-size:13px }}
+                input {{ vertical-align:middle; margin-right:7px }}
+                label:has(:checked) {{ background:color-mix(in srgb,var(--c) 10%,transparent) }}
+            </style>"#
+        ));
+        let scene = window.scene();
+        let text = scene.texts.iter().find(|t| t.content == "Check").unwrap();
+        assert_eq!(text.size, 13.);
+        assert_eq!(text.color, [1., 0., 0., 1.]);
+        let control = scene.rects.iter().find(|r| r.width == 14.).unwrap();
+        assert!(control.x > 40. && control.x + control.width + 7. <= text.x);
+        assert!(
+            (control.y - text.y).abs() < 7.,
+            "{kind} shares the label line"
+        );
+        let tint = [1., 0., 0., 26. / 255.];
+        assert!(!scene.rects.iter().any(|r| r.color == tint));
+        let choice = window.document().by_id("choice").unwrap();
+        click(&mut window, choice);
+        window.pump();
+        assert!(
+            window
+                .scene()
+                .rects
+                .iter()
+                .any(|r| r.width == 200. && r.color == tint)
+        );
+    }
+}
+
+#[test]
+fn popup_labels_inherit_select_theme_and_match_light_dom_option_rules() {
+    let mut window = fixture(
+        r#"<style>
+            label { color:#00ff00; font-size:13px }
+            select { color:inherit; background:#000080 }
+            #s > option.special { color:#ff0000; font-size:19px }
+        </style>
+        <label>Speed <select id="s">
+            <option>Normal</option>
+            <option>Slow</option>
+            <option class="special" label="Fast">2</option>
+            <option style="color:#0000ff">Turbo</option>
+        </select></label>"#,
+    );
+    let host = window.document().by_id("s").unwrap();
+    click(&mut window, host);
+    let scene = window.scene();
+    let normal: Vec<_> = scene
+        .texts
+        .iter()
+        .filter(|t| t.content == "Normal")
+        .collect();
+    assert_eq!(normal.len(), 2);
+    for text in normal {
+        assert_eq!(text.color, [0., 1., 0., 1.]);
+        assert_eq!(text.size, 13.);
+    }
+    for (label, color, size) in [
+        ("Slow", [0., 1., 0., 1.], 13.),
+        ("Fast", [1., 0., 0., 1.], 19.),
+        ("Turbo", [0., 0., 1., 1.], 13.),
+    ] {
+        let text = scene.texts.iter().find(|t| t.content == label).unwrap();
+        assert_eq!(text.color, color, "{label}");
+        assert_eq!(text.size, size, "{label}");
+    }
+    assert_eq!(
+        scene
+            .rects
+            .iter()
+            .filter(|r| r.color == [0., 0., 128. / 255., 1.])
+            .count(),
+        2
+    );
 }

@@ -122,6 +122,7 @@ impl Input {
         let root = doc.dom_mut().attach_shadow(host);
         let field = doc.create_element("div");
         doc.set_attribute(field, "part", "field");
+        doc.dom_mut().set_control_box(host, field);
         let text = doc.create_element("span");
         doc.set_attribute(text, "part", "value");
         doc.append(field, text);
@@ -295,12 +296,19 @@ impl Input {
             (value, false)
         };
 
+        let empty = display.is_empty();
         doc.set_text(self.text, display);
         doc.set_default_style(
             self.text,
             // white-space: pre keeps trailing spaces significant and
             // the value single-line; overflow clips the spill.
-            if placeholder {
+            // An empty blurred field has no text node content, so an
+            // inline-block strut keeps its line box (and the host's
+            // height) instead of collapsing to zero.
+            if empty {
+                "display: inline-block; height: 1.2em; \
+                 color: var(--input-text-color); white-space: pre; overflow: hidden;"
+            } else if placeholder {
                 "color: var(--input-placeholder-color, #999); white-space: pre; overflow: hidden;"
             } else {
                 "color: var(--input-text-color); caret-color: var(--input-caret-color); \
@@ -869,6 +877,7 @@ impl Textarea {
         let root = doc.dom_mut().attach_shadow(host);
         let field = doc.create_element("div");
         doc.set_attribute(field, "part", "field");
+        doc.dom_mut().set_control_box(host, field);
         doc.append(root, field);
 
         // Initial value: the attribute, else the element's text

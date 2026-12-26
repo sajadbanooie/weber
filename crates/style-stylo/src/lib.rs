@@ -821,6 +821,7 @@ inherited_fields!(
     word_spacing,
     text_shadow,
     custom,
+    control_style,
     fill,
     fill_opacity,
     fill_rule_evenodd,
@@ -888,6 +889,15 @@ impl StyloEngine {
             .map(parse_inline)
             .unwrap_or_default();
 
+        // Match author option rules in the original tree, retaining the
+        // popup as the inheritance parent and the row as the ::part target.
+        let option = doc.option_source(node).and_then(|id| el.related(id));
+        let option_inline = option
+            .as_ref()
+            .and_then(|source| source.element().attr("style"))
+            .map(parse_inline)
+            .unwrap_or_default();
+
         // Shadow contexts are compared before specificity. An inline style
         // belongs to the element's own tree, even when it exposes a part.
         #[derive(Clone, Copy)]
@@ -898,55 +908,64 @@ impl StyloEngine {
             Part = 1,
         }
         let mut matched = Vec::new();
-        let mut collect = |target: Target, source: Option<NodeId>, host: Option<El>| {
-            let rank = target as i8;
-            for rule in sheet(source) {
-                let selector = &rule.selector;
-                let eligible = match target {
-                    Target::Host => {
-                        selector.matches_featureless_host(false)
-                            != selectors::parser::MatchesFeaturelessHost::Never
+        let mut collect =
+            |subject: El, target: Target, source: Option<NodeId>, host: Option<El>| {
+                let rank = target as i8;
+                for rule in sheet(source) {
+                    let selector = &rule.selector;
+                    let eligible = match target {
+                        Target::Host => {
+                            selector.matches_featureless_host(false)
+                                != selectors::parser::MatchesFeaturelessHost::Never
+                        }
+                        Target::Slotted => selector.is_slotted(),
+                        Target::Local => !selector.is_part() && !selector.is_slotted(),
+                        Target::Part => selector.is_part(),
+                    };
+                    if !eligible
+                        || rule
+                            .media
+                            .as_ref()
+                            .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
+                        || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
+                    {
+                        continue;
                     }
-                    Target::Slotted => selector.is_slotted(),
-                    Target::Local => !selector.is_part() && !selector.is_slotted(),
-                    Target::Part => selector.is_part(),
-                };
-                if !eligible
-                    || rule
-                        .media
-                        .as_ref()
-                        .is_some_and(|q| !q.matches(self.media_size, self.dark_scheme))
-                    || rule.supports.as_ref().is_some_and(|c| !c.evaluate())
-                {
-                    continue;
-                }
-                if context
-                    .with_shadow_host(host, |ctx| matches_selector(selector, 0, None, el, ctx))
-                {
-                    for decl in &rule.decls {
-                        let precedence = if decl.important { -rank } else { rank };
-                        matched.push((precedence, rule.specificity, rule.order, decl));
+                    if context.with_shadow_host(host, |ctx| {
+                        matches_selector(selector, 0, None, subject, ctx)
+                    }) {
+                        for decl in &rule.decls {
+                            let precedence = if decl.important { -rank } else { rank };
+                            matched.push((precedence, rule.specificity, rule.order, decl));
+                        }
                     }
                 }
-            }
-        };
+            };
         if let Some(root) = doc.shadow_root(node) {
-            collect(Target::Host, Some(root), Some(el));
+            collect(el, Target::Host, Some(root), Some(el));
         }
         if let Some(parent) = el.parent_element()
             && let Some(root) = doc.shadow_root(parent.node)
         {
             // Stylo follows Element::assigned_slot for the slot combinator.
-            collect(Target::Slotted, Some(root), Some(parent));
+            collect(el, Target::Slotted, Some(root), Some(parent));
         }
-        collect(Target::Local, scope, owner);
+        collect(el, Target::Local, scope, owner);
         if el.element().attr("part").is_some()
             && let Some(host) = owner
         {
             let outer = style_core::scope_of(doc, host.node);
-            collect(Target::Part, outer, host.containing_shadow_host());
+            collect(el, Target::Part, outer, host.containing_shadow_host());
         }
-        for decl in &inline {
+        if let Some(source) = option {
+            collect(
+                source,
+                Target::Local,
+                style_core::scope_of(doc, source.node),
+                source.containing_shadow_host(),
+            );
+        }
+        for decl in option_inline.iter().chain(&inline) {
             matched.push((Target::Local as i8, u32::MAX, 0, decl));
         }
         matched.sort_by_key(|&(rank, spec, order, d)| (d.important, rank, spec, order));
@@ -972,8 +991,57 @@ impl StyloEngine {
         for decl in &defaults {
             apply_resolved(&mut style, decl);
         }
+        // The visible box can be nested under a label row. Carry declarations
+        // through inheritance so hover updates invalidate that path too.
+        if let Some(control) = style.control_style.take() {
+            if control.target == node {
+                apply_declarations(&mut style, &control.declarations);
+            } else if owner.is_some_and(|host| host.element().tag == "select")
+                && el.element().attr("part") == Some("popup")
+                && !style.custom.contains_key("--popup-background")
+            {
+                // Keep the popup opaque by default, but follow an authored
+                // select background when the menu has no separate theme.
+                for declaration in &control.declarations {
+                    if matches!(declaration.0.as_str(), "background" | "background-color") {
+                        apply_declarations(&mut style, std::slice::from_ref(declaration));
+                    }
+                }
+            } else if doc.is_descendant_or_self(control.target, node) {
+                style.control_style = Some(control);
+            }
+        }
+        let target = doc.control_box(node);
+        let mut decorations = Vec::new();
         for (_, _, _, decl) in matched {
-            apply_decl(&mut style, decl);
+            // Keep positioning, sizing and margins on the host. Explicit
+            // ::part() declarations on the control override these defaults.
+            let name = decl.name.as_str();
+            if target.is_some() && is_control_decoration(name) {
+                let value = if decl.value.contains("var(") {
+                    let Some(value) =
+                        style_core::decls::substitute_vars(&decl.value, &style.custom)
+                    else {
+                        continue;
+                    };
+                    value
+                } else {
+                    decl.value.clone()
+                };
+                decorations.push((decl.name.clone(), value));
+            } else if name == "color" && decl.value.eq_ignore_ascii_case("inherit") {
+                style.color = parent.map_or(style_core::Color::BLACK, |p| p.color);
+            } else {
+                apply_decl(&mut style, decl);
+            }
+        }
+        if let Some(target) = target
+            && !decorations.is_empty()
+        {
+            style.control_style = Some(std::sync::Arc::new(style_core::values::ControlStyle {
+                target,
+                declarations: decorations,
+            }));
         }
 
         // Pseudo-elements: `::before`/`::after` styles inherit
@@ -1042,6 +1110,13 @@ impl StyloEngine {
             hover_reads: reads.into_inner(),
         }
     }
+}
+
+fn is_control_decoration(name: &str) -> bool {
+    matches!(name, "background" | "border" | "padding" | "box-shadow")
+        || name.starts_with("background-")
+        || name.starts_with("border-") && !matches!(name, "border-collapse" | "border-spacing")
+        || name.starts_with("padding-")
 }
 
 // Resolve after the cascade so declaration order cannot revive a hidden

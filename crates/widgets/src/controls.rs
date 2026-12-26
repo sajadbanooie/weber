@@ -37,6 +37,7 @@ impl Range {
         let track = mount(window, host);
         let doc = window.document();
         doc.set_attribute(track, "part", "track");
+        doc.dom_mut().set_control_box(host, track);
         doc.set_default_style(
             track,
             "display:block; position:relative; width:100%; min-width:100px; height:6px; margin:10px 0; \
@@ -46,19 +47,19 @@ impl Range {
         doc.set_attribute(fill, "part", "fill");
         doc.set_default_style(
             fill,
-            "display:block; width:100%; height:6px; background:#06c; border-radius:3px;",
+            "position:absolute; left:0; top:50%; margin-top:-3px; width:100%; height:6px; background:#06c; border-radius:3px;",
         );
         // A zero-height carrier follows the track width without scaling the thumb.
         let handle = doc.create_element("div");
         doc.set_default_style(
             handle,
-            "position:absolute; left:0; top:0; width:100%; height:0;",
+            "position:absolute; left:0; top:50%; width:100%; height:0;",
         );
         let thumb = doc.create_element("div");
         doc.set_attribute(thumb, "part", "thumb");
         doc.set_default_style(
             thumb,
-            "position:absolute; left:-7px; top:-4px; width:14px; height:14px; \
+            "position:absolute; left:-7px; top:-7px; width:14px; height:14px; \
              border-radius:7px; background:#06c;",
         );
         doc.append(handle, thumb);
@@ -183,10 +184,12 @@ impl FileInput {
         let row = mount(w, host);
         let doc = w.document();
         doc.set_attribute(row, "part", "field");
+        doc.dom_mut().set_control_box(host, row);
+        doc.set_default_style(host, "color:black;");
         doc.set_default_style(
             row,
             "display:block; padding:6px; border:1px solid #888; border-radius:4px; \
-             background:#eee; color:black;",
+             background:#eee;",
         );
         doc.set_attribute(host, "value", "");
         doc.set_text(row, "Choose file — No file selected");

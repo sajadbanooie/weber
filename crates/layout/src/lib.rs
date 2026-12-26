@@ -11,8 +11,7 @@
 //! - flows with atomic boxes / inline glue / vertical shifts use the
 //!   greedy item-based breaker (`shaper::shape_flow`): no cross-item
 //!   kerning, no emergency breaking of overlong words
-//! - an inline-block's baseline is its bottom edge (not its last
-//!   line's baseline); auto-width inline-blocks use max-content
+//! - auto-width inline-blocks use max-content
 //!   sizing with text shaped at the containing width
 //! - single writing mode, LTR
 
@@ -134,6 +133,8 @@ fn compute_with_measure(
     ifcs: &mut HashMap<taffy::NodeId, Ifc>,
     root: taffy::NodeId,
     available: Size<AvailableSpace>,
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
 ) {
     tree.compute_layout_with_measure(
         root,
@@ -142,6 +143,11 @@ fn compute_with_measure(
             let Some(ifc) = ifcs.get_mut(&node_id) else {
                 return Size::ZERO; // not an IFC leaf (definite sizes)
             };
+            let definite = match available.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            };
+            prepare_ifc(ifc, doc, styles, definite, intrinsics, scroll);
             let w = match available.width {
                 AvailableSpace::Definite(w) if ifc.wrap => Some(w),
                 AvailableSpace::MinContent if ifc.wrap => Some(0.0),
@@ -242,6 +248,8 @@ impl PositionedLayout {
                 width: AvailableSpace::Definite(viewport.0),
                 height: AvailableSpace::Definite(viewport.1),
             },
+            intrinsics,
+            scroll,
         );
 
         let mut root = extract(
@@ -251,6 +259,7 @@ impl PositionedLayout {
             &mut ifcs,
             &markers,
             scroll,
+            intrinsics,
             taffy_root,
             ContainingBlock::viewport(viewport, (0., 0.)),
             0.,
@@ -499,7 +508,7 @@ fn float_pass(
             FlowEntry::Text(n, ..) => Some(*n),
             FlowEntry::PseudoText { node, .. } => Some(*node),
             FlowEntry::Atom { node, .. } => Some(*node),
-            FlowEntry::Glue(_) | FlowEntry::Close | FlowEntry::Break => None,
+            FlowEntry::Glue { .. } | FlowEntry::Close | FlowEntry::Break => None,
             FlowEntry::Open(n, ..) => Some(*n),
         });
         let Some(ifc_node) = ifc_node else { return };
@@ -802,13 +811,13 @@ fn ifc_children(ifc: &Ifc, doc: &Document, styles: &StyleMap, x: f32, y: f32) ->
         }
         for run in &line.runs {
             // Atomic inline boxes: place the pre-laid-out template
-            // with its bottom edge on the (shifted) baseline.
+            // using the same ascent as the line breaker.
             if let Some(ai) = run.atom {
                 let InlineAtom::Ready(template) = &ifc.atoms[ai] else {
                     unreachable!("inline-blocks are extracted before line placement");
                 };
                 let mut b = template.clone();
-                let dy = y + line.baseline - run.vshift - b.height;
+                let dy = y + line.baseline - run.vshift - run.ascent;
                 place_atom(&mut b, styles, x + run.x, dy);
                 children.push(b);
                 continue;
@@ -913,6 +922,7 @@ fn place_atom(lb: &mut LayoutBox, styles: &StyleMap, mut dx: f32, mut dy: f32) {
 }
 
 enum InlineAtom {
+    Pending,
     Ready(LayoutBox),
     Measured(Box<InlineBlock>),
 }
@@ -924,12 +934,39 @@ struct InlineBlock {
     markers: HashMap<NodeId, String>,
 }
 
+impl InlineBlock {
+    /// Baseline relative to the top of this box. Out-of-flow children
+    /// (such as a select arrow or open popup) never supply a line box.
+    fn last_baseline(&self, node: taffy::NodeId) -> Option<f32> {
+        if let Some(ifc) = self.ifcs.get(&node) {
+            return ifc.text.lines.last().map(|line| line.baseline);
+        }
+        self.tree
+            .children(node)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find_map(|child| {
+                let style = self.tree.style(child).ok()?;
+                if style.position == taffy::Position::Absolute
+                    || style.display == taffy::Display::None
+                {
+                    return None;
+                }
+                Some(self.tree.layout(child).ok()?.location.y + self.last_baseline(child)?)
+            })
+    }
+}
+
 /// An inline formatting context. The paragraph is (re)shaped at
 /// measure time — Taffy assigns the width (flex items, grid cells) —
 /// so the Ifc keeps the source entries and reshapes on demand.
 struct Ifc {
     avail: f32,
     viewport: (f32, f32),
+    /// Containing width the atoms were last laid out against
+    /// (`Some(None)` = intrinsic). Re-layout only when it changes.
+    atoms_laid: Option<Option<f32>>,
     /// The current shaping and its span→node map.
     text: Rc<ShapedText>,
     nodes: Vec<NodeId>,
@@ -1087,6 +1124,8 @@ fn build_list(
                         atoms,
                         content,
                         vp,
+                        intrinsics,
+                        scroll,
                         ifcs,
                     ));
                 }
@@ -1111,8 +1150,6 @@ fn build_list(
                     shaper::VShift::Fixed(0.0),
                     content,
                     vp,
-                    intrinsics,
-                    scroll,
                     &mut atoms,
                     &mut entries,
                 );
@@ -1136,6 +1173,8 @@ fn build_list(
                     atoms,
                     content,
                     vp,
+                    intrinsics,
+                    scroll,
                     ifcs,
                 ));
             }
@@ -1153,8 +1192,6 @@ fn build_list(
                     shaper::VShift::Fixed(0.0),
                     content,
                     vp,
-                    intrinsics,
-                    scroll,
                     &mut atoms,
                     &mut entries,
                 );
@@ -1175,6 +1212,8 @@ fn build_list(
                 atoms,
                 content,
                 vp,
+                intrinsics,
+                scroll,
                 ifcs,
             ));
         }
@@ -1224,6 +1263,8 @@ fn build_list(
                             width: AvailableSpace::Definite(16384.0),
                             height: AvailableSpace::MaxContent,
                         },
+                        intrinsics,
+                        scroll,
                     );
                     let probe = extract(
                         &mut scratch,
@@ -1232,6 +1273,7 @@ fn build_list(
                         &mut ifcs2,
                         markers,
                         scroll,
+                        intrinsics,
                         probe_root,
                         ContainingBlock::viewport(vp, (0.0, 0.0)),
                         0.0,
@@ -1249,20 +1291,20 @@ fn build_list(
             };
             let mut st = tree.style(taffy_child).expect("style").clone();
             st.position = taffy::Position::Absolute;
-            st.size.width = Dimension::Length(w);
-            let zero = taffy::LengthPercentageAuto::Length(0.0);
+            st.size.width = Dimension::length(w);
+            let zero = taffy::LengthPercentageAuto::length(0.0);
             st.inset = match float {
                 style_core::Float::Left => taffy::Rect {
                     left: zero,
-                    right: taffy::LengthPercentageAuto::Auto,
+                    right: taffy::LengthPercentageAuto::auto(),
                     top: zero,
-                    bottom: taffy::LengthPercentageAuto::Auto,
+                    bottom: taffy::LengthPercentageAuto::auto(),
                 },
                 style_core::Float::Right => taffy::Rect {
-                    left: taffy::LengthPercentageAuto::Auto,
+                    left: taffy::LengthPercentageAuto::auto(),
                     right: zero,
                     top: zero,
-                    bottom: taffy::LengthPercentageAuto::Auto,
+                    bottom: taffy::LengthPercentageAuto::auto(),
                 },
                 style_core::Float::None => unreachable!(),
             };
@@ -1297,6 +1339,8 @@ fn build_list(
             atoms,
             content,
             vp,
+            intrinsics,
+            scroll,
             ifcs,
         ));
     }
@@ -1367,8 +1411,13 @@ enum FlowEntry {
         vshift: shaper::VShift,
         resolved: PseudoStyle,
     },
-    /// Horizontal margin of an atomic inline.
-    Glue(f32),
+    /// Horizontal margin of an atomic inline (resolved width plus
+    /// the authored length, re-resolved at measure time).
+    Glue {
+        width: f32,
+        length: Length,
+        font_size: f32,
+    },
     Break,
     Open(NodeId, f32, f32),
     Close,
@@ -1377,6 +1426,9 @@ enum FlowEntry {
         node: NodeId,
         width: f32,
         height: f32,
+        baseline: f32,
+        margin_top: f32,
+        margin_bottom: f32,
         vshift: shaper::VShift,
     },
 }
@@ -1413,8 +1465,6 @@ fn collect_flow(
     vshift: shaper::VShift,
     avail: f32,
     vp: (f32, f32),
-    intrinsics: &Intrinsics<'_>,
-    scroll: &mut ScrollState,
     atoms: &mut Vec<InlineAtom>,
     out: &mut Vec<FlowEntry>,
 ) {
@@ -1435,24 +1485,38 @@ fn collect_flow(
                 return;
             }
             // Atomic inline boxes: inline-block and replaced elements.
+            // Their size depends on the final containing-block width,
+            // so `prepare_ifc` lays them out during measurement.
             if st.display == Display::InlineBlock || is_replaced(doc, node) {
-                let (w, h, template) =
-                    atom_layout(doc, styles, node, avail, vp, intrinsics, scroll);
                 let m = |l: &Length| l.resolve_viewport(avail, st.font_size, 0.0, vp);
                 let ml = m(&st.margin.left);
                 let mr = m(&st.margin.right);
-                if ml > 0.0 {
-                    out.push(FlowEntry::Glue(ml));
+                let nonzero = |l: &Length, resolved: f32| {
+                    !matches!(l, Length::Auto) && resolved != 0.0
+                };
+                if nonzero(&st.margin.left, ml) {
+                    out.push(FlowEntry::Glue {
+                        width: ml,
+                        length: st.margin.left.clone(),
+                        font_size: st.font_size,
+                    });
                 }
-                atoms.push(template);
+                atoms.push(InlineAtom::Pending);
                 out.push(FlowEntry::Atom {
                     node,
-                    width: w,
-                    height: h,
+                    width: 0.0,
+                    height: 0.0,
+                    baseline: 0.0,
+                    margin_top: 0.0,
+                    margin_bottom: 0.0,
                     vshift,
                 });
-                if mr > 0.0 {
-                    out.push(FlowEntry::Glue(mr));
+                if nonzero(&st.margin.right, mr) {
+                    out.push(FlowEntry::Glue {
+                        width: mr,
+                        length: st.margin.right.clone(),
+                        font_size: st.font_size,
+                    });
                 }
                 return;
             }
@@ -1470,9 +1534,7 @@ fn collect_flow(
                 out.push(FlowEntry::Open(node, left, right));
             }
             for &c in doc.projected_children(node).iter() {
-                collect_flow(
-                    doc, styles, c, vshift, avail, vp, intrinsics, scroll, atoms, out,
-                );
+                collect_flow(doc, styles, c, vshift, avail, vp, atoms, out);
             }
             if decorated {
                 out.push(FlowEntry::Close);
@@ -1482,30 +1544,150 @@ fn collect_flow(
     }
 }
 
+fn atom_axis(
+    l: &Length,
+    base: Option<f32>,
+    font_size: f32,
+    auto: f32,
+    vp: (f32, f32),
+) -> f32 {
+    match l {
+        Length::Auto => auto,
+        // A percentage with no definite containing block is cyclic
+        // (intrinsic sizing): behave as auto.
+        Length::Percent(_) if base.is_none() => auto,
+        _ => l.resolve_viewport(base.unwrap_or(0.0), font_size, auto, vp),
+    }
+}
+
+/// Lay out atoms and re-resolve inline decoration lengths for the
+/// current containing width. `None` means intrinsic (max-content).
+fn layout_flow_atoms(
+    doc: &Document,
+    styles: &StyleMap,
+    entries: &mut [FlowEntry],
+    atoms: &mut [InlineAtom],
+    avail: Option<f32>,
+    vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+) {
+    let base = avail.unwrap_or(0.0);
+    let mut atom_idx = 0usize;
+    for entry in entries {
+        match entry {
+            FlowEntry::Glue {
+                width,
+                length,
+                font_size,
+            } => {
+                *width = length.resolve_viewport(base, *font_size, 0.0, vp);
+            }
+            FlowEntry::Open(node, left, right) => {
+                let Some(st) = styles.get(*node) else { continue };
+                let m = |l: &Length, b: f32| {
+                    l.resolve_viewport(base, st.font_size, 0.0, vp) + b
+                };
+                *left = m(&st.padding.left, st.border_width.left) + m(&st.margin.left, 0.0);
+                *right =
+                    m(&st.padding.right, st.border_width.right) + m(&st.margin.right, 0.0);
+            }
+            FlowEntry::Atom {
+                node,
+                width,
+                height,
+                baseline,
+                margin_top,
+                margin_bottom,
+                ..
+            } => {
+                let st = styles.get(*node).cloned().unwrap_or_default();
+                *margin_top = st
+                    .margin
+                    .top
+                    .resolve_viewport(base, st.font_size, 0.0, vp);
+                *margin_bottom = st
+                    .margin
+                    .bottom
+                    .resolve_viewport(base, st.font_size, 0.0, vp);
+                let (w, h, template) =
+                    atom_layout(doc, styles, *node, avail, vp, intrinsics, scroll);
+                *width = w;
+                *height = h;
+                *baseline = match &template {
+                    InlineAtom::Measured(block)
+                        if !st.overflow.x.clips() && !st.overflow.y.clips() =>
+                    {
+                        block.last_baseline(block.root).unwrap_or(h)
+                    }
+                    _ => h,
+                };
+                if atom_idx < atoms.len() {
+                    atoms[atom_idx] = template;
+                }
+                atom_idx += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prepare_ifc(
+    ifc: &mut Ifc,
+    doc: &Document,
+    styles: &StyleMap,
+    avail: Option<f32>,
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
+) {
+    if ifc.atoms_laid == Some(avail) {
+        return;
+    }
+    let vp = ifc.viewport;
+    let Ifc {
+        avail: ifc_avail,
+        entries,
+        atoms,
+        atoms_laid,
+        ..
+    } = ifc;
+    layout_flow_atoms(doc, styles, entries, atoms, avail, vp, intrinsics, scroll);
+    if let Some(w) = avail {
+        *ifc_avail = w;
+    }
+    *atoms_laid = Some(avail);
+}
+
 /// Measure the atom for line shaping. Inline-blocks keep their measured
 /// tree until extraction supplies the enclosing containing block.
 fn atom_layout(
     doc: &Document,
     styles: &StyleMap,
     node: NodeId,
-    avail: f32,
+    containing_width: Option<f32>,
     vp: (f32, f32),
     intrinsics: &Intrinsics<'_>,
     scroll: &mut ScrollState,
 ) -> (f32, f32, InlineAtom) {
     let default = ComputedStyle::default();
     let st = styles.get(node).unwrap_or(&default);
+    let width_base = containing_width;
+    let height_base = containing_height(doc, styles, node, containing_width.unwrap_or(0.0), vp);
     if is_replaced(doc, node) {
         let intrinsic = intrinsics(doc, node).unwrap_or((0.0, 0.0));
         let (w, h) = if doc.element(node).is_some_and(|el| el.tag == "img") {
-            let height_base = containing_height(doc, styles, node, avail, vp);
             let auto_height = matches!(st.height, Length::Auto)
                 || (matches!(st.height, Length::Percent(_)) && height_base.is_none());
-            let mut w = st
-                .width
-                .resolve_viewport(avail, st.font_size, intrinsic.0, vp);
-            let mut h = st.height.resolve_viewport(
-                height_base.unwrap_or_default(),
+            let mut w = atom_axis(
+                &st.width,
+                width_base,
+                st.font_size,
+                intrinsic.0,
+                vp,
+            );
+            let mut h = atom_axis(
+                &st.height,
+                height_base,
                 st.font_size,
                 intrinsic.1,
                 vp,
@@ -1515,19 +1697,19 @@ fn atom_layout(
             }
             if intrinsic.0 > 0.0 && intrinsic.1 > 0.0 {
                 let ratio = intrinsic.0 / intrinsic.1;
+                let auto_width = matches!(st.width, Length::Auto)
+                    || (matches!(st.width, Length::Percent(_)) && width_base.is_none());
                 if auto_height {
                     h = w / ratio;
-                } else if matches!(st.width, Length::Auto) {
+                } else if auto_width {
                     w = h * ratio;
                 }
             }
             (w, h)
         } else {
             (
-                st.width
-                    .resolve_viewport(avail, st.font_size, intrinsic.0, vp),
-                st.height
-                    .resolve_viewport(avail, st.font_size, intrinsic.1, vp),
+                atom_axis(&st.width, width_base, st.font_size, intrinsic.0, vp),
+                atom_axis(&st.height, height_base, st.font_size, intrinsic.1, vp),
             )
         };
         let template = LayoutBox {
@@ -1545,18 +1727,20 @@ fn atom_layout(
         return (w, h, InlineAtom::Ready(template));
     }
     // inline-block: lay out the subtree in its own tree. Auto width
-    // shrink-to-fits via max-content (the IFC leaves inside shape at
-    // the containing width — a documented approximation).
+    // shrink-to-fits via max-content. Percentage widths are cyclic
+    // during intrinsic sizing (treated as auto) and resolve against
+    // the final containing-block width during layout.
     let mut tree: TaffyTree<Option<NodeId>> = TaffyTree::new();
     let mut ifcs: HashMap<taffy::NodeId, Ifc> = HashMap::new();
     let mut markers: HashMap<NodeId, String> = HashMap::new();
     let mut floats = Vec::new();
+    let build_avail = containing_width.unwrap_or(0.0);
     let root = build_node(
         &mut tree,
         doc,
         styles,
         node,
-        avail,
+        build_avail,
         vp,
         intrinsics,
         scroll,
@@ -1564,13 +1748,42 @@ fn atom_layout(
         &mut markers,
         &mut floats,
     );
-    let w_avail = match &st.width {
-        Length::Auto => AvailableSpace::MaxContent,
-        l => AvailableSpace::Definite(l.resolve_viewport(avail, st.font_size, avail, vp)),
+    let auto_width = matches!(st.width, Length::Auto)
+        || (containing_width.is_none() && matches!(st.width, Length::Percent(_)));
+    // The enclosing IFC contributes the atom's margins as glue, so the
+    // root's own margins must not shrink its internal available width
+    // when a definite width is passed back in (auto-width roots fill
+    // the available space minus margins in Taffy).
+    {
+        let mut rs = tree.style(root).expect("root style").clone();
+        rs.margin.left = taffy::LengthPercentageAuto::length(0.0);
+        rs.margin.right = taffy::LengthPercentageAuto::length(0.0);
+        if auto_width {
+            if let Some(pref) = st.intrinsic_width.as_ref() {
+                let pw = pref.resolve_viewport(0.0, st.font_size, 0.0, vp);
+                if pw > 0.0 {
+                    rs.size.width = Dimension::length(pw);
+                }
+            }
+        }
+        tree.set_style(root, rs).expect("atom root style");
+    }
+    let w_avail = if auto_width {
+        AvailableSpace::MaxContent
+    } else if let Some(w) = containing_width {
+        AvailableSpace::Definite(w)
+    } else {
+        AvailableSpace::MaxContent
     };
     let h_avail = match &st.height {
         Length::Auto => AvailableSpace::MaxContent,
-        l => AvailableSpace::Definite(l.resolve_viewport(avail, st.font_size, avail, vp)),
+        Length::Percent(_) if height_base.is_none() => AvailableSpace::MaxContent,
+        l => AvailableSpace::Definite(l.resolve_viewport(
+            height_base.unwrap_or(0.0),
+            st.font_size,
+            0.0,
+            vp,
+        )),
     };
     compute_with_measure(
         &mut tree,
@@ -1582,8 +1795,27 @@ fn atom_layout(
             width: w_avail,
             height: h_avail,
         },
+        intrinsics,
+        scroll,
     );
-    let size = tree.layout(root).expect("inline-block layout").size;
+    let mut size = tree.layout(root).expect("inline-block layout").size;
+    if size.width > 0.0 && (auto_width || containing_width.is_none()) {
+        // Resolve nested percentages against the used auto width.
+        compute_with_measure(
+            &mut tree,
+            doc,
+            styles,
+            &mut ifcs,
+            root,
+            Size {
+                width: AvailableSpace::Definite(size.width),
+                height: h_avail,
+            },
+            intrinsics,
+            scroll,
+        );
+        size = tree.layout(root).expect("inline-block layout").size;
+    }
     (
         size.width,
         size.height,
@@ -1881,11 +2113,16 @@ fn shape_ifc(
                 }
                 FlowEntry::Break => items.push(shaper::FlowItem::Break),
                 FlowEntry::Close => items.push(shaper::FlowItem::Close),
-                FlowEntry::Glue(w) => items.push(shaper::FlowItem::Glue { width: *w }),
+                FlowEntry::Glue { width, .. } => {
+                    items.push(shaper::FlowItem::Glue { width: *width })
+                }
                 FlowEntry::Atom {
                     node,
                     width,
                     height,
+                    baseline,
+                    margin_top,
+                    margin_bottom,
                     vshift,
                 } => {
                     nodes.push(*node);
@@ -1893,6 +2130,9 @@ fn shape_ifc(
                     items.push(shaper::FlowItem::Atom {
                         width: *width,
                         height: *height,
+                        baseline: *baseline,
+                        margin_top: *margin_top,
+                        margin_bottom: *margin_bottom,
                         atom: atom_idx,
                         vshift: *vshift,
                     });
@@ -1947,17 +2187,19 @@ fn ifc_leaf(
     doc: &Document,
     styles: &StyleMap,
     parent_style: Option<&ComputedStyle>,
-    entries: Vec<FlowEntry>,
-    atoms: Vec<InlineAtom>,
+    mut entries: Vec<FlowEntry>,
+    mut atoms: Vec<InlineAtom>,
     avail: f32,
     vp: (f32, f32),
+    intrinsics: &Intrinsics<'_>,
+    scroll: &mut ScrollState,
     ifcs: &mut HashMap<taffy::NodeId, Ifc>,
 ) -> taffy::NodeId {
     let has_content = entries.iter().any(|e| match e {
         FlowEntry::Text(_, t, _) => !t.is_empty(),
         FlowEntry::PseudoText { text, .. } => !text.is_empty(),
         FlowEntry::Atom { .. } => true,
-        FlowEntry::Glue(_) | FlowEntry::Close => false,
+        FlowEntry::Glue { .. } | FlowEntry::Close => false,
         FlowEntry::Open(..) | FlowEntry::Break => true,
     });
     if !has_content {
@@ -1976,6 +2218,9 @@ fn ifc_leaf(
     });
     // Initial shaping at max-content; the measure callback reshapes
     // at the assigned width (never for nowrap/pre).
+    layout_flow_atoms(
+        doc, styles, &mut entries, &mut atoms, None, vp, intrinsics, scroll,
+    );
     let (text, nodes, pseudo) = shape_ifc(&entries, align, doc, styles, None);
     let taffy_node = tree
         .new_leaf_with_context(TaffyStyle::default(), None)
@@ -1985,6 +2230,7 @@ fn ifc_leaf(
         Ifc {
             avail,
             viewport: vp,
+            atoms_laid: Some(None),
             text: Rc::new(text),
             nodes,
             atoms,
@@ -2024,10 +2270,10 @@ fn build_node(
         leaf.display = taffy::Display::Block;
         if image
             && leaf.position != taffy::Position::Absolute
-            && matches!(leaf.size.height, Dimension::Percent(_))
+            && style.is_some_and(|s| matches!(s.height, Length::Percent(_)))
             && containing_height(doc, styles, node, avail, vp).is_none()
         {
-            leaf.size.height = Dimension::Auto;
+            leaf.size.height = Dimension::auto();
         }
         set_intrinsic_size(
             &mut leaf,
@@ -2113,6 +2359,13 @@ fn build_node(
     }
 
     let mut box_style = taffy_style(style, vp);
+    // The synthetic shadow wrapper must pass a definite host height
+    // through to percentage-sized descendants. Auto hosts stay intrinsic.
+    if matches!(doc.kind(node), dom::NodeKind::ShadowRoot)
+        && containing_height(doc, styles, node, avail, vp).is_some()
+    {
+        box_style.size.height = Dimension::percent(1.);
+    }
     // Center the anonymous line box inside a tall control. Keep the
     // normal block width for text-align and leave authored flex/grid alone.
     let flex_item = doc
@@ -2173,7 +2426,7 @@ fn build_table(
     let mut tstyle = taffy_style(style, vp);
     tstyle.display = taffy::Display::Grid;
     tstyle.grid_template_columns = vec![
-        taffy::TrackSizingFunction::Single(non_repeated_track(
+        taffy::GridTemplateComponent::Single(non_repeated_track(
             &style_core::TrackSize::Auto,
             16.0,
             vp,
@@ -2186,8 +2439,8 @@ fn build_table(
     }
     let gap = if collapse { 0.0 } else { 2.0 };
     tstyle.gap = Size {
-        width: taffy::LengthPercentage::Length(gap),
-        height: taffy::LengthPercentage::Length(gap),
+        width: taffy::LengthPercentage::length(gap),
+        height: taffy::LengthPercentage::length(gap),
     };
     let mut children = Vec::new();
     for cell in table.cells {
@@ -2201,13 +2454,10 @@ fn build_table(
             (&mut ts.size.width, &mut ts.min_size.width),
             (&mut ts.size.height, &mut ts.min_size.height),
         ] {
-            *minimum = match (*size, *minimum) {
-                (Dimension::Auto, min) => min,
-                (Dimension::Length(a), Dimension::Length(b)) => Dimension::Length(a.max(b)),
-                (Dimension::Percent(a), Dimension::Percent(b)) => Dimension::Percent(a.max(b)),
-                (value, _) => value,
-            };
-            *size = Dimension::Auto;
+            if !size.is_auto() && (size.tag() != minimum.tag() || size.value() > minimum.value()) {
+                *minimum = *size;
+            }
+            *size = Dimension::auto();
         }
         ts.grid_row = taffy::Line {
             start: grid_placement(style_core::LinePlacement::Line((cell.row + 1) as i16)),
@@ -2292,11 +2542,11 @@ fn containing_height(
 /// Keep a single auto axis unresolved so Taffy can transfer the
 /// resolved percentage through the image's natural aspect ratio.
 fn set_intrinsic_size(leaf: &mut TaffyStyle, intrinsic: (f32, f32), image: bool) {
-    let auto_w = leaf.size.width == Dimension::Auto;
-    let auto_h = leaf.size.height == Dimension::Auto;
+    let auto_w = leaf.size.width == Dimension::auto();
+    let auto_h = leaf.size.height == Dimension::auto();
     if leaf.aspect_ratio.is_some() && (auto_w || auto_h) {
         if auto_w && auto_h && intrinsic.0 > 0.0 {
-            leaf.size.width = Dimension::Length(intrinsic.0);
+            leaf.size.width = Dimension::length(intrinsic.0);
         }
         return;
     }
@@ -2304,80 +2554,36 @@ fn set_intrinsic_size(leaf: &mut TaffyStyle, intrinsic: (f32, f32), image: bool)
         leaf.aspect_ratio = Some(intrinsic.0 / intrinsic.1);
     } else {
         if auto_w {
-            leaf.size.width = Dimension::Length(intrinsic.0);
+            leaf.size.width = Dimension::length(intrinsic.0);
         }
         if auto_h {
-            leaf.size.height = Dimension::Length(intrinsic.1);
+            leaf.size.height = Dimension::length(intrinsic.1);
         }
     }
 }
 
 fn margin_rect(s: &ComputedStyle, vp: (f32, f32)) -> Rect<taffy::LengthPercentageAuto> {
-    let m = |l: Length| match l {
-        Length::Auto => taffy::LengthPercentageAuto::Auto,
-        Length::Px(v) => taffy::LengthPercentageAuto::Length(v),
-        Length::Percent(p) => taffy::LengthPercentageAuto::Percent(p / 100.0),
-        Length::Em(v) => taffy::LengthPercentageAuto::Length(s.font_size * v),
-        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentageAuto::Length(0.5 * s.font_size * v),
-        Length::Lh(v) => taffy::LengthPercentageAuto::Length(s.font_size * 1.2 * v),
-        Length::Rlh(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
-        Length::Rem(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * v),
-        Length::Vw(v) => taffy::LengthPercentageAuto::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => taffy::LengthPercentageAuto::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => taffy::LengthPercentageAuto::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => taffy::LengthPercentageAuto::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => {
-            taffy::LengthPercentageAuto::Length(Length::eval_calc(&node, 0.0, s.font_size))
-        }
-    };
-    let Sides {
-        top,
-        right,
-        bottom,
-        left,
-    } = &s.margin;
+    let m = |l| lp_auto(l, s, vp);
     Rect {
-        left: m(left.clone()),
-        right: m(right.clone()),
-        top: m(top.clone()),
-        bottom: m(bottom.clone()),
+        left: m(&s.margin.left),
+        right: m(&s.margin.right),
+        top: m(&s.margin.top),
+        bottom: m(&s.margin.bottom),
     }
 }
 
 fn padding_rect(s: &ComputedStyle, vp: (f32, f32)) -> Rect<taffy::LengthPercentage> {
-    let p = |l: Length| match l {
-        Length::Auto => taffy::LengthPercentage::Length(0.0),
-        Length::Px(v) => taffy::LengthPercentage::Length(v),
-        Length::Percent(pct) => taffy::LengthPercentage::Percent(pct / 100.0),
-        Length::Em(v) => taffy::LengthPercentage::Length(s.font_size * v),
-        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentage::Length(0.5 * s.font_size * v),
-        Length::Lh(v) => taffy::LengthPercentage::Length(s.font_size * 1.2 * v),
-        Length::Rlh(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
-        Length::Rem(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * v),
-        Length::Vw(v) => taffy::LengthPercentage::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => taffy::LengthPercentage::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => taffy::LengthPercentage::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => taffy::LengthPercentage::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => {
-            taffy::LengthPercentage::Length(Length::eval_calc(&node, 0.0, s.font_size))
-        }
-    };
-    let Sides {
-        top,
-        right,
-        bottom,
-        left,
-    } = &s.padding;
+    let p = |l| lp(l, s, vp);
     Rect {
-        left: p(left.clone()),
-        right: p(right.clone()),
-        top: p(top.clone()),
-        bottom: p(bottom.clone()),
+        left: p(&s.padding.left),
+        right: p(&s.padding.right),
+        top: p(&s.padding.top),
+        bottom: p(&s.padding.bottom),
     }
 }
 
 fn border_rect(width: Sides<f32>) -> Rect<taffy::LengthPercentage> {
-    let b = |v: f32| taffy::LengthPercentage::Length(v);
+    let b = |v: f32| taffy::LengthPercentage::length(v);
     Rect {
         left: b(width.left),
         right: b(width.right),
@@ -2386,24 +2592,18 @@ fn border_rect(width: Sides<f32>) -> Rect<taffy::LengthPercentage> {
     }
 }
 
-/// `Length` → taffy `LengthPercentage` (for `gap` and grid tracks).
+/// Keep percentages unresolved until Taffy knows the containing size.
 fn lp(l: &Length, s: &ComputedStyle, vp: (f32, f32)) -> taffy::LengthPercentage {
     match l {
-        Length::Auto => taffy::LengthPercentage::Length(0.0),
-        Length::Px(v) => taffy::LengthPercentage::Length(*v),
-        Length::Percent(p) => taffy::LengthPercentage::Percent(p / 100.0),
-        Length::Em(v) => taffy::LengthPercentage::Length(s.font_size * v),
-        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentage::Length(0.5 * s.font_size * v),
-        Length::Lh(v) => taffy::LengthPercentage::Length(s.font_size * 1.2 * v),
-        Length::Rlh(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
-        Length::Rem(v) => taffy::LengthPercentage::Length(style_core::ROOT_FONT_SIZE * v),
-        Length::Vw(v) => taffy::LengthPercentage::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => taffy::LengthPercentage::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => taffy::LengthPercentage::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => taffy::LengthPercentage::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => {
-            taffy::LengthPercentage::Length(Length::eval_calc(node, 0.0, s.font_size))
-        }
+        Length::Percent(p) => taffy::LengthPercentage::percent(p / 100.0),
+        _ => taffy::LengthPercentage::length(l.resolve_viewport(0., s.font_size, 0., vp)),
+    }
+}
+
+fn lp_auto(l: &Length, s: &ComputedStyle, vp: (f32, f32)) -> taffy::LengthPercentageAuto {
+    match l {
+        Length::Auto => taffy::LengthPercentageAuto::auto(),
+        _ => lp(l, s, vp).into(),
     }
 }
 
@@ -2412,7 +2612,7 @@ fn non_repeated_track(
     t: &style_core::TrackSize,
     font: f32,
     vp: (f32, f32),
-) -> taffy::NonRepeatedTrackSizingFunction {
+) -> taffy::TrackSizingFunction {
     use style_core::TrackSize as T;
     use taffy::{MaxTrackSizingFunction as Max, MinMax, MinTrackSizingFunction as Min};
     let s = ComputedStyle {
@@ -2421,54 +2621,54 @@ fn non_repeated_track(
     };
     match t {
         T::Auto => MinMax {
-            min: Min::Auto,
-            max: Max::Auto,
+            min: Min::auto(),
+            max: Max::auto(),
         },
         T::Fixed(l) => {
             let v = lp(l, &s, vp);
             MinMax {
-                min: Min::Fixed(v),
-                max: Max::Fixed(v),
+                min: Min::from(v),
+                max: Max::from(v),
             }
         }
         T::MinContent => MinMax {
-            min: Min::MinContent,
-            max: Max::MinContent,
+            min: Min::min_content(),
+            max: Max::min_content(),
         },
         T::MaxContent => MinMax {
-            min: Min::MaxContent,
-            max: Max::MaxContent,
+            min: Min::max_content(),
+            max: Max::max_content(),
         },
         T::FitContent(limit) => MinMax {
-            min: Min::Auto,
-            max: Max::FitContent(lp(limit, &s, vp)),
+            min: Min::auto(),
+            max: taffy::style_helpers::fit_content(lp(limit, &s, vp)),
         },
         // `Nfr` is minmax(auto, Nfr).
         T::Fr(f) => MinMax {
-            min: Min::Auto,
-            max: Max::Fraction(*f),
+            min: Min::auto(),
+            max: Max::fr(*f),
         },
         T::MinMax(min, max) => {
             let min = match **min {
-                T::Fixed(ref l) => Min::Fixed(lp(l, &s, vp)),
-                T::MinContent => Min::MinContent,
-                T::MaxContent => Min::MaxContent,
-                _ => Min::Auto,
+                T::Fixed(ref l) => Min::from(lp(l, &s, vp)),
+                T::MinContent => Min::min_content(),
+                T::MaxContent => Min::max_content(),
+                _ => Min::auto(),
             };
             let max = match **max {
-                T::Fixed(ref l) => Max::Fixed(lp(l, &s, vp)),
-                T::Fr(f) => Max::Fraction(f),
-                T::MinContent => Max::MinContent,
-                T::MaxContent => Max::MaxContent,
-                _ => Max::Auto,
+                T::Fixed(ref l) => Max::from(lp(l, &s, vp)),
+                T::Fr(f) => Max::fr(f),
+                T::MinContent => Max::min_content(),
+                T::MaxContent => Max::max_content(),
+                _ => Max::auto(),
             };
             MinMax { min, max }
         }
         // A repetition is only valid inside a template list; callers
         // use non_repeated_track for auto rows/columns.
         T::Repeat(..) => MinMax {
-            min: Min::Auto,
-            max: Max::Auto,
+            min: Min::auto(),
+            max: Max::auto(),
         },
     }
 }
@@ -2478,17 +2678,17 @@ fn track_sizing(
     t: &style_core::TrackSize,
     font: f32,
     vp: (f32, f32),
-) -> taffy::TrackSizingFunction {
+) -> taffy::GridTemplateComponent<String> {
     use style_core::TrackSize as T;
     match t {
-        T::Repeat(n, tracks) => taffy::TrackSizingFunction::Repeat(
-            taffy::GridTrackRepetition::Count(*n),
+        T::Repeat(n, tracks) => taffy::style_helpers::repeat(
+            *n,
             tracks
                 .iter()
                 .map(|t| non_repeated_track(t, font, vp))
                 .collect(),
         ),
-        other => taffy::TrackSizingFunction::Single(non_repeated_track(other, font, vp)),
+        other => taffy::GridTemplateComponent::Single(non_repeated_track(other, font, vp)),
     }
 }
 
@@ -2503,18 +2703,8 @@ fn grid_placement(p: style_core::LinePlacement) -> taffy::GridPlacement {
 fn min_max(w: &Length, h: &Length, zero: Dimension, vp: (f32, f32)) -> Size<Dimension> {
     let d = |l: &Length| match l {
         Length::Auto => zero,
-        Length::Px(v) => Dimension::Length(*v),
-        Length::Percent(p) => Dimension::Percent(p / 100.0),
-        Length::Em(v) => Dimension::Length(*v * 16.0), // parent font unknown here
-        Length::Ex(v) | Length::Ch(v) => Dimension::Length(*v * 8.0),
-        Length::Lh(v) => Dimension::Length(*v * 19.2),
-        Length::Rlh(v) => Dimension::Length(*v * style_core::ROOT_FONT_SIZE * 1.2),
-        Length::Rem(v) => Dimension::Length(*v * style_core::ROOT_FONT_SIZE),
-        Length::Vw(v) => Dimension::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => Dimension::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => Dimension::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => Dimension::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => Dimension::Length(Length::eval_calc(node, 0.0, 16.0)),
+        Length::Percent(p) => Dimension::percent(p / 100.0),
+        _ => Dimension::length(l.resolve_viewport(0., 16., 0., vp)),
     };
     Size {
         width: d(w),
@@ -2535,38 +2725,8 @@ fn item_alignment(align: style_core::ItemAlign) -> taffy::AlignItems {
 fn taffy_style(style: Option<&ComputedStyle>, vp: (f32, f32)) -> TaffyStyle {
     let default = ComputedStyle::default();
     let s = style.unwrap_or(&default);
-    let length = |l: &Length| match l {
-        Length::Auto => Dimension::Auto,
-        Length::Px(v) => Dimension::Length(*v),
-        Length::Percent(p) => Dimension::Percent(p / 100.0),
-        Length::Em(v) => Dimension::Length(s.font_size * v),
-        Length::Ex(v) | Length::Ch(v) => Dimension::Length(0.5 * s.font_size * v),
-        Length::Lh(v) => Dimension::Length(s.font_size * 1.2 * v),
-        Length::Rlh(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
-        Length::Rem(v) => Dimension::Length(style_core::ROOT_FONT_SIZE * v),
-        Length::Vw(v) => Dimension::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => Dimension::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => Dimension::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => Dimension::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => Dimension::Length(Length::eval_calc(node, 0.0, s.font_size)),
-    };
-    let inset = |l: &Length| match l {
-        Length::Auto => taffy::LengthPercentageAuto::Auto,
-        Length::Px(v) => taffy::LengthPercentageAuto::Length(*v),
-        Length::Percent(p) => taffy::LengthPercentageAuto::Percent(p / 100.0),
-        Length::Em(v) => taffy::LengthPercentageAuto::Length(s.font_size * v),
-        Length::Ex(v) | Length::Ch(v) => taffy::LengthPercentageAuto::Length(0.5 * s.font_size * v),
-        Length::Lh(v) => taffy::LengthPercentageAuto::Length(s.font_size * 1.2 * v),
-        Length::Rlh(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * 1.2 * v),
-        Length::Rem(v) => taffy::LengthPercentageAuto::Length(style_core::ROOT_FONT_SIZE * v),
-        Length::Vw(v) => taffy::LengthPercentageAuto::Length(vp.0 * v / 100.0),
-        Length::Vh(v) => taffy::LengthPercentageAuto::Length(vp.1 * v / 100.0),
-        Length::Vmin(v) => taffy::LengthPercentageAuto::Length(vp.0.min(vp.1) * v / 100.0),
-        Length::Vmax(v) => taffy::LengthPercentageAuto::Length(vp.0.max(vp.1) * v / 100.0),
-        Length::Calc(node) => {
-            taffy::LengthPercentageAuto::Length(Length::eval_calc(&node, 0.0, s.font_size))
-        }
-    };
+    let inset = |l: &Length| lp_auto(l, s, vp);
+    let length = |l: &Length| Dimension::from(inset(l));
     TaffyStyle {
         box_sizing: if s.content_box {
             taffy::BoxSizing::ContentBox
@@ -2669,18 +2829,25 @@ fn taffy_style(style: Option<&ComputedStyle>, vp: (f32, f32)) -> TaffyStyle {
             }
         } else {
             Rect {
-                left: taffy::LengthPercentageAuto::Auto,
-                right: taffy::LengthPercentageAuto::Auto,
-                top: taffy::LengthPercentageAuto::Auto,
-                bottom: taffy::LengthPercentageAuto::Auto,
+                left: taffy::LengthPercentageAuto::auto(),
+                right: taffy::LengthPercentageAuto::auto(),
+                top: taffy::LengthPercentageAuto::auto(),
+                bottom: taffy::LengthPercentageAuto::auto(),
             }
         },
         size: Size {
-            width: length(&s.width),
+            width: if matches!(s.width, Length::Auto) {
+                s.intrinsic_width.as_ref().map_or_else(
+                    || length(&s.width),
+                    |w| Dimension::length(w.resolve_viewport(0.0, s.font_size, 0.0, vp)),
+                )
+            } else {
+                length(&s.width)
+            },
             height: length(&s.height),
         },
-        min_size: min_max(&s.min_width, &s.min_height, Dimension::Length(0.0), vp),
-        max_size: min_max(&s.max_width, &s.max_height, Dimension::Auto, vp),
+        min_size: min_max(&s.min_width, &s.min_height, Dimension::length(0.0), vp),
+        max_size: min_max(&s.max_width, &s.max_height, Dimension::auto(), vp),
         margin: margin_rect(s, vp),
         padding: padding_rect(s, vp),
         border: border_rect(s.border_width),
@@ -2717,6 +2884,7 @@ fn extract(
     ifcs: &mut HashMap<taffy::NodeId, Ifc>,
     markers: &HashMap<NodeId, String>,
     scroll: &mut ScrollState,
+    intrinsics: &Intrinsics<'_>,
     taffy_node: taffy::NodeId,
     cb: ContainingBlock,
     origin_x: f32,
@@ -2743,8 +2911,8 @@ fn extract(
                 TaffyStyle {
                     display: taffy::Display::Block,
                     size: Size {
-                        width: Dimension::Length(cb.width),
-                        height: Dimension::Length(cb.height),
+                        width: Dimension::length(cb.width),
+                        height: Dimension::length(cb.height),
                     },
                     ..Default::default()
                 },
@@ -2761,6 +2929,8 @@ fn extract(
                 width: AvailableSpace::Definite(cb.width),
                 height: AvailableSpace::Definite(cb.height),
             },
+            intrinsics,
+            scroll,
         );
         layout = *tree.layout(taffy_node).expect("absolute layout");
         if !st.inset.left.is_auto() || !st.inset.right.is_auto() {
@@ -2801,6 +2971,7 @@ fn extract(
                     &mut block.ifcs,
                     &block.markers,
                     scroll,
+                    intrinsics,
                     block.root,
                     ContainingBlock { node: None, ..cb },
                     0.0,
@@ -2868,7 +3039,7 @@ fn extract(
         .children(taffy_node)
         .map(|ids| {
             ids.iter()
-                .map(|&c| extract(tree, doc, styles, ifcs, markers, scroll, c, cb, x, y))
+                .map(|&c| extract(tree, doc, styles, ifcs, markers, scroll, intrinsics, c, cb, x, y))
                 .collect()
         })
         .unwrap_or_default();

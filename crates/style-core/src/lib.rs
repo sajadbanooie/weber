@@ -394,6 +394,33 @@ pub fn apply_ua_style(style: &mut ComputedStyle, doc: &Document, node: NodeId) {
                     style.vertical_align = VerticalAlign::Middle;
                 }
             }
+            // Form controls are inline-blocks in the HTML UA sheet, so
+            // they join a surrounding label's or paragraph's line as an
+            // atomic box unless author CSS or flex/grid blockification
+            // overrides their display.
+            "input" => {
+                style.display = Display::InlineBlock;
+                // Text-entry controls carry a UA preferred width
+                // (HTML's default `size=20`), independent of CSS
+                // `width`. Choice/button-like controls size from their
+                // own shadow content instead.
+                let ty = el.attr("type").unwrap_or("").to_ascii_lowercase();
+                if !matches!(
+                    ty.as_str(),
+                    "checkbox"
+                        | "radio"
+                        | "range"
+                        | "file"
+                        | "color"
+                        | "hidden"
+                        | "submit"
+                        | "reset"
+                        | "button"
+                        | "image"
+                ) {
+                    style.intrinsic_width = Some(Length::Em(15.0));
+                }
+            }
             "b" | "strong" => {
                 style.display = Display::Inline;
                 style.font_weight = 700;

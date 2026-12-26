@@ -231,6 +231,7 @@ pub struct Document {
     doc: dom::Document,
     engine: Box<dyn StyleEngine>,
     styles: StyleMap,
+    popups: Vec<Popup>,
     translations: HashMap<NodeId, (f32, f32)>,
     effects: HashMap<NodeId, motion::Effects>,
     drivers: Vec<motion::Driver>,
@@ -331,6 +332,7 @@ impl Document {
             doc,
             engine: engine(&css),
             styles: StyleMap::default(),
+            popups: Vec::new(),
             translations: HashMap::new(),
             effects: HashMap::new(),
             drivers: Vec::new(),
@@ -587,6 +589,20 @@ impl Document {
     pub fn dom_mut(&mut self) -> &mut dom::Document {
         self.mark_dirty();
         &mut self.doc
+    }
+
+    /// Keep a popup anchored in its component's layout and shadow tree,
+    /// but paint and hit-test it above the document without ancestor clips.
+    pub fn set_popup(&mut self, host: NodeId, node: NodeId, open: bool) {
+        self.popups.retain(|p| p.node != node);
+        if open {
+            self.popups.push(Popup {
+                host,
+                node,
+                path: Vec::new(),
+            });
+        }
+        self.mark_dirty();
     }
 
     pub fn by_id(&self, id: &str) -> Option<NodeId> {
@@ -1552,6 +1568,15 @@ impl Document {
         self.layout_dirty = false;
         self.fraction_path = None;
         self.root_flow_only = false;
+        self.popups.retain_mut(|popup| {
+            popup.path.clear();
+            if !visual_connected(doc, popup.node) {
+                return false;
+            }
+            // A connected popup may temporarily have no box (display: none).
+            locate(&layout, popup.node, &mut popup.path);
+            true
+        });
         self.layout = Some(layout);
         self.relayout_count += 1;
     }
@@ -1655,14 +1680,22 @@ impl Document {
     pub fn hit_test(&mut self, point: (f32, f32), viewport: (f32, f32)) -> Option<NodeId> {
         self.relayout_if_needed(viewport);
         let layout = self.layout.as_ref()?;
+        let styles = self.visual_styles();
+        for popup in self.popups.iter().rev() {
+            if let Some((_, lb, _, xf, _)) = popup.layer(layout, &styles, viewport)
+                && let Some(inv) = style::transform_invert(xf)
+                && let Some(hit) = hit_node(
+                    lb,
+                    &styles,
+                    style::transform_point(inv, point.0, point.1),
+                    &self.doc,
+                )
+            {
+                return Some(hit);
+            }
+        }
         let mut flow_only = self.root_flow_only;
-        let result = hit_context(
-            layout,
-            &self.visual_styles(),
-            point,
-            &self.doc,
-            &mut flow_only,
-        );
+        let result = hit_context(layout, &styles, point, &self.doc, &mut flow_only);
         self.root_flow_only = flow_only;
         result
     }
@@ -1675,19 +1708,6 @@ impl Document {
         point: (f32, f32),
         viewport: (f32, f32),
     ) -> Option<(f32, f32)> {
-        fn locate(lb: &LayoutBox, node: NodeId, path: &mut Vec<usize>) -> bool {
-            if lb.node == Some(node) {
-                return true;
-            }
-            for (i, child) in lb.children.iter().enumerate() {
-                path.push(i);
-                if locate(child, node, path) {
-                    return true;
-                }
-                path.pop();
-            }
-            false
-        }
         self.relayout_if_needed(viewport);
         let mut lb = &**self.layout.as_ref()?;
         if self
@@ -1717,6 +1737,7 @@ impl Document {
             css: &self.styles,
             effects: &self.effects,
             translations: &self.translations,
+            popups: &self.popups,
         }
     }
 
@@ -1783,7 +1804,8 @@ impl Document {
                 }
             }
             let mut painters = std::mem::take(&mut self.canvas_painters);
-            let candidate = if self.translations.len() <= 1
+            let candidate = if self.popups.is_empty()
+                && self.translations.len() <= 1
                 && painters.is_empty()
                 && fragments.is_empty()
                 && sel.is_none()
@@ -1822,6 +1844,7 @@ impl Document {
                     css: &self.styles,
                     effects: &self.effects,
                     translations: &self.translations,
+                    popups: &self.popups,
                 },
                 &self.doc,
                 &self.images,
@@ -2042,6 +2065,7 @@ fn paint_segments(
 /// in-flow content; `Pos(ord)` hoists to the context's top layer
 /// (ord 0 = positioned z-auto, else z).
 enum Layer {
+    Popup,
     Neg(i32),
     Flow,
     Pos(i32),
@@ -2136,8 +2160,71 @@ impl LayoutOverride<'_> {
     }
 }
 
+fn locate(lb: &LayoutBox, node: NodeId, path: &mut Vec<usize>) -> bool {
+    if lb.node == Some(node) {
+        return true;
+    }
+    for (i, child) in lb.children.iter().enumerate() {
+        path.push(i);
+        if locate(child, node, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+struct Popup {
+    host: NodeId,
+    node: NodeId,
+    path: Vec<usize>,
+}
+
+impl Popup {
+    // Only the path is cached. Scrolling and motion can move the anchor
+    // without layout, so both traversals resolve the same live geometry.
+    fn layer<'a>(
+        &self,
+        mut lb: &'a LayoutBox,
+        styles: &VisualStyles,
+        viewport: (f32, f32),
+    ) -> Option<Deferred<'a>> {
+        let mut xf = paint::TRANSFORM_IDENTITY;
+        let mut opacity = 1.;
+        let mut anchor = None;
+        for &index in &self.path {
+            if let Some(m) = box_transform(lb, styles) {
+                xf = style::transform_mul(xf, m);
+            }
+            opacity *= box_opacity(lb, styles);
+            if lb.node == Some(self.host) {
+                anchor = Some(style::transform_point(xf, lb.x, lb.y).1);
+            }
+            lb = &lb.children[index];
+        }
+        if lb.node != Some(self.node) {
+            return None;
+        }
+        // Prefer the authored position. Flip a downward menu only if
+        // the viewport runs out of space and there is room above.
+        if xf[1] == 0. && xf[2] == 0. && xf[3] > 0. {
+            let (_, top) = style::transform_point(xf, lb.x, lb.y);
+            let height = xf[3] * lb.height;
+            if let Some(y) = anchor
+                && top >= y
+                && top + height > viewport.1
+                && y >= height
+            {
+                xf[5] += y - height - top;
+            }
+        }
+        Some((0, lb, None, xf, opacity))
+    }
+}
+
 // Borrow the sampled styles and sparse overrides together for both traversals.
 struct VisualStyles<'a> {
+    popups: &'a [Popup],
     css: &'a StyleMap,
     effects: &'a HashMap<NodeId, motion::Effects>,
     translations: &'a HashMap<NodeId, (f32, f32)>,
@@ -2166,6 +2253,13 @@ impl VisualStyles<'_> {
 }
 
 fn paint_layer(lb: &LayoutBox, styles: &VisualStyles) -> Layer {
+    if styles
+        .popups
+        .iter()
+        .any(|popup| lb.node == Some(popup.node))
+    {
+        return Layer::Popup;
+    }
     let Some(st) = lb.node.and_then(|n| styles.get(n)) else {
         return Layer::Flow;
     };
@@ -2384,6 +2478,15 @@ struct PaintCx<'a> {
     panel: Option<retention::Panel>,
     occurrences: usize,
     cache: &'a mut SvgCache,
+}
+
+fn box_opacity(lb: &LayoutBox, styles: &VisualStyles) -> f32 {
+    lb.node
+        .and_then(|n| styles.get(n))
+        .map_or(1.0, |st| st.opacity)
+        * lb.node
+            .and_then(|n| styles.effects.get(&n))
+            .map_or(1., |e| e.opacity)
 }
 
 /// A box's local transform (with origin sandwich and percentage
@@ -2643,6 +2746,23 @@ fn build_scene(
     drain_deferred(
         styles, doc, images, scroll, sel, caret, painters, fragments, cx, scene, deferred,
     );
+    for popup in styles.popups {
+        if let Some(layer) = popup.layer(lb, styles, cx.viewport) {
+            drain_deferred(
+                styles,
+                doc,
+                images,
+                scroll,
+                sel,
+                caret,
+                painters,
+                fragments,
+                cx,
+                scene,
+                vec![layer],
+            );
+        }
+    }
 }
 
 /// A hoisted positioned box awaiting its context's top layer: its
@@ -2942,13 +3062,7 @@ fn paint_box<'a>(
     };
     // Opacity multiplies down the tree (deviation from the spec's
     // group alpha: overlapping children blend per-item).
-    let opacity = opacity
-        * lb.node
-            .and_then(|n| styles.get(n))
-            .map_or(1.0, |st| st.opacity)
-        * lb.node
-            .and_then(|n| styles.effects.get(&n))
-            .map_or(1., |e| e.opacity);
+    let opacity = opacity * box_opacity(lb, styles);
     // A clipping container establishes the clip for its DESCENDANTS
     // (the content box). Its own background/borders paint to the
     // border box and keep the incoming clip.
@@ -3264,7 +3378,7 @@ fn paint_box<'a>(
         match paint_layer(child, styles) {
             Layer::Neg(z) => negs.push((z, child)),
             Layer::Pos(ord) => deferred.push((ord, child, child_clip, xf, opacity)),
-            Layer::Flow => {}
+            Layer::Flow | Layer::Popup => {}
         }
     }
     negs.sort_by_key(|d| d.0);
@@ -3336,6 +3450,13 @@ fn paint_box<'a>(
             .map(filter_of)
             .unwrap_or((paint::FILTER_MATRIX_IDENTITY, [0.0, 0.0, 0.0, 0.0]));
         for sh in text_shadow.iter().rev() {
+            let color = fade(
+                color_u8(sh.color.r, sh.color.g, sh.color.b, sh.color.a),
+                opacity,
+            );
+            if color[3] <= 0.0 {
+                continue;
+            }
             if sh.blur > 0. {
                 scene.begin_blur(sh.blur * 0.5, clip);
             }
@@ -3343,10 +3464,7 @@ fn paint_box<'a>(
                 x: lb.x + sh.dx,
                 y: lb.y + sh.dy,
                 content: run.content.clone(),
-                color: fade(
-                    color_u8(sh.color.r, sh.color.g, sh.color.b, sh.color.a),
-                    opacity,
-                ),
+                color,
                 size: run.size,
                 clip: if sh.blur > 0. { None } else { clip },
                 font: run.font.clone(),
@@ -3358,21 +3476,24 @@ fn paint_box<'a>(
                 scene.end_blur();
             }
         }
-        scene.push_text(paint::TextItem {
-            x: lb.x,
-            y: lb.y,
-            content: run.content.clone(),
-            color: fade(
-                color_u8(run.color.r, run.color.g, run.color.b, run.color.a),
-                opacity,
-            ),
-            size: run.size,
-            clip,
-            font: run.font.clone(),
-            transform: xf,
-            filter_matrix: text_fm,
-            filter_translation: text_ft,
-        });
+        let color = fade(
+            color_u8(run.color.r, run.color.g, run.color.b, run.color.a),
+            opacity,
+        );
+        if color[3] > 0.0 {
+            scene.push_text(paint::TextItem {
+                x: lb.x,
+                y: lb.y,
+                content: run.content.clone(),
+                color,
+                size: run.size,
+                clip,
+                font: run.font.clone(),
+                transform: xf,
+                filter_matrix: text_fm,
+                filter_translation: text_ft,
+            });
+        }
         // text-decoration: thin rects over/through/under the run.
         // Offsets are size approximations (no font metrics in the
         // scene vocabulary); the color defaults to currentColor.

@@ -30,9 +30,67 @@ impl Color {
     }
 
     pub fn parse(s: &str) -> Option<Color> {
+        Self::parse_nested(s, 0)
+    }
+
+    fn parse_nested(s: &str, depth: u8) -> Option<Color> {
+        if depth > 32 {
+            return None;
+        }
         let s = s.trim();
         // Functional notation: rgb(1,2,3), rgba(1,2,3,0.5).
         let lower = s.to_ascii_lowercase();
+        if let Some(inner) = lower
+            .strip_prefix("color-mix(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let args = crate::decls::split_commas(inner);
+            let [space, first, second] = args.as_slice() else {
+                return None;
+            };
+            if !space.split_whitespace().eq(["in", "srgb"]) {
+                return None;
+            }
+            let stop = |arg: &str| {
+                let tokens = crate::decls::split_top_level(arg);
+                let (color, weight) = match tokens.as_slice() {
+                    [color] => (color, None),
+                    [a, b] => {
+                        let (color, pct) = if a.ends_with('%') { (b, a) } else { (a, b) };
+                        let weight = pct.strip_suffix('%')?.parse::<f64>().ok()?;
+                        if !(0.0..=100.0).contains(&weight) {
+                            return None;
+                        }
+                        (color, Some(weight))
+                    }
+                    _ => return None,
+                };
+                Some((Self::parse_nested(color, depth + 1)?, weight))
+            };
+            let (a, wa) = stop(first)?;
+            let (b, wb) = stop(second)?;
+            let wa = wa.unwrap_or(100. - wb.unwrap_or(50.));
+            let wb = wb.unwrap_or(100. - wa);
+            let sum = wa + wb;
+            if sum == 0. {
+                return None;
+            }
+            // Interpolate premultiplied channels. A sum below 100% also
+            // scales the result's opacity, without darkening its color.
+            let x = wa * f64::from(a.a);
+            let y = wb * f64::from(b.a);
+            if x + y == 0. {
+                return Some(Self::TRANSPARENT);
+            }
+            let mix =
+                |l: u8, r: u8| ((x * f64::from(l) + y * f64::from(r)) / (x + y)).round() as u8;
+            return Some(Self {
+                r: mix(a.r, b.r),
+                g: mix(a.g, b.g),
+                b: mix(a.b, b.b),
+                a: ((x + y) / sum.max(100.)).round() as u8,
+            });
+        }
         for (func, has_alpha) in [("rgb(", false), ("rgba(", true)] {
             if let Some(inner) = lower.strip_prefix(func).and_then(|i| i.strip_suffix(')')) {
                 let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
@@ -873,6 +931,13 @@ pub enum Clear {
     Both,
 }
 
+/// Author declarations carried from a widget host to its visible shadow box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlStyle {
+    pub target: dom::NodeId,
+    pub declarations: Vec<(String, String)>,
+}
+
 /// Computed style for one element — what layout needs, nothing more.
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
@@ -882,6 +947,10 @@ pub struct ComputedStyle {
     /// Preferred width divided by height, or None for auto.
     pub aspect_ratio: Option<f32>,
     pub width: Length,
+    /// Preferred intrinsic width, used when `width` is auto/indefinite
+    /// (form controls have a UA preferred width independent of CSS
+    /// `width`).
+    pub intrinsic_width: Option<Length>,
     pub height: Length,
     pub min_width: Length,
     pub max_width: Length,
@@ -984,6 +1053,7 @@ pub struct ComputedStyle {
     pub letter_spacing: Option<f32>,
     /// `word-spacing` in px (`normal` = None). Inherited.
     pub word_spacing: Option<f32>,
+    pub control_style: Option<std::sync::Arc<ControlStyle>>,
     /// Custom properties (`--*`), inherited per css-variables-1;
     /// `var()` references are substituted at computed-value time.
     pub custom: std::collections::HashMap<String, String>,
@@ -1047,6 +1117,7 @@ impl Default for ComputedStyle {
             content_box: false,
             aspect_ratio: None,
             width: Length::Auto,
+            intrinsic_width: None,
             height: Length::Auto,
             min_width: Length::ZERO,
             max_width: Length::Auto,
@@ -1101,6 +1172,7 @@ impl Default for ComputedStyle {
             text_decoration: TextDecoration::default(),
             letter_spacing: None,
             word_spacing: None,
+            control_style: None,
             custom: std::collections::HashMap::new(),
             content: ContentValue::Normal,
             clone_decoration: false,
@@ -1160,6 +1232,7 @@ impl ComputedStyle {
             && self.aspect_ratio == other.aspect_ratio
             && self.has_transform() == other.has_transform()
             && self.width == other.width
+            && self.intrinsic_width == other.intrinsic_width
             && self.height == other.height
             && self.min_width == other.min_width
             && self.max_width == other.max_width

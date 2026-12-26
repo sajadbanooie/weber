@@ -51,7 +51,7 @@ per-side `margin`, `padding`, `border-width`, `border-color`, `border-style`
 `background(-color)`, `color`, `font-size` (px, %, em, rem,
 keywords, and calc); `calc()` with `+ - * /`, parentheses, and
 px/%/em/rem leaves; inheritance for `color` and `font-size`; named
-colors, `#rgb`/`#rrggbb`, `rgb()`/`rgba()`; `display: none` removes
+colors, `#rgb`/`#rrggbb`, `rgb()`/`rgba()`, two-color `color-mix(in srgb, …)`; `display: none` removes
 the box and subtree.
 
 **Inline box decorations:** `box-decoration-break: slice` (default)

@@ -466,18 +466,29 @@ pub fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)])
             }
             "line-height" => {
                 let v = value.trim();
-                let resolved = if let Ok(m) = v.parse::<f32>() {
-                    if !v.contains("px") && !v.contains('%') && !v.contains("em") {
-                        // Unitless multiplier: the common CSS form.
-                        style.font_size * m
-                    } else {
-                        parse_length(v).resolve_font_size(style.font_size)
+                match v {
+                    // `normal` (and CSS-wide initial/unset) means the
+                    // UA's font-derived leading (1.2× font size), not
+                    // a fixed 1× font-size line box.
+                    "normal" | "initial" | "unset" => style.line_height = None,
+                    // `inherit` keeps the line-height already copied
+                    // from the parent by inheritance.
+                    "inherit" => {}
+                    _ => {
+                        let resolved = if let Ok(m) = v.parse::<f32>() {
+                            if !v.contains("px") && !v.contains('%') && !v.contains("em") {
+                                // Unitless multiplier: the common CSS form.
+                                style.font_size * m
+                            } else {
+                                parse_length(v).resolve_font_size(style.font_size)
+                            }
+                        } else {
+                            parse_length(v).resolve_font_size(style.font_size)
+                        };
+                        if resolved > 0.0 {
+                            style.line_height = Some(resolved);
+                        }
                     }
-                } else {
-                    parse_length(v).resolve_font_size(style.font_size)
-                };
-                if resolved > 0.0 {
-                    style.line_height = Some(resolved);
                 }
             }
             "text-align" => {
@@ -2035,7 +2046,7 @@ fn strip_function<'a>(value: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Split at top-level commas (commas inside `rgb(...)` stay put).
-fn split_commas(input: &str) -> Vec<&str> {
+pub(crate) fn split_commas(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;

@@ -118,7 +118,35 @@ painted font box without changing baseline or line height. Sliced
 fragments carry their horizontal offset and total width for gradients.
 See `crates/ui/tests/inline.rs` for scene and wrapping assertions.
 
-**Known limitations (by design):** LTR only, no cross-item kerning, inline-block baseline = bottom edge.
+Atomic inline boxes (`inline-block` and replaced elements) enter the flow
+as pending atoms and are laid out during the IFC measure callback from
+`prepare_ifc` at the containing-block width. Percentages resolve against
+that width; on an indefinite containing block they behave as auto for
+intrinsic sizing. Inline decoration edges and glue lengths are
+re-resolved against the final containing width. Auto-width inline-block
+roots run a second layout at their used width so nested percentages
+resolve, and their horizontal margins stay in the enclosing IFC rather
+than shrinking the inner available width. `ComputedStyle::intrinsic_width`
+supplies a UA preferred width independent of CSS `width` (text inputs use
+`15em`), so `width: 100%` still measures as a flex label's intrinsic
+content. Shaper line metrics include atom vertical margins, use the last
+in-flow line as the baseline, and allow soft wraps before and after an
+atom without whitespace. See `crates/ui/tests/flexgrid.rs` and
+`crates/ui/tests/inline.rs`.
+
+Taffy 0.10.1 preserves flex gaps when main-axis auto margins consume
+free space. See the regression in `crates/ui/tests/flexgrid.rs`.
+
+`InlineBlock::last_baseline` finds the last in-flow line in the measured
+subtree. The shaper includes that baseline in its cache key and uses it
+for ascent, descent and placement. Clipped or lineless inline blocks and
+replaced elements use their bottom edge.
+
+When a host has a definite height, its synthetic shadow wrapper fills
+the host so percentage heights resolve inside the component. Auto-height
+hosts retain intrinsic sizing. The splitter tests exercise both axes.
+
+**Known limitations (by design):** LTR only, no cross-item kerning.
 
 ## Dependency Direction
 

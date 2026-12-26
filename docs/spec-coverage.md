@@ -321,10 +321,11 @@ and end edges on the first and last fragments. With `clone`, each line
 reserves and paints both edges. Decorated flows, atomic boxes, glue and
 vertical shifts use the greedy item-based breaker (`shape_flow`), which
 wraps at whitespace and hangs trailing spaces. The flow breaker loses
-cross-item kerning and never emergency-breaks an overlong word; an
-inline-block's baseline is its bottom edge (not its last line's);
-auto-width inline-blocks shrink-to-fit via max-content with their text
-shaped at the containing width; `sub`/`super`/`middle` shifts are
+cross-item kerning and never emergency-breaks an overlong word.
+Inline blocks use their last in-flow line's baseline, falling back to
+the bottom edge for clipped overflow or no line boxes. Auto-width
+inline blocks shrink-to-fit via max-content with their text shaped at
+the containing width. `sub`/`super`/`middle` shifts are
 em-approximations.
 
 **Done — text selection:** shaped runs carry per-char caret positions,

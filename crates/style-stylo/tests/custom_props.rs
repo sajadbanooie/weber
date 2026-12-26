@@ -265,3 +265,33 @@ fn slot_state_and_variable_inheritance_follow_composed_ancestors() {
         update.style.background
     );
 }
+
+#[test]
+fn control_decorations_follow_host_hover_through_a_shadow_row() {
+    use style_core::{Color, StyleState};
+    let mut doc = dom::Document::new();
+    let host = doc.create_element("input");
+    doc.append_child(doc.root(), host);
+    let root = doc.attach_shadow(host);
+    let row = doc.create_element("div");
+    doc.append_child(root, row);
+    let control = doc.create_element("div");
+    doc.append_child(row, control);
+    doc.set_control_box(host, control);
+    doc.set_default_style(control, "background:white; --surface:red");
+    let engine = style_stylo::StyloEngine::new(
+        "input { --surface:blue } input:hover { background:var(--surface) }",
+    );
+    let old = engine.compute_styles(&doc);
+    let state = StyleState {
+        hovered: Some(control),
+        ..Default::default()
+    };
+    let changes = engine
+        .hover_updates(&doc, &state, None, &old, &|n| old.get(n))
+        .unwrap();
+    let style = |node| &changes.iter().find(|(n, _)| *n == node).unwrap().1.style;
+    assert_eq!(style(host).background, Color::TRANSPARENT);
+    assert_eq!(style(row).background, Color::TRANSPARENT);
+    assert_eq!(style(control).background, Color::rgb(0, 0, 255));
+}

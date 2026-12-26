@@ -603,11 +603,13 @@ pub enum FlowItem<'a> {
     },
     /// An atomic inline box (inline-block, replaced element). Its
     /// horizontal margins are separate glue items (layout emits
-    /// them). Baseline = the bottom edge (the inline-block
-    /// last-line-box baseline is a TODO).
+    /// them). The baseline is measured from the top of the box.
     Atom {
         width: f32,
         height: f32,
+        baseline: f32,
+        margin_top: f32,
+        margin_bottom: f32,
         atom: usize,
         vshift: VShift,
     },
@@ -856,12 +858,18 @@ pub fn shape_flow(items: &[FlowItem], width: Option<f32>, align: TextAlign) -> S
             FlowItem::Atom {
                 width,
                 height,
+                baseline,
+                margin_top,
+                margin_bottom,
                 atom,
                 vshift,
             } => {
                 2u8.hash(&mut h);
                 width.to_bits().hash(&mut h);
                 height.to_bits().hash(&mut h);
+                baseline.to_bits().hash(&mut h);
+                margin_top.to_bits().hash(&mut h);
+                margin_bottom.to_bits().hash(&mut h);
                 atom.hash(&mut h);
                 hash_vshift(&mut h, vshift);
             }
@@ -951,9 +959,15 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 FlowItem::Atom {
                     width,
                     height,
+                    baseline,
+                    margin_top,
+                    margin_bottom,
                     atom,
                     vshift,
                 } => {
+                    // Vertical margins belong to the atomic inline's
+                    // margin box for line metrics; placement still uses
+                    // the border-box baseline (`ascent`).
                     pieces.push(Piece {
                         hard_break: false,
                         boxes: Vec::new(),
@@ -967,11 +981,11 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                             start: 0,
                             carets: Vec::new(),
                             size: *height,
-                            ascent: *height,
-                            descent: 0.0,
+                            ascent: *baseline,
+                            descent: *height - *baseline,
                             line_height: *height,
-                            baseline: *height, // bottom edge
-                            height: *height,
+                            baseline: *margin_top + *baseline,
+                            height: *margin_top + *height + *margin_bottom,
                             vshift: *vshift,
                             atom: Some(*atom),
                         }),
@@ -989,15 +1003,26 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
         let mut line: Vec<Piece> = Vec::new();
         let mut x = 0.0f32;
         let mut prev_trailing_ws = 0.0f32;
+        let mut prev_atom = false;
         for piece in pieces {
+            let is_atom = piece
+                .run
+                .as_ref()
+                .is_some_and(|r| r.atom.is_some());
             if piece.hard_break {
                 line.push(piece);
                 lines.push(std::mem::take(&mut line));
                 x = 0.;
                 prev_trailing_ws = 0.;
+                prev_atom = false;
                 continue;
             }
-            let break_allowed = prev_trailing_ws > 0.0 || piece.leading_ws > 0.0;
+            // Soft wrap opportunities surround atomic inlines even
+            // without whitespace (css-text-3).
+            let break_allowed = prev_trailing_ws > 0.0
+                || piece.leading_ws > 0.0
+                || prev_atom
+                || is_atom;
             // Skip pure-whitespace pieces at a line start (the
             // whitespace trims away; the break opportunity remains).
             let blank = piece
@@ -1006,6 +1031,7 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 .is_some_and(|r| r.atom.is_none() && r.content.trim().is_empty());
             if line.is_empty() && blank && piece.boxes.is_empty() {
                 prev_trailing_ws = piece.trailing_ws.max(piece.width);
+                prev_atom = false;
                 continue;
             }
             // Reserve cloned end edges while probing each possible break.
@@ -1015,10 +1041,12 @@ fn shape_flow_uncached(items: &[FlowItem], width: Option<f32>, align: TextAlign)
                 x = 0.0;
                 if blank && piece.boxes.is_empty() {
                     prev_trailing_ws = piece.trailing_ws.max(piece.width);
+                    prev_atom = false;
                     continue;
                 }
             }
             prev_trailing_ws = piece.trailing_ws;
+            prev_atom = is_atom;
             x += piece.advance(line.is_empty(), false);
             line.push(piece);
         }

@@ -93,7 +93,10 @@ pub struct TextRun {
 - Single writing mode (LTR only)
 - No cross-item kerning in inline flow
 - Inline elements' vertical padding/borders not painted
-- Inline-block baseline is its bottom edge (not last line's baseline)
+
+Inline blocks with visible overflow use the last in-flow line's baseline.
+Absolutely positioned children such as select menus and arrows are skipped.
+Clipped or lineless inline blocks fall back to their bottom edge.
 
 ## Key Functions
 

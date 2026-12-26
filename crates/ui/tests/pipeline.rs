@@ -403,3 +403,28 @@ fn image_percentage_height_in_auto_block_uses_natural_ratio() {
         assert_eq!((img.width, img.height), (50., 50.), "{display}");
     }
 }
+
+#[test]
+fn line_height_normal_follows_the_elements_font_size() {
+    let mut ui = Ui::from_html(
+        r#"<div id="p">line</div>
+        <style>
+          body { margin: 0; line-height: 30px; }
+          #p { font-size: 13px; line-height: normal; }
+        </style>"#,
+    );
+    let layout = ui.layout_tree((800.0, 600.0)).clone();
+    fn text_box(lb: &ui::layout::LayoutBox) -> Option<&ui::layout::LayoutBox> {
+        if lb.text.is_some() {
+            return Some(lb);
+        }
+        lb.children.iter().find_map(text_box)
+    }
+    let run = text_box(&layout).expect("text run");
+    assert_eq!(run.text.as_ref().unwrap().font.line_height, None);
+    assert!(
+        (run.height - 13.0 * 1.2).abs() < 0.1,
+        "normal leading follows 13px font, not inherited 30px: {}",
+        run.height
+    );
+}

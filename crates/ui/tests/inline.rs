@@ -418,3 +418,48 @@ fn sliced_gradient_continues_across_lines_while_clone_restarts() {
         }
     }
 }
+
+#[test]
+fn inline_block_uses_last_in_flow_line_as_baseline() {
+    common::fixture_fonts();
+    let mut window = Window::from_html(
+        r#"<p>label <span style="display:inline-block;padding:8px;position:relative">first<br>last<span style="position:absolute;top:50px">popup</span></span></p>
+        <style>p { font-family: "Weber Fixture"; }</style>"#,
+    );
+    window.pump();
+    let label = boxes_with_text(&mut window, "label");
+    let last = boxes_with_text(&mut window, "last");
+    assert!((label[0].y - last[0].y).abs() < 1.);
+}
+
+#[test]
+fn percentage_inline_atoms_use_grid_cell_width() {
+    let mut window = Window::from_html(
+        r#"<div id="grid">
+             <div class="cell"><span id="block" class="atom"></span></div>
+             <div class="cell"><svg id="svg" class="atom"></svg></div>
+           </div>
+           <style>
+             * { box-sizing: border-box; }
+             body { margin: 0; }
+             #grid { display: grid; grid-template-columns: 200px 300px; width: 500px; }
+             .cell { min-width: 0; }
+             .atom { display: inline-block; width: 100%; height: 10px; }
+           </style>"#,
+    );
+    window.pump();
+    let layout = window.document().layout_tree((800.0, 600.0)).clone();
+    fn find<'a>(
+        lb: &'a ui::layout::LayoutBox,
+        node: ui::dom::NodeId,
+    ) -> Option<&'a ui::layout::LayoutBox> {
+        if lb.node == Some(node) {
+            return Some(lb);
+        }
+        lb.children.iter().find_map(|c| find(c, node))
+    }
+    let block = window.document().by_id("block").unwrap();
+    let svg = window.document().by_id("svg").unwrap();
+    assert_eq!(find(&layout, block).unwrap().width, 200.0);
+    assert_eq!(find(&layout, svg).unwrap().width, 300.0);
+}

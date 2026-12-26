@@ -17,6 +17,25 @@ Key public surface (`src/lib.rs`):
   (paint-only changes can reuse the cached layout; see
   `../../architecture/dirty-model.md`).
 
+## Choice labels and colors
+
+Checkbox and radio inputs default to inline-block so a label can align its
+text and control as one line. Author display rules still win. `Color::parse`
+supports two-color `color-mix(in srgb, …)` with percentage weights and
+premultiplied alpha, including tints mixed with transparent.
+
+## Form controls and line-height
+
+`apply_ua_style` gives every `<input>` `display: inline-block` unless
+author CSS overrides it. Text-entry types carry `intrinsic_width: 15em`
+(excluding checkbox, radio, range, file, color, hidden, submit, reset,
+button and image); this preferred width is separate from `width`, so a
+`width: 100%` input still contributes content-sized width during
+intrinsic measurement. `line-height: normal`, `initial` and `unset`
+clear an inherited fixed line-height so leading derives from the
+element's font size (1.2×); `inherit` preserves the inherited value.
+See `crates/ui/tests/pipeline.rs::line_height_normal_follows_the_elements_font_size`.
+
 ## Button icons
 
 `apply_ua_style` gives direct `button > svg` children `vertical-align: middle`

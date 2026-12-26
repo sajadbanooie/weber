@@ -91,10 +91,11 @@ and end edges on the first and last fragments. With `clone`, each line
 reserves and paints both edges. Decorated flows, atomic boxes, glue and
 vertical shifts use the greedy item-based breaker (`shape_flow`), which
 wraps at whitespace and hangs trailing spaces. The flow breaker loses
-cross-item kerning and never emergency-breaks an overlong word; an
-inline-block's baseline is its bottom edge (not its last line's);
-auto-width inline-blocks shrink-to-fit via max-content with their text
-shaped at the containing width; `sub`/`super`/`middle` shifts are
+cross-item kerning and never emergency-breaks an overlong word.
+Inline blocks use their last in-flow line's baseline, falling back to
+the bottom edge for clipped overflow or no line boxes. Auto-width
+inline blocks shrink-to-fit via max-content with their text shaped at
+the containing width. `sub`/`super`/`middle` shifts are
 em-approximations.
 
 **Done — text selection:** shaped runs carry per-char caret positions,
@@ -213,13 +214,19 @@ controls): `<button>` — focusable, Space/Enter keyboard activation
 `<input type=checkbox>` (toggle, Space, `checked` attribute, `Input`
 events, switch appearance via the boolean `switch` attribute),
 `<input type=radio>` (exclusive `name` groups), `<select>`
-with `<option>` children (popup via absolute positioning,
+with `<option>` children (popup anchored by absolute positioning, painted
+and hit-tested above ancestor clips, opening above when the viewport
+lacks room below and the menu fits above,
 click/keyboard selection, `value` + `Input` events). The style engine
 matches state pseudo-classes — `:hover`/`:focus`/`:active`/`:disabled`/
 `:enabled`/`:checked`.
 
 **Widget styling.** Application rules override widget defaults property by
-property. Use `::part()` for shadow controls. A select exposes `control`,
+property. On inputs, textareas and selects, background, border, radius,
+padding and box shadow style the visible field, choice indicator or slider
+track. Sizing, margins and positioning apply to the host. Use `::part()`
+to override the visible box or style individual pieces such as the slider
+thumb. A select exposes `control`,
 `value`, `popup`, `option` and `selected`. Text fields expose `field` and
 `value`. Checkboxes and radios expose `control`, switches expose `track`
 and `thumb`, and ranges also expose `fill`. Other parts include `field`

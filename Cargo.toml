@@ -34,7 +34,7 @@ members = [
 html5ever = "0.40"
 markup5ever_rcdom = "0.40.1+unofficial"
 cssparser = "0.35"
-taffy = "0.7"
+taffy = "0.10.1"
 
 # Windowing / rendering. `paint` depends on NONE of these;
 # only the demo and the paint-wgpu backend do.

@@ -213,3 +213,99 @@ fn grid_place_shorthands_set_both_alignment_axes() {
     assert_eq!((a.x, a.y), (38.0, 68.0));
     assert_eq!((b.x, b.y), (168.0, 8.0));
 }
+
+#[test]
+fn flex_auto_margin_preserves_gaps_before_and_after_items() {
+    let mut window = Window::from_html(
+        r#"<div id="row"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+        <style>
+          #row { display:flex; flex-wrap:wrap; width:400px; gap:12px }
+          #row > div { width:80px; height:20px }
+          #c { margin-left:auto }
+        </style>"#,
+    );
+    window.pump();
+    let row = layout_of(&mut window, "row");
+    let a = layout_of(&mut window, "a");
+    let b = layout_of(&mut window, "b");
+    let c = layout_of(&mut window, "c");
+    assert_eq!(b.x - (a.x + a.width), 12.);
+    assert_eq!(c.x + c.width, row.x + row.width);
+}
+
+#[test]
+fn flex_labels_with_percent_inputs_resolve_against_assigned_width() {
+    let mut window = Window::from_html(
+        r#"<main id="main">
+             <section></section>
+             <aside id="aside">
+               <div id="fields">
+                 <label id="real-label">Real<input id="real"></label>
+                 <label id="imag-label">Imaginary<input id="imag"></label>
+               </div>
+             </aside>
+           </main>
+           <style>
+             * { box-sizing: border-box; }
+             body { margin: 0; font-family: Arial, sans-serif; }
+             #main {
+               display: grid;
+               grid-template-columns: minmax(0, 1fr) 314px;
+               gap: 18px;
+               width: 1000px;
+             }
+             #aside { border: 1px solid #29323e; padding: 23px; }
+             #fields { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+             #fields input {
+               width: 100%;
+               margin-top: 7px;
+               padding: 10px 13px;
+               border: 1px solid #323d4b;
+             }
+           </style>"#,
+    );
+    window.pump();
+    let fields = layout_of(&mut window, "fields");
+    let real_label = layout_of(&mut window, "real-label");
+    let imag_label = layout_of(&mut window, "imag-label");
+    let real = layout_of(&mut window, "real");
+    let imag = layout_of(&mut window, "imag");
+
+    assert_eq!(fields.width, 266.0, "aside content width");
+    assert!(
+        ((real_label.width + imag_label.width + 12.0) - fields.width).abs() <= 1.0,
+        "labels split the row after the gap: {} + {}",
+        real_label.width,
+        imag_label.width
+    );
+    assert!(
+        imag_label.width > real_label.width,
+        "longer label text contributes more max-content width"
+    );
+    assert!(
+        real_label.width > 80.0 && real_label.width < 180.0,
+        "Real label sized from text plus input intrinsic width, not grid width: {}",
+        real_label.width
+    );
+    assert!(
+        (real.width - real_label.width).abs() <= 1.0,
+        "100% input fills its label ({} vs {})",
+        real.width,
+        real_label.width
+    );
+    assert!(
+        (imag.width - imag_label.width).abs() <= 1.0,
+        "100% input fills its label ({} vs {})",
+        imag.width,
+        imag_label.width
+    );
+    assert!(
+        (real.y - real_label.y) >= 20.0,
+        "input wraps below the label text with its top margin"
+    );
+    assert!(
+        real_label.height >= real.height + 20.0,
+        "label contains both the text line and the wrapped input"
+    );
+    assert_eq!(real_label.y, imag_label.y);
+}
